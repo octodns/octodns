@@ -155,6 +155,9 @@ their own repositories and released as independent modules.
    * - `NetBox-DNS Plugin`_
      - `olofvndrhr/octodns-netbox-dns`_
      -
+   * - `NodeRings`_
+     - `noderings/octodns-noderings`_
+     -
    * - `NS1`_
      - `octodns_ns1`_
      -
@@ -270,6 +273,8 @@ their own repositories and released as independent modules.
 .. _octodns_nameocean: https://github.com/NameOcean/octodns-nameocean
 .. _NetBox-DNS Plugin: https://github.com/peteeckel/netbox-plugin-dns
 .. _olofvndrhr/octodns-netbox-dns: https://github.com/olofvndrhr/octodns-netbox-dns
+.. _NodeRings: https://noderings.com/geodns
+.. _noderings/octodns-noderings: https://github.com/noderings/octodns-noderings
 .. _NS1: https://ns1.com/products/managed-dns
 .. _octodns_ns1: https://github.com/octodns/octodns-ns1/
 .. _OpusDNS: https://www.opusdns.com/dns
