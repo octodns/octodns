@@ -1,0 +1,32 @@
+providers:
+  in:
+    class: octodns.provider.yaml.YamlProvider
+    directory: tests/config
+    ignore_missing_zones: true
+  signer:
+    class: helpers.DnssecProvider
+  signer2:
+    class: helpers.DnssecProvider
+zones:
+  disable.tests.:
+    dnssec:
+      enabled: false
+    sources:
+      - in
+    targets:
+      - signer
+      - signer2
+
+  enable.tests.:
+    dnssec:
+      enabled: true
+    sources:
+      - in
+    targets:
+      - signer
+
+  unconfigured.tests.:
+    sources:
+      - in
+    targets:
+      - signer

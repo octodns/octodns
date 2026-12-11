@@ -33,6 +33,25 @@ class TooMuchChange(UnsafePlan):
         super().__init__(msg)
 
 
+class DnssecDisableUnsafe(UnsafePlan):
+    def __init__(self, name, ds=None, error=None):
+        if error is not None:
+            # dnspython's messages often end with a period of their own
+            error = str(error).rstrip('.')
+            why = f'unable to confirm that its parent has no DS records, the DS lookup failed: {error}'
+        else:
+            why = f'its parent still has DS records for it: {"; ".join(ds)}'
+        msg = (
+            f'[{name}] Disabling DNSSEC is unsafe, {why}. Signing must stay '
+            'enabled while a DS record exists at the parent or validating '
+            'resolvers will treat the zone as bogus. Remove the DS records at '
+            'the registrar/parent and wait for their TTL to expire, or pass '
+            '--force-dnssec-disable (force_dnssec_disable=True) to skip this '
+            'check'
+        )
+        super().__init__(msg)
+
+
 class Plan(object):
     log = getLogger('Plan')
 
