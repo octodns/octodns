@@ -702,6 +702,7 @@ class TestConfigSchema(TestCase):
                                 'disable_validators': ['dname-coexistence']
                             },
                         },
+                        'dnssec': {'enabled': True},
                     },
                     '*.arpa.': {
                         'sources': ['config'],
@@ -735,6 +736,43 @@ class TestConfigSchema(TestCase):
                         'sources': ['config'],
                         'targets': ['route53'],
                         'mergers': 'txt',
+                    }
+                },
+            }
+        )
+
+    def _dnssec_zone(self, dnssec):
+        return {
+            'providers': {},
+            'zones': {
+                'example.com.': {
+                    'sources': ['config'],
+                    'targets': ['route53'],
+                    'dnssec': dnssec,
+                }
+            },
+        }
+
+    def test_zone_dnssec_valid(self):
+        self._valid(self._dnssec_zone({'enabled': True}))
+        self._valid(self._dnssec_zone({'enabled': False}))
+        self._valid(self._dnssec_zone({}))
+
+    def test_zone_dnssec_bad_type_rejected(self):
+        self._invalid(self._dnssec_zone(True))
+        self._invalid(self._dnssec_zone({'enabled': 'yes'}))
+
+    def test_zone_dnssec_unknown_key_rejected(self):
+        self._invalid(self._dnssec_zone({'enabled': True, 'typo': 1}))
+
+    def test_alias_zone_with_dnssec_rejected(self):
+        self._invalid(
+            {
+                'providers': {},
+                'zones': {
+                    'alias.example.com.': {
+                        'alias': 'example.com.',
+                        'dnssec': {'enabled': True},
                     }
                 },
             }
@@ -839,6 +877,7 @@ class TestConfigSchema(TestCase):
             'tests/config/simple-alias-zone.yaml',
             'tests/config/dynamic-arpa.yaml',
             'tests/config/validators-add.yaml',
+            'tests/config/zone-dnssec.yaml',
         ):
             with open(path) as fh:
                 data = safe_load(fh.read(), enforce_order=False)

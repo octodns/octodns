@@ -1438,6 +1438,31 @@ class Manager(object):
                     )
                 mergers.append(merger)
 
+            # Per-zone DNSSEC config. Alias zones follow their source zone's
+            # setting; a missing source is treated as unset here since sync
+            # and validate_configs raise their own errors for bad aliases.
+            dnssec_config = zone
+            alias = zone.get('alias')
+            if alias:
+                dnssec_config = self.config['zones'].get(alias) or {}
+            dnssec = dnssec_config.get('dnssec')
+            if dnssec is not None:
+                if not isinstance(dnssec, dict):
+                    raise ManagerException(
+                        f'Invalid dnssec config for zone {zone_name}, must be a mapping'
+                    )
+                unknown = sorted(set(dnssec) - {'enabled'})
+                if unknown:
+                    raise ManagerException(
+                        f'Invalid dnssec config for zone {zone_name}, unknown keys: {", ".join(unknown)}'
+                    )
+                if 'enabled' in dnssec and not isinstance(
+                    dnssec['enabled'], bool
+                ):
+                    raise ManagerException(
+                        f'Invalid dnssec config for zone {zone_name}, enabled must be a boolean'
+                    )
+
             return Zone(
                 idna_encode(zone_name),
                 sub_zones,
@@ -1447,6 +1472,7 @@ class Manager(object):
                 context=context,
                 validators=validators,
                 mergers=mergers,
+                dnssec=dnssec,
             )
 
         raise ManagerException(f'Unknown zone name {idna_decode(zone_name)}')

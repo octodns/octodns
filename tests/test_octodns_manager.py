@@ -2213,6 +2213,78 @@ class TestManager(TestCase):
             self.assertIsNone(zone_with_defaults.update_pcent_threshold)
             self.assertIsNone(zone_with_defaults.delete_pcent_threshold)
 
+    def test_zone_dnssec(self):
+        with TemporaryDirectory() as tmpdir:
+            environ['YAML_TMP_DIR'] = tmpdir.dirname
+
+            manager = Manager(get_config_filename('zone-dnssec.yaml'))
+
+            self.assertEqual(
+                {'enabled': True}, manager.get_zone('unit.tests.').dnssec
+            )
+            self.assertEqual(
+                {'enabled': False},
+                manager.get_zone('subzone.unit.tests.').dnssec,
+            )
+            # empty mapping and absent both mean "leave it alone"
+            self.assertEqual({}, manager.get_zone('empty.tests.').dnssec)
+            self.assertEqual({}, manager.get_zone('unset.tests.').dnssec)
+            self.assertIsNone(
+                manager.get_zone('unset.tests.').dnssec.get('enabled')
+            )
+
+            # alias zones follow their source zone's config
+            self.assertEqual(
+                {'enabled': True}, manager.get_zone('alias.tests.').dnssec
+            )
+            self.assertEqual({}, manager.get_zone('unset-alias.tests.').dnssec)
+
+            # alias with a missing source doesn't blow up here, sync and
+            # validate_configs report bad aliases
+            manager.config['zones']['unset-alias.tests.'][
+                'alias'
+            ] = 'missing.tests.'
+            self.assertEqual({}, manager.get_zone('unset-alias.tests.').dnssec)
+
+    def test_zone_dnssec_invalid(self):
+        with TemporaryDirectory() as tmpdir:
+            environ['YAML_TMP_DIR'] = tmpdir.dirname
+
+            manager = Manager(get_config_filename('zone-dnssec.yaml'))
+            zone_config = manager.config['zones']['unset.tests.']
+
+            # not a mapping
+            zone_config['dnssec'] = True
+            with self.assertRaises(ManagerException) as ctx:
+                manager.get_zone('unset.tests.')
+            self.assertEqual(
+                'Invalid dnssec config for zone unset.tests., must be a mapping',
+                str(ctx.exception),
+            )
+
+            # unknown keys
+            zone_config['dnssec'] = {'enabled': True, 'nope': 1, 'algo': 13}
+            with self.assertRaises(ManagerException) as ctx:
+                manager.get_zone('unset.tests.')
+            self.assertEqual(
+                'Invalid dnssec config for zone unset.tests., unknown keys: algo, nope',
+                str(ctx.exception),
+            )
+
+            # enabled not a bool
+            zone_config['dnssec'] = {'enabled': 'yes'}
+            with self.assertRaises(ManagerException) as ctx:
+                manager.get_zone('unset.tests.')
+            self.assertEqual(
+                'Invalid dnssec config for zone unset.tests., enabled must be a boolean',
+                str(ctx.exception),
+            )
+
+            # alias zones get their source's validation
+            with self.assertRaises(ManagerException) as ctx:
+                manager.get_zone('unset-alias.tests.')
+            self.assertIn('enabled must be a boolean', str(ctx.exception))
+
     def test_zone_ignore_subzone_adds(self):
         with TemporaryDirectory() as tmpdir:
             environ['YAML_TMP_DIR'] = tmpdir.dirname

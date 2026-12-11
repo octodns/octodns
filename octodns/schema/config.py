@@ -348,6 +348,17 @@ def _zone_validators_def():
     }
 
 
+def _zone_dnssec_def():
+    # Per-zone DNSSEC config. A mapping so more fields can be added later.
+    # `enabled` is tri-state: absent leaves the provider's current setting
+    # alone, true/false ensure signing is on/off.
+    return {
+        'type': 'object',
+        'additionalProperties': False,
+        'properties': {'enabled': {'type': 'boolean'}},
+    }
+
+
 def _zone_def():
     return {
         'oneOf': [
@@ -369,6 +380,7 @@ def _zone_def():
                     'glob': {'type': 'string'},
                     'regex': {'type': 'string'},
                     'validators': _zone_validators_def(),
+                    'dnssec': _zone_dnssec_def(),
                 },
                 'additionalProperties': False,
             },
