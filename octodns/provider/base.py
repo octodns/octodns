@@ -37,6 +37,8 @@ class BaseProvider(BaseSource):
     - **_include_change(change)**: Filter out false positive changes
     - **_extra_changes(existing, desired, changes)**: Add provider-specific changes
     - **_plan_meta(existing, desired, changes)**: Add metadata to the plan
+    - **_dnssec_enabled(zone)**: Report whether a zone is currently signed;
+      required when ``SUPPORTS_DNSSEC`` is True
 
     Example provider configuration::
 
@@ -379,8 +381,69 @@ class BaseProvider(BaseSource):
                  requirement is that ``pprint.pformat`` can display it. A dict
                  is recommended. Return None if no meta changes.
         :rtype: dict or None
+
+        The base implementation returns the result of
+        :meth:`_plan_dnssec_meta`, so providers with ``SUPPORTS_DNSSEC`` get
+        DNSSEC signing state changes reported without overriding this method.
+
+        .. important::
+           - Providers that override this method for their own metadata and
+             also support DNSSEC must merge the result of
+             ``self._plan_dnssec_meta(desired)`` into what they return
+             themselves.
         '''
-        return None
+        return self._plan_dnssec_meta(desired)
+
+    def _dnssec_enabled(self, zone):
+        '''
+        Report whether DNSSEC signing is currently enabled for a zone.
+
+        Only called during planning when the provider has ``SUPPORTS_DNSSEC``
+        set and the zone's ``dnssec.enabled`` is configured, so it costs one
+        extra lookup per zone per plan only when DNSSEC is configured.
+
+        :param zone: The zone to check.
+        :type zone: octodns.zone.Zone
+
+        :return: True if the zone is currently signed at the provider, False
+                 otherwise. A zone that doesn't exist yet is False.
+        :rtype: bool
+
+        :raises NotImplementedError: This base class method must be overridden
+                                     by subclasses that set
+                                     ``SUPPORTS_DNSSEC``.
+        '''
+        raise NotImplementedError(
+            'Abstract base class, _dnssec_enabled method missing'
+        )
+
+    def _plan_dnssec_meta(self, desired):
+        '''
+        Compute the plan metadata for a DNSSEC signing state change.
+
+        DNSSEC signing state is a zone-level setting, not a record, so changes
+        to it are reported through :meth:`_plan_meta` rather than as record
+        changes. Providers act on ``plan.meta['dnssec']`` in their
+        :meth:`_apply`.
+
+        :param desired: The desired zone state.
+        :type desired: octodns.zone.Zone
+
+        :return: None if the provider doesn't support DNSSEC, the zone doesn't
+                 configure ``dnssec.enabled``, or the current state already
+                 matches. Otherwise
+                 ``{'dnssec': {'enabled': {'existing': bool, 'desired': bool}}}``.
+        :rtype: dict or None
+        '''
+        if not self.SUPPORTS_DNSSEC:
+            return None
+        wanted = desired.dnssec.get('enabled')
+        if wanted is None:
+            return None
+        current = self._dnssec_enabled(desired)
+        if current == wanted:
+            return None
+        return {'dnssec': {'enabled': {'existing': current, 'desired': wanted}}}
 
     def supports_warn_or_except(self, msg, fallback):
         '''
@@ -419,7 +482,8 @@ class BaseProvider(BaseSource):
         6. Compute changes between existing and desired
         7. Filter changes via :meth:`_include_change`
         8. Add extra changes via :meth:`_extra_changes`
-        9. Add metadata via :meth:`_plan_meta`
+        9. Add metadata, including DNSSEC signing state changes, via
+           :meth:`_plan_meta`
         10. Create and return a Plan (or None if no changes)
 
         :param desired: The desired zone state to sync to this provider.

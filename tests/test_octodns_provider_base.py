@@ -2,9 +2,12 @@
 #
 #
 
+from json import dumps, loads
 from logging import getLogger
 from unittest import TestCase
 from unittest.mock import MagicMock, call
+
+from helpers import DnssecProvider
 
 from octodns.processor.base import BaseProcessor
 from octodns.provider import SupportsException
@@ -936,6 +939,8 @@ class TestBaseProvider(TestCase):
         zone, changes = self._dnssec_zone_and_changes({'enabled': True})
         provider = HelperProvider(changes)
         provider.SUPPORTS_DNSSEC = True
+        # already in the desired state, no dnssec meta
+        provider._dnssec_enabled = lambda zone: True
         provider.strict_supports = True
 
         plan = provider.plan(zone)
@@ -947,6 +952,7 @@ class TestBaseProvider(TestCase):
         zone, changes = self._dnssec_zone_and_changes({'enabled': False})
         provider = HelperProvider(changes)
         provider.SUPPORTS_DNSSEC = True
+        provider._dnssec_enabled = lambda zone: False
         plan = provider.plan(zone)
         self.assertEqual({'enabled': False}, plan.desired.dnssec)
 
@@ -986,6 +992,129 @@ class TestBaseProvider(TestCase):
             provider.strict_supports = True
             plan = provider.plan(zone)
             self.assertEqual(dnssec or {}, plan.desired.dnssec)
+
+    def test_dnssec_enabled_base(self):
+        with self.assertRaises(NotImplementedError) as ctx:
+            HelperProvider()._dnssec_enabled(Zone('unit.tests.', []))
+        self.assertEqual(
+            'Abstract base class, _dnssec_enabled method missing',
+            str(ctx.exception),
+        )
+
+    def test_plan_dnssec_meta(self):
+        # not supported, hook isn't consulted
+        provider = DnssecProvider('test')
+        provider.SUPPORTS_DNSSEC = False
+        zone = Zone('unit.tests.', [], dnssec={'enabled': True})
+        self.assertIsNone(provider._plan_dnssec_meta(zone))
+        self.assertEqual([], provider.dnssec_enabled_calls)
+
+        # supported, but enabled unset, hook isn't consulted
+        provider = DnssecProvider('test')
+        for dnssec in (None, {}):
+            zone = Zone('unit.tests.', [], dnssec=dnssec)
+            self.assertIsNone(provider._plan_dnssec_meta(zone))
+        self.assertEqual([], provider.dnssec_enabled_calls)
+
+        # already matches
+        for state in (True, False):
+            provider = DnssecProvider(
+                'test', dnssec_state={'unit.tests.': state}
+            )
+            zone = Zone('unit.tests.', [], dnssec={'enabled': state})
+            self.assertIsNone(provider._plan_dnssec_meta(zone))
+            self.assertEqual(['unit.tests.'], provider.dnssec_enabled_calls)
+
+        # differs, enabling, zone unknown to the provider counts as unsigned
+        provider = DnssecProvider('test')
+        zone = Zone('unit.tests.', [], dnssec={'enabled': True})
+        self.assertEqual(
+            {'dnssec': {'enabled': {'existing': False, 'desired': True}}},
+            provider._plan_dnssec_meta(zone),
+        )
+        self.assertEqual(['unit.tests.'], provider.dnssec_enabled_calls)
+
+        # differs, disabling
+        provider = DnssecProvider('test', dnssec_state={'unit.tests.': True})
+        zone = Zone('unit.tests.', [], dnssec={'enabled': False})
+        self.assertEqual(
+            {'dnssec': {'enabled': {'existing': True, 'desired': False}}},
+            provider._plan_dnssec_meta(zone),
+        )
+
+    def test_plan_dnssec_meta_only(self):
+        provider = DnssecProvider('test')
+        zone = Zone('unit.tests.', [], dnssec={'enabled': True})
+
+        plan = provider.plan(zone)
+        self.assertIsInstance(plan, Plan)
+        self.assertEqual([], plan.changes)
+        expected = {'dnssec': {'enabled': {'existing': False, 'desired': True}}}
+        self.assertEqual(expected, plan.meta)
+        # meta must be serializable, it's part of the plan checksum
+        self.assertEqual(
+            {'changes': [], 'meta': expected}, loads(dumps(plan.data))
+        )
+
+        # nothing to count, but _apply is called and acts on the meta
+        self.assertEqual(0, provider.apply(plan))
+        self.assertEqual({'unit.tests.': True}, provider.dnssec_state)
+
+        # now in sync, no plan
+        self.assertIsNone(provider.plan(zone))
+
+    def test_plan_dnssec_meta_and_changes(self):
+        provider = DnssecProvider('test', dnssec_state={'unit.tests.': True})
+        zone, _ = self._dnssec_zone_and_changes({'enabled': False})
+
+        plan = provider.plan(zone)
+        self.assertEqual(1, len(plan.changes))
+        self.assertIsInstance(plan.changes[0], Create)
+        self.assertEqual(
+            {'dnssec': {'enabled': {'existing': True, 'desired': False}}},
+            plan.meta,
+        )
+        self.assertEqual(1, provider.apply(plan))
+        self.assertEqual({'unit.tests.': False}, provider.dnssec_state)
+
+    def test_plan_dnssec_in_sync(self):
+        provider = DnssecProvider('test', dnssec_state={'unit.tests.': True})
+        zone = Zone('unit.tests.', [], dnssec={'enabled': True})
+        self.assertIsNone(provider.plan(zone))
+        self.assertEqual(['unit.tests.'], provider.dnssec_enabled_calls)
+
+        # record changes without dnssec meta apply without touching the state
+        zone, _ = self._dnssec_zone_and_changes({'enabled': True})
+        plan = provider.plan(zone)
+        self.assertEqual(1, len(plan.changes))
+        self.assertIsNone(plan.meta)
+        self.assertEqual(1, provider.apply(plan))
+        self.assertEqual({'unit.tests.': True}, provider.dnssec_state)
+
+    def test_plan_meta_override_merges_dnssec(self):
+        class OwnMetaProvider(DnssecProvider):
+            def _plan_meta(self, existing, desired, changes):
+                meta = {'plan': {'existing': 'free', 'desired': 'pro'}}
+                meta.update(self._plan_dnssec_meta(desired) or {})
+                return meta
+
+        provider = OwnMetaProvider('test')
+        zone = Zone('unit.tests.', [], dnssec={'enabled': True})
+        plan = provider.plan(zone)
+        self.assertEqual(
+            {
+                'plan': {'existing': 'free', 'desired': 'pro'},
+                'dnssec': {'enabled': {'existing': False, 'desired': True}},
+            },
+            plan.meta,
+        )
+
+        # dnssec in sync, only the provider's own meta remains
+        provider.dnssec_state['unit.tests.'] = True
+        plan = provider.plan(zone)
+        self.assertEqual(
+            {'plan': {'existing': 'free', 'desired': 'pro'}}, plan.meta
+        )
 
 
 class TestBaseProviderSupportsRootNs(TestCase):

@@ -162,6 +162,28 @@ class PlannableProvider(BaseProvider):
         return self.__class__.__name__
 
 
+class DnssecProvider(PlannableProvider):
+    log = getLogger('DnssecProvider')
+
+    SUPPORTS_DNSSEC = True
+    DNSSEC_ALGORITHMS = frozenset((13,))
+
+    def __init__(self, *args, dnssec_state=None, **kwargs):
+        super().__init__(*args, **kwargs)
+        # zone name -> whether it's currently signed, missing means unsigned
+        self.dnssec_state = dict(dnssec_state or {})
+        self.dnssec_enabled_calls = []
+
+    def _dnssec_enabled(self, zone):
+        self.dnssec_enabled_calls.append(zone.name)
+        return self.dnssec_state.get(zone.name, False)
+
+    def _apply(self, plan):
+        dnssec = (plan.meta or {}).get('dnssec')
+        if dnssec:
+            self.dnssec_state[plan.desired.name] = dnssec['enabled']['desired']
+
+
 class TestYamlProvider(YamlProvider):
     pass
 
