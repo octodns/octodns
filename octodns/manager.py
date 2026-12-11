@@ -128,6 +128,7 @@ class Manager(object):
         self.enable_checksum = self._config_enable_checksum(
             manager_config, enable_checksum
         )
+        self.dnssec_strict = self._config_dnssec(manager_config)
 
         # add our hard-coded environ handler first so that other secret
         # providers can pull in env variables w/it
@@ -242,6 +243,29 @@ class Manager(object):
             '_config_enable_checksum: enable_checksum=%s', enable_checksum
         )
         return enable_checksum
+
+    def _config_dnssec(self, manager_config):
+        # There's deliberately no way to turn the DNSSEC guardrails off
+        # entirely, strict: false only downgrades violations to warnings.
+        dnssec = manager_config.get('dnssec')
+        if dnssec is None:
+            dnssec = {}
+        if not isinstance(dnssec, dict):
+            raise ManagerException(
+                'Invalid manager dnssec config, must be a mapping'
+            )
+        unknown = sorted(set(dnssec) - {'strict'})
+        if unknown:
+            raise ManagerException(
+                f'Invalid manager dnssec config, unknown keys: {", ".join(unknown)}'
+            )
+        strict = dnssec.get('strict', True)
+        if not isinstance(strict, bool):
+            raise ManagerException(
+                'Invalid manager dnssec config, strict must be a boolean'
+            )
+        self.log.info('_config_dnssec: strict=%s', strict)
+        return strict
 
     def _config_auto_arpa(self, manager_config, auto_arpa=False):
         auto_arpa = auto_arpa or manager_config.get('auto_arpa', False)
@@ -1048,6 +1072,14 @@ class Manager(object):
                     f'Zone {decoded_zone_name} is missing targets'
                 )
 
+            # Checked against all of the zone's configured targets, before
+            # eligible_targets narrows them, so that a partial run can't sign
+            # with one target while another serves the zone unsigned. Alias
+            # zones (skipped above) are covered by their source zone's check
+            # since they share its targets and dnssec config and can't be
+            # synced without it.
+            self._dnssec_guardrails(zone_name, config)
+
             processors = self._get_processors(decoded_zone_name, config)
             self.log.info('sync:     processors=%s', [p.id for p in processors])
 
@@ -1365,6 +1397,10 @@ class Manager(object):
                 source_zone = source_zone
                 continue
 
+            # Alias zones (skipped above) are covered by their source zone's
+            # check since they share its targets and dnssec config.
+            self._dnssec_guardrails(zone_name, config)
+
             try:
                 sources = config['sources']
             except KeyError:
@@ -1403,6 +1439,114 @@ class Manager(object):
                     f'Zone {decoded_zone_name}, unknown processor: {processor}'
                 )
 
+    def _zone_dnssec_config(self, zone_name, zone_config):
+        '''
+        Resolve and validate a zone's `dnssec` config.
+
+        Alias zones follow their source zone's setting; a missing source is
+        treated as unset here since sync and validate_configs raise their own
+        errors for bad aliases.
+
+        :return: The validated `dnssec` mapping or None if it isn't set.
+        '''
+        dnssec_config = zone_config
+        alias = zone_config.get('alias')
+        if alias:
+            dnssec_config = self.config['zones'].get(alias) or {}
+        dnssec = dnssec_config.get('dnssec')
+        if dnssec is not None:
+            if not isinstance(dnssec, dict):
+                raise ManagerException(
+                    f'Invalid dnssec config for zone {zone_name}, must be a mapping'
+                )
+            unknown = sorted(set(dnssec) - {'enabled'})
+            if unknown:
+                raise ManagerException(
+                    f'Invalid dnssec config for zone {zone_name}, unknown keys: {", ".join(unknown)}'
+                )
+            if 'enabled' in dnssec and not isinstance(dnssec['enabled'], bool):
+                raise ManagerException(
+                    f'Invalid dnssec config for zone {zone_name}, enabled must be a boolean'
+                )
+        return dnssec
+
+    def _dnssec_active_targets(self, zone_name, targets):
+        '''
+        Filter a zone's configured targets down to those actively serving it.
+
+        Every configured target is currently treated as active, i.e. serving
+        the zone, so this returns `targets` unchanged. This is the single
+        place to change when cold/standby/backup targets can be exempted or
+        detected; DNSSEC guardrail logic must go through it rather than
+        assuming configured targets are active.
+
+        :param zone_name: The zone's name.
+        :param targets: The zone's configured target provider objects.
+        :return: The targets actively serving the zone.
+        '''
+        return targets
+
+    def _dnssec_guardrails(self, zone_name, zone_config):
+        '''
+        Check a DNSSEC-enabled zone's active targets for configurations that
+        would break validation.
+
+        A resolver that gets an unsigned answer from one nameserver while a DS
+        exists at the parent treats the zone as bogus, so every active target
+        must sign. Two targets signing with unrelated keys fail validation as
+        well, and multi-signer configuration isn't supported yet, so at most
+        one active target may sign.
+
+        Only applies when the zone's resolved `dnssec.enabled` is True.
+        Violations raise a ManagerException when `manager.dnssec.strict` is
+        True (the default) and are logged as warnings otherwise.
+
+        :param zone_name: The zone's name.
+        :param zone_config: The zone's config; alias zones are checked against
+                            their source zone's targets.
+        '''
+        dnssec = self._zone_dnssec_config(zone_name, zone_config)
+        if not dnssec or dnssec.get('enabled') is not True:
+            return
+
+        targets_config = zone_config
+        alias = zone_config.get('alias')
+        if alias:
+            targets_config = self.config['zones'].get(alias) or {}
+        # unknown target names are skipped, sync reports them itself
+        targets = [
+            self.providers[name]
+            for name in targets_config.get('targets') or []
+            if name in self.providers
+        ]
+        targets = self._dnssec_active_targets(zone_name, targets)
+
+        unsigned = []
+        signing = []
+        for target in targets:
+            if getattr(target, 'SUPPORTS_DNSSEC', False):
+                signing.append(target.id)
+            else:
+                unsigned.append(target.id)
+
+        decoded_zone_name = idna_decode(zone_name)
+        violations = []
+        if unsigned:
+            violations.append(
+                f'Zone {decoded_zone_name} has dnssec enabled, but targets cannot sign it: {", ".join(unsigned)}; every active target must sign a DNSSEC-enabled zone'
+            )
+        if len(signing) > 1:
+            violations.append(
+                f'Zone {decoded_zone_name} has dnssec enabled with multiple signing targets: {", ".join(signing)}; multi-signer DNSSEC is not yet supported'
+            )
+
+        if not violations:
+            return
+        if self.dnssec_strict:
+            raise ManagerException('; '.join(violations))
+        for violation in violations:
+            self.log.warning(violation)
+
     def get_zone(self, zone_name):
         if not zone_name[-1] == '.':
             raise ManagerException(
@@ -1438,30 +1582,7 @@ class Manager(object):
                     )
                 mergers.append(merger)
 
-            # Per-zone DNSSEC config. Alias zones follow their source zone's
-            # setting; a missing source is treated as unset here since sync
-            # and validate_configs raise their own errors for bad aliases.
-            dnssec_config = zone
-            alias = zone.get('alias')
-            if alias:
-                dnssec_config = self.config['zones'].get(alias) or {}
-            dnssec = dnssec_config.get('dnssec')
-            if dnssec is not None:
-                if not isinstance(dnssec, dict):
-                    raise ManagerException(
-                        f'Invalid dnssec config for zone {zone_name}, must be a mapping'
-                    )
-                unknown = sorted(set(dnssec) - {'enabled'})
-                if unknown:
-                    raise ManagerException(
-                        f'Invalid dnssec config for zone {zone_name}, unknown keys: {", ".join(unknown)}'
-                    )
-                if 'enabled' in dnssec and not isinstance(
-                    dnssec['enabled'], bool
-                ):
-                    raise ManagerException(
-                        f'Invalid dnssec config for zone {zone_name}, enabled must be a boolean'
-                    )
+            dnssec = self._zone_dnssec_config(zone_name, zone)
 
             return Zone(
                 idna_encode(zone_name),
