@@ -10,7 +10,7 @@ from unittest.mock import MagicMock, call
 from helpers import DnssecProvider
 
 from octodns.processor.base import BaseProcessor
-from octodns.provider import SupportsException
+from octodns.provider import ProviderException, SupportsException
 from octodns.provider.base import BaseProvider
 from octodns.provider.plan import Plan, UnsafePlan
 from octodns.record import Create, Delete, Record, Update
@@ -940,7 +940,7 @@ class TestBaseProvider(TestCase):
         provider = HelperProvider(changes)
         provider.SUPPORTS_DNSSEC = True
         # already in the desired state, no dnssec meta
-        provider._dnssec_enabled = lambda zone: True
+        provider._dnssec_state = lambda zone: {'signing': True}
         provider.strict_supports = True
 
         plan = provider.plan(zone)
@@ -952,7 +952,7 @@ class TestBaseProvider(TestCase):
         zone, changes = self._dnssec_zone_and_changes({'enabled': False})
         provider = HelperProvider(changes)
         provider.SUPPORTS_DNSSEC = True
-        provider._dnssec_enabled = lambda zone: False
+        provider._dnssec_state = lambda zone: {'signing': False}
         plan = provider.plan(zone)
         self.assertEqual({'enabled': False}, plan.desired.dnssec)
 
@@ -993,13 +993,207 @@ class TestBaseProvider(TestCase):
             plan = provider.plan(zone)
             self.assertEqual(dnssec or {}, plan.desired.dnssec)
 
-    def test_dnssec_enabled_base(self):
+    def test_dnssec_state_base(self):
         with self.assertRaises(NotImplementedError) as ctx:
-            HelperProvider()._dnssec_enabled(Zone('unit.tests.', []))
+            HelperProvider()._dnssec_state(Zone('unit.tests.', []))
         self.assertEqual(
-            'Abstract base class, _dnssec_enabled method missing',
+            'Abstract base class, _dnssec_state method missing',
             str(ctx.exception),
         )
+
+    def test_dnssec_ops_constants(self):
+        self.assertEqual('enable', BaseProvider.DNSSEC_OP_ENABLE)
+        self.assertEqual('withdraw_ds', BaseProvider.DNSSEC_OP_WITHDRAW_DS)
+        self.assertEqual('stop_signing', BaseProvider.DNSSEC_OP_STOP_SIGNING)
+        self.assertFalse(HelperProvider().SUPPORTS_DNSSEC_DS_WITHDRAWAL)
+
+    def test_dnssec_normalize_state(self):
+        provider = DnssecProvider('test')
+        zone = Zone('unit.tests.', [])
+
+        # defaults filled in
+        self.assertEqual(
+            {
+                'signing': None,
+                'ds_withdrawal_requested': False,
+                'parent_ds_seen': None,
+                'in_progress': False,
+                'can_stop_signing': True,
+                'provider_state': None,
+            },
+            provider._dnssec_normalize_state(zone, {'signing': None}),
+        )
+
+        # everything provided is kept, and the input isn't modified
+        state = {
+            'signing': True,
+            'ds_withdrawal_requested': True,
+            'parent_ds_seen': False,
+            'in_progress': True,
+            'can_stop_signing': False,
+            'provider_state': 'SIGNING',
+        }
+        self.assertEqual(
+            state, provider._dnssec_normalize_state(zone, dict(state))
+        )
+
+        # signing is required
+        with self.assertRaises(ProviderException) as ctx:
+            provider._dnssec_normalize_state(zone, {'in_progress': True})
+        self.assertEqual(
+            'test: invalid DNSSEC state for unit.tests., missing signing',
+            str(ctx.exception),
+        )
+
+        # unknown keys are rejected
+        with self.assertRaises(ProviderException) as ctx:
+            provider._dnssec_normalize_state(
+                zone, {'signing': True, 'nope': 1, 'algo': 13}
+            )
+        self.assertEqual(
+            'test: invalid DNSSEC state for unit.tests., unknown keys: algo, nope',
+            str(ctx.exception),
+        )
+
+        # and errors surface from planning
+        provider.dnssec_state['unit.tests.'] = {'enabled': True}
+        zone = Zone('unit.tests.', [], dnssec={'enabled': True})
+        with self.assertRaises(ProviderException):
+            provider.plan(zone)
+
+    def _dnssec_ops(self, provider, enabled, **state):
+        zone = Zone('unit.tests.', [])
+        return provider._dnssec_operations(
+            provider._dnssec_normalize_state(zone, state), enabled
+        )
+
+    def test_dnssec_operations_in_progress(self):
+        provider = DnssecProvider('test')
+        for enabled in (True, False):
+            for signing in (True, False, None):
+                with self.assertLogs('DnssecProvider', 'WARNING') as lc:
+                    self.assertEqual(
+                        [],
+                        self._dnssec_ops(
+                            provider, enabled, signing=signing, in_progress=True
+                        ),
+                    )
+                self.assertEqual(
+                    [
+                        'WARNING:DnssecProvider:DNSSEC operation in progress at '
+                        'the provider, no DNSSEC change planned'
+                    ],
+                    lc.output,
+                )
+
+    def test_dnssec_operations_enable(self):
+        provider = DnssecProvider('test')
+        enable = [provider.DNSSEC_OP_ENABLE]
+
+        # already signed
+        self.assertEqual([], self._dnssec_ops(provider, True, signing=True))
+        # not signed or unknown
+        self.assertEqual(
+            enable, self._dnssec_ops(provider, True, signing=False)
+        )
+        self.assertEqual(enable, self._dnssec_ops(provider, True, signing=None))
+        # signed, but a DS withdrawal has been requested, cancel it
+        self.assertEqual(
+            enable,
+            self._dnssec_ops(
+                provider, True, signing=True, ds_withdrawal_requested=True
+            ),
+        )
+        # can_stop_signing doesn't matter when enabling
+        self.assertEqual(
+            [],
+            self._dnssec_ops(
+                provider, True, signing=True, can_stop_signing=False
+            ),
+        )
+
+    def test_dnssec_operations_disable(self):
+        provider = DnssecProvider('test')
+        stop = [provider.DNSSEC_OP_STOP_SIGNING]
+
+        # not signed, nothing to do
+        self.assertEqual([], self._dnssec_ops(provider, False, signing=False))
+        # signed or unknown, stop signing
+        self.assertEqual(stop, self._dnssec_ops(provider, False, signing=True))
+        self.assertEqual(stop, self._dnssec_ops(provider, False, signing=None))
+        # a withdrawal is requested (by something else), still stop signing
+        self.assertEqual(
+            stop,
+            self._dnssec_ops(
+                provider, False, signing=True, ds_withdrawal_requested=True
+            ),
+        )
+
+    def test_dnssec_operations_disable_withdrawal(self):
+        provider = DnssecProvider('test')
+        provider.SUPPORTS_DNSSEC_DS_WITHDRAWAL = True
+
+        # first step withdraws the DS, never alongside stop_signing
+        for signing in (True, None):
+            self.assertEqual(
+                [provider.DNSSEC_OP_WITHDRAW_DS],
+                self._dnssec_ops(provider, False, signing=signing),
+            )
+        # once requested, the next step stops signing
+        self.assertEqual(
+            [provider.DNSSEC_OP_STOP_SIGNING],
+            self._dnssec_ops(
+                provider, False, signing=True, ds_withdrawal_requested=True
+            ),
+        )
+        # not signed, nothing to do
+        self.assertEqual([], self._dnssec_ops(provider, False, signing=False))
+
+    def test_dnssec_operations_cant_stop_signing(self):
+        provider = DnssecProvider('test', strict_supports=False)
+        provider.SUPPORTS_DNSSEC_DS_WITHDRAWAL = True
+        for signing in (True, None):
+            with self.assertLogs('DnssecProvider', 'WARNING') as lc:
+                self.assertEqual(
+                    [],
+                    self._dnssec_ops(
+                        provider, False, signing=signing, can_stop_signing=False
+                    ),
+                )
+            self.assertEqual(
+                [
+                    'WARNING:DnssecProvider:DNSSEC can not be disabled for '
+                    'this zone; leaving it signed'
+                ],
+                lc.output,
+            )
+        # not signed, nothing to complain about
+        self.assertEqual(
+            [],
+            self._dnssec_ops(
+                provider, False, signing=False, can_stop_signing=False
+            ),
+        )
+
+        provider = DnssecProvider('test', strict_supports=True)
+        with self.assertRaises(SupportsException) as ctx:
+            self._dnssec_ops(
+                provider, False, signing=True, can_stop_signing=False
+            )
+        self.assertEqual(
+            'test: DNSSEC can not be disabled for this zone', str(ctx.exception)
+        )
+
+    def _dnssec_meta(self, enabled, operations, **state):
+        normalized = dict(BaseProvider.DNSSEC_STATE_DEFAULTS)
+        normalized.update(state)
+        return {
+            'dnssec': {
+                'state': normalized,
+                'enabled': enabled,
+                'operations': operations,
+            }
+        }
 
     def test_plan_dnssec_meta(self):
         # not supported, hook isn't consulted
@@ -1007,38 +1201,71 @@ class TestBaseProvider(TestCase):
         provider.SUPPORTS_DNSSEC = False
         zone = Zone('unit.tests.', [], dnssec={'enabled': True})
         self.assertIsNone(provider._plan_dnssec_meta(zone))
-        self.assertEqual([], provider.dnssec_enabled_calls)
+        self.assertEqual([], provider.dnssec_state_calls)
 
         # supported, but enabled unset, hook isn't consulted
         provider = DnssecProvider('test')
         for dnssec in (None, {}):
             zone = Zone('unit.tests.', [], dnssec=dnssec)
             self.assertIsNone(provider._plan_dnssec_meta(zone))
-        self.assertEqual([], provider.dnssec_enabled_calls)
+        self.assertEqual([], provider.dnssec_state_calls)
 
-        # already matches
-        for state in (True, False):
+        # already matches, no operations
+        for signing in (True, False):
             provider = DnssecProvider(
-                'test', dnssec_state={'unit.tests.': state}
+                'test', dnssec_state={'unit.tests.': {'signing': signing}}
             )
-            zone = Zone('unit.tests.', [], dnssec={'enabled': state})
+            zone = Zone('unit.tests.', [], dnssec={'enabled': signing})
             self.assertIsNone(provider._plan_dnssec_meta(zone))
-            self.assertEqual(['unit.tests.'], provider.dnssec_enabled_calls)
+            self.assertEqual(['unit.tests.'], provider.dnssec_state_calls)
 
-        # differs, enabling, zone unknown to the provider counts as unsigned
+        # in progress, no operations
+        provider = DnssecProvider(
+            'test',
+            dnssec_state={
+                'unit.tests.': {'signing': None, 'in_progress': True}
+            },
+        )
+        zone = Zone('unit.tests.', [], dnssec={'enabled': True})
+        with self.assertLogs('DnssecProvider', 'WARNING'):
+            self.assertIsNone(provider._plan_dnssec_meta(zone))
+
+        # enabling, zone unknown to the provider counts as unsigned
         provider = DnssecProvider('test')
         zone = Zone('unit.tests.', [], dnssec={'enabled': True})
         self.assertEqual(
-            {'dnssec': {'enabled': {'existing': False, 'desired': True}}},
+            self._dnssec_meta(True, ['enable'], signing=False),
             provider._plan_dnssec_meta(zone),
         )
-        self.assertEqual(['unit.tests.'], provider.dnssec_enabled_calls)
+        self.assertEqual(['unit.tests.'], provider.dnssec_state_calls)
 
-        # differs, disabling
-        provider = DnssecProvider('test', dnssec_state={'unit.tests.': True})
+        # disabling, the observed state is passed through normalized
+        provider = DnssecProvider(
+            'test',
+            dnssec_state={
+                'unit.tests.': {'signing': True, 'provider_state': 'ACTIVE'}
+            },
+        )
         zone = Zone('unit.tests.', [], dnssec={'enabled': False})
         self.assertEqual(
-            {'dnssec': {'enabled': {'existing': True, 'desired': False}}},
+            self._dnssec_meta(
+                False, ['stop_signing'], signing=True, provider_state='ACTIVE'
+            ),
+            provider._plan_dnssec_meta(zone),
+        )
+
+        # provider overriding _dnssec_operations
+        class MultiStepProvider(DnssecProvider):
+            def _dnssec_operations(self, state, enabled):
+                return ['withdraw_ds', 'stop_signing']
+
+        provider = MultiStepProvider(
+            'test', dnssec_state={'unit.tests.': {'signing': True}}
+        )
+        self.assertEqual(
+            self._dnssec_meta(
+                False, ['withdraw_ds', 'stop_signing'], signing=True
+            ),
             provider._plan_dnssec_meta(zone),
         )
 
@@ -1049,7 +1276,7 @@ class TestBaseProvider(TestCase):
         plan = provider.plan(zone)
         self.assertIsInstance(plan, Plan)
         self.assertEqual([], plan.changes)
-        expected = {'dnssec': {'enabled': {'existing': False, 'desired': True}}}
+        expected = self._dnssec_meta(True, ['enable'], signing=False)
         self.assertEqual(expected, plan.meta)
         # meta must be serializable, it's part of the plan checksum
         self.assertEqual(
@@ -1058,30 +1285,61 @@ class TestBaseProvider(TestCase):
 
         # nothing to count, but _apply is called and acts on the meta
         self.assertEqual(0, provider.apply(plan))
-        self.assertEqual({'unit.tests.': True}, provider.dnssec_state)
+        self.assertEqual(
+            {'unit.tests.': {'signing': True}}, provider.dnssec_state
+        )
+        self.assertEqual([('unit.tests.', 'enable')], provider.dnssec_applied)
 
         # now in sync, no plan
         self.assertIsNone(provider.plan(zone))
 
+    def test_plan_dnssec_withdrawal_steps(self):
+        provider = DnssecProvider(
+            'test', dnssec_state={'unit.tests.': {'signing': True}}
+        )
+        provider.SUPPORTS_DNSSEC_DS_WITHDRAWAL = True
+        zone = Zone('unit.tests.', [], dnssec={'enabled': False})
+
+        # first sync asks for the DS to be withdrawn
+        plan = provider.plan(zone)
+        self.assertEqual(['withdraw_ds'], plan.meta['dnssec']['operations'])
+        provider.apply(plan)
+        # second stops signing
+        plan = provider.plan(zone)
+        self.assertEqual(['stop_signing'], plan.meta['dnssec']['operations'])
+        self.assertTrue(plan.meta['dnssec']['state']['ds_withdrawal_requested'])
+        provider.apply(plan)
+        # then it's done
+        self.assertIsNone(provider.plan(zone))
+        self.assertEqual(
+            [('unit.tests.', 'withdraw_ds'), ('unit.tests.', 'stop_signing')],
+            provider.dnssec_applied,
+        )
+
     def test_plan_dnssec_meta_and_changes(self):
-        provider = DnssecProvider('test', dnssec_state={'unit.tests.': True})
+        provider = DnssecProvider(
+            'test', dnssec_state={'unit.tests.': {'signing': True}}
+        )
         zone, _ = self._dnssec_zone_and_changes({'enabled': False})
 
         plan = provider.plan(zone)
         self.assertEqual(1, len(plan.changes))
         self.assertIsInstance(plan.changes[0], Create)
         self.assertEqual(
-            {'dnssec': {'enabled': {'existing': True, 'desired': False}}},
-            plan.meta,
+            self._dnssec_meta(False, ['stop_signing'], signing=True), plan.meta
         )
         self.assertEqual(1, provider.apply(plan))
-        self.assertEqual({'unit.tests.': False}, provider.dnssec_state)
+        self.assertEqual(
+            {'unit.tests.': {'signing': False}}, provider.dnssec_state
+        )
 
     def test_plan_dnssec_in_sync(self):
-        provider = DnssecProvider('test', dnssec_state={'unit.tests.': True})
+        provider = DnssecProvider(
+            'test', dnssec_state={'unit.tests.': {'signing': True}}
+        )
         zone = Zone('unit.tests.', [], dnssec={'enabled': True})
         self.assertIsNone(provider.plan(zone))
-        self.assertEqual(['unit.tests.'], provider.dnssec_enabled_calls)
+        self.assertEqual(['unit.tests.'], provider.dnssec_state_calls)
 
         # record changes without dnssec meta apply without touching the state
         zone, _ = self._dnssec_zone_and_changes({'enabled': True})
@@ -1089,7 +1347,10 @@ class TestBaseProvider(TestCase):
         self.assertEqual(1, len(plan.changes))
         self.assertIsNone(plan.meta)
         self.assertEqual(1, provider.apply(plan))
-        self.assertEqual({'unit.tests.': True}, provider.dnssec_state)
+        self.assertEqual(
+            {'unit.tests.': {'signing': True}}, provider.dnssec_state
+        )
+        self.assertEqual([], provider.dnssec_applied)
 
     def test_plan_meta_override_merges_dnssec(self):
         class OwnMetaProvider(DnssecProvider):
@@ -1101,16 +1362,12 @@ class TestBaseProvider(TestCase):
         provider = OwnMetaProvider('test')
         zone = Zone('unit.tests.', [], dnssec={'enabled': True})
         plan = provider.plan(zone)
-        self.assertEqual(
-            {
-                'plan': {'existing': 'free', 'desired': 'pro'},
-                'dnssec': {'enabled': {'existing': False, 'desired': True}},
-            },
-            plan.meta,
-        )
+        expected = {'plan': {'existing': 'free', 'desired': 'pro'}}
+        expected.update(self._dnssec_meta(True, ['enable'], signing=False))
+        self.assertEqual(expected, plan.meta)
 
         # dnssec in sync, only the provider's own meta remains
-        provider.dnssec_state['unit.tests.'] = True
+        provider.dnssec_state['unit.tests.'] = {'signing': True}
         plan = provider.plan(zone)
         self.assertEqual(
             {'plan': {'existing': 'free', 'desired': 'pro'}}, plan.meta
