@@ -802,6 +802,51 @@ class TestManager(TestCase):
             tc = manager.sync(checksum=checksum)
             self.assertEqual(28, tc)
 
+    def test_checksum_covers_zone_and_target(self):
+        with TemporaryDirectory() as tmpdir:
+            # two zones with identical content, each with two targets
+            for zone_name in ('a.tests.', 'b.tests.'):
+                with open(join(tmpdir.dirname, f'{zone_name}yaml'), 'w') as fh:
+                    fh.write('www:\n  type: A\n  value: 1.2.3.4\n')
+            config_filename = join(tmpdir.dirname, 'config.yaml')
+            with open(config_filename, 'w') as fh:
+                fh.write(f'''providers:
+  in:
+    class: octodns.provider.yaml.YamlProvider
+    directory: {tmpdir.dirname}
+  one:
+    class: octodns.provider.yaml.YamlProvider
+    directory: {tmpdir.dirname}/one
+  two:
+    class: octodns.provider.yaml.YamlProvider
+    directory: {tmpdir.dirname}/two
+zones:
+  a.tests.:
+    sources: [in]
+    targets: [one, two]
+  b.tests.:
+    sources: [in]
+    targets: [one, two]
+''')
+            manager = Manager(config_filename, enable_checksum=True)
+
+            def computed(zone, target):
+                with self.assertRaises(ManagerException) as ctx:
+                    manager.sync(
+                        eligible_zones=[zone],
+                        eligible_targets=[target],
+                        checksum='xyz',
+                    )
+                return str(ctx.exception).rsplit('=', 1)[1]
+
+            a_one = computed('a.tests.', 'one')
+            # same change, different zone
+            self.assertNotEqual(a_one, computed('b.tests.', 'one'))
+            # same change, different target
+            self.assertNotEqual(a_one, computed('a.tests.', 'two'))
+            # stable for the same zone & target
+            self.assertEqual(a_one, computed('a.tests.', 'one'))
+
     def test_idna_eligible_zones(self):
         # loading w/simple, but we'll be blowing it away and doing some manual
         # stuff
@@ -901,6 +946,38 @@ class TestManager(TestCase):
                 'unit.tests. sinced it is aliased',
                 str(ctx.exception),
             )
+
+    def test_aliases_eligible(self):
+        with TemporaryDirectory() as tmpdir:
+            dump = join(tmpdir.dirname, 'dump')
+            dump2 = join(tmpdir.dirname, 'dump2')
+            environ['YAML_TMP_DIR'] = dump
+            environ['YAML_TMP_DIR2'] = dump2
+
+            # alias zones are only planned against their source zone's
+            # eligible targets
+            tc = Manager(get_config_filename('alias-zone-eligible.yaml')).sync(
+                dry_run=False, eligible_targets=['dump']
+            )
+            # unit.tests. and its alias, both to dump only
+            self.assertEqual(2 * 22, tc)
+            self.assertTrue(isfile(join(dump, 'unit.tests.yaml')))
+            self.assertTrue(isfile(join(dump, 'alias.tests.yaml')))
+            self.assertFalse(isfile(join(dump2, 'unit.tests.yaml')))
+            self.assertFalse(isfile(join(dump2, 'alias.tests.yaml')))
+
+            # when the source zone is skipped for having no eligible targets
+            # its aliases are skipped as well
+            tc = Manager(get_config_filename('alias-zone-eligible.yaml')).sync(
+                eligible_targets=['nope']
+            )
+            self.assertEqual(0, tc)
+
+            # same when it's skipped for having no eligible sources
+            tc = Manager(get_config_filename('alias-zone-eligible.yaml')).sync(
+                eligible_sources=['other']
+            )
+            self.assertEqual(0, tc)
 
     def test_compare(self):
         with TemporaryDirectory() as tmpdir:
