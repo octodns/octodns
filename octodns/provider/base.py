@@ -39,7 +39,7 @@ class BaseProvider(BaseSource):
     - **_plan_meta(existing, desired, changes)**: Add metadata to the plan
     - **_dnssec_state(zone)**: Report a zone's observed DNSSEC state;
       required when ``SUPPORTS_DNSSEC`` is True
-    - **_dnssec_operations(state, enabled)**: Choose the DNSSEC operations
+    - **_dnssec_operations(zone, state, enabled)**: Choose the DNSSEC operations
       to plan
 
     Example provider configuration::
@@ -485,7 +485,7 @@ class BaseProvider(BaseSource):
             normalized[key] = state.get(key, default)
         return normalized
 
-    def _dnssec_operations(self, state, enabled):
+    def _dnssec_operations(self, zone, state, enabled):
         '''
         Choose the DNSSEC operations to plan for a zone.
 
@@ -504,6 +504,8 @@ class BaseProvider(BaseSource):
 
         Providers may override this to plan their own sequence.
 
+        :param zone: The zone being planned.
+        :type zone: octodns.zone.Zone
         :param state: The normalized observed state, see
                       :meth:`_dnssec_state`.
         :type state: dict
@@ -516,7 +518,8 @@ class BaseProvider(BaseSource):
         '''
         if state['in_progress']:
             self.log.warning(
-                'DNSSEC operation in progress at the provider, no DNSSEC change planned'
+                'DNSSEC operation in progress at the provider for %s, no DNSSEC change planned',
+                zone.decoded_name,
             )
             return []
         if enabled:
@@ -530,7 +533,8 @@ class BaseProvider(BaseSource):
             return []
         if not state['can_stop_signing']:
             self.supports_warn_or_except(
-                'DNSSEC can not be disabled for this zone', 'leaving it signed'
+                f'DNSSEC can not be disabled for {zone.decoded_name}',
+                'leaving it signed',
             )
             return []
         if (
@@ -568,7 +572,7 @@ class BaseProvider(BaseSource):
         state = self._dnssec_normalize_state(
             desired, self._dnssec_state(desired)
         )
-        operations = self._dnssec_operations(state, enabled)
+        operations = self._dnssec_operations(desired, state, enabled)
         if not operations:
             return None
         return {
