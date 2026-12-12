@@ -168,8 +168,13 @@ class DnssecProvider(PlannableProvider):
     SUPPORTS_DNSSEC = True
     DNSSEC_ALGORITHMS = frozenset((13,))
 
-    def __init__(self, *args, dnssec_state=None, **kwargs):
+    def __init__(
+        self, *args, dnssec_state=None, dnssec_always_signs=False, **kwargs
+    ):
         super().__init__(*args, **kwargs)
+        # always signing providers report can_stop_signing False, see
+        # _dnssec_state
+        self.DNSSEC_ALWAYS_SIGNS = dnssec_always_signs
         # zone name -> observed state dict as returned by _dnssec_state,
         # missing means unsigned
         self.dnssec_state = {
@@ -181,7 +186,10 @@ class DnssecProvider(PlannableProvider):
 
     def _dnssec_state(self, zone):
         self.dnssec_state_calls.append(zone.name)
-        return dict(self.dnssec_state.get(zone.name, {'signing': False}))
+        state = dict(self.dnssec_state.get(zone.name, {'signing': False}))
+        if self.DNSSEC_ALWAYS_SIGNS:
+            state.setdefault('can_stop_signing', False)
+        return state
 
     def _apply(self, plan):
         dnssec = (plan.meta or {}).get('dnssec')
