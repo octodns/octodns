@@ -28,7 +28,6 @@ class BaseSource(object):
     - **SUPPORTS_DNSSEC**: Support for managing zone DNSSEC signing (default: False)
     - **SUPPORTS_DNSSEC_MULTI_SIGNER**: Support for multi-signer DNSSEC setups (default: False)
     - **SUPPORTS_DNSSEC_DS_WITHDRAWAL**: Support for asking the parent to withdraw a zone's DS records while still signing (default: False)
-    - **DNSSEC_ALGORITHMS**: Set of DNSSEC algorithm numbers the provider can sign with (default: empty ``frozenset``)
 
     Example usage::
 
@@ -57,8 +56,6 @@ class BaseSource(object):
     SUPPORTS_DNSSEC = False
     SUPPORTS_DNSSEC_MULTI_SIGNER = False
     SUPPORTS_DNSSEC_DS_WITHDRAWAL = False
-    # DNSSEC algorithm numbers the provider can sign with
-    DNSSEC_ALGORITHMS = frozenset()
 
     def __init__(self, id):
         '''
