@@ -99,6 +99,11 @@ class Manager(object):
     @classmethod
     def _plan_keyer(cls, p):
         plan = p[1]
+        # Key on the plan's zone so that plans without record changes, e.g. a
+        # child zone that only starts signing, still sort ahead of their
+        # parents
+        if plan.desired is not None:
+            return len(plan.desired.name)
         return len(plan.changes[0].record.zone.name) if plan.changes else 0
 
     def __init__(
@@ -1077,14 +1082,6 @@ class Manager(object):
                     f'Zone {decoded_zone_name} is missing targets'
                 )
 
-            # Checked against all of the zone's configured targets, before
-            # eligible_targets narrows them, so that a partial run can't sign
-            # with one target while another serves the zone unsigned. Alias
-            # zones (skipped above) are covered by their source zone's check
-            # since they share its targets and dnssec config and can't be
-            # synced without it.
-            self._dnssec_guardrails(zone_name, config)
-
             processors = self._get_processors(decoded_zone_name, config)
             self.log.info('sync:     processors=%s', [p.id for p in processors])
 
@@ -1101,6 +1098,14 @@ class Manager(object):
                 # time/resources
                 self.log.info('sync:   no eligible targets, skipping')
                 continue
+
+            # Only zones that take part in this run are checked, but against
+            # all of their configured targets, not just the eligible ones, so
+            # that a partial run can't sign with one target while another
+            # serves the zone unsigned. Alias zones (skipped above) are covered
+            # by their source zone's check since they share its targets and
+            # dnssec config and can't be synced without it.
+            self._dnssec_guardrails(zone_name, config)
 
             self.log.info('sync:     targets=%s', targets)
 
@@ -1372,6 +1377,10 @@ class Manager(object):
 
             zone.validate(lenient=lenient)
 
+            # dump is a record export, DNSSEC signing intent isn't something
+            # the output provider should act on (or reject), drop it
+            zone.dnssec = {}
+
             plan = target.plan(zone)
             if plan is None:
                 plan = Plan(zone, zone, [], False)
@@ -1522,10 +1531,10 @@ class Manager(object):
             dnssec = meta.get('dnssec')
             if not isinstance(dnssec, dict):
                 continue
-            enabled = dnssec.get('enabled')
+            operations = dnssec.get('operations')
             if (
-                not isinstance(enabled, dict)
-                or enabled.get('desired') is not False
+                not isinstance(operations, list)
+                or BaseProvider.DNSSEC_OP_STOP_SIGNING not in operations
             ):
                 continue
 
@@ -1610,7 +1619,12 @@ class Manager(object):
         well, and multi-signer configuration isn't supported yet, so at most
         one active target may sign.
 
-        Only applies when the zone's resolved `dnssec.enabled` is True.
+        Whenever the zone's resolved `dnssec.enabled` is set, True or False,
+        every configured target must be a known provider. An unknown one
+        always raises a ManagerException, whatever `manager.dnssec.strict`
+        says.
+
+        The signing checks only apply when `dnssec.enabled` is True.
         Violations raise a ManagerException when `manager.dnssec.strict` is
         True (the default) and are logged as warnings otherwise.
 
@@ -1619,19 +1633,29 @@ class Manager(object):
                             their source zone's targets.
         '''
         dnssec = self._zone_dnssec_config(zone_name, zone_config)
-        if not dnssec or dnssec.get('enabled') is not True:
+        if not dnssec or dnssec.get('enabled') is None:
             return
 
+        decoded_zone_name = idna_decode(zone_name)
         targets_config = zone_config
         alias = zone_config.get('alias')
         if alias:
             targets_config = self.config['zones'].get(alias) or {}
-        # unknown target names are skipped, sync reports them itself
-        targets = [
-            self.providers[name]
-            for name in targets_config.get('targets') or []
-            if name in self.providers
-        ]
+        # Every configured target must resolve, sync only reports unknown
+        # targets that are eligible for the run, and a partial run must not
+        # change signing while part of the zone's configuration is unknown.
+        targets = []
+        for name in targets_config.get('targets') or []:
+            try:
+                targets.append(self.providers[name])
+            except KeyError:
+                raise ManagerException(
+                    f'Zone {decoded_zone_name}, unknown target: {name}'
+                )
+
+        if dnssec['enabled'] is not True:
+            return
+
         targets = self._dnssec_active_targets(zone_name, targets)
 
         unsigned = []
@@ -1642,7 +1666,6 @@ class Manager(object):
             else:
                 unsigned.append(target.id)
 
-        decoded_zone_name = idna_decode(zone_name)
         violations = []
         if unsigned:
             violations.append(
