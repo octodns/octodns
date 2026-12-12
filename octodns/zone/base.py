@@ -144,6 +144,7 @@ class Zone(object):
         context=None,
         validators=None,
         mergers=None,
+        dnssec=None,
     ):
         '''
         Initialize a DNS zone.
@@ -200,6 +201,14 @@ class Zone(object):
                     raised. Passing an empty list or ``None`` disables merging
                     (the default behavior).
         :type mergers: list or None
+        :param dnssec: Optional per-zone DNSSEC configuration, e.g.
+                    ``{'enabled': True}``. ``enabled`` is tri-state: absent
+                    leaves the provider's current signing setting untouched,
+                    ``True`` ensures signing is on, and ``False`` ensures it
+                    is off. A shallow copy is stored so callers can't mutate
+                    the zone's config after the fact; ``None`` is stored as an
+                    empty dict.
+        :type dnssec: dict or None
 
         :raises InvalidNameError: If the zone name is invalid (missing trailing
                                   dot, contains double dots, or has whitespace).
@@ -258,6 +267,11 @@ class Zone(object):
         # Optional mergers combined left-to-right in add_record when a
         # duplicate is detected. Forwarded unchanged by copy().
         self.mergers = mergers or []
+
+        # Per-zone DNSSEC config. Always a dict, shallow-copied so a target
+        # can adjust its own copy without affecting the caller's or other
+        # targets'. Forwarded by copy().
+        self.dnssec = dict(dnssec) if dnssec else {}
 
         # Copy-on-write semantics support, when `not None` this property will
         # point to a location with records for this `Zone`. Once `hydrated`
@@ -855,6 +869,7 @@ class Zone(object):
             context=self.context,
             validators=self.validators_config,
             mergers=self.mergers,
+            dnssec=self.dnssec,
         )
         copy._origin = self
         return copy

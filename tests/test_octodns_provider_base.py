@@ -918,6 +918,75 @@ class TestBaseProvider(TestCase):
         self.assertEqual('minimal: Hello World!', str(ctx.exception))
         strict.log.warning.assert_not_called()
 
+    def test_dnssec_flag_defaults(self):
+        provider = HelperProvider()
+        self.assertFalse(provider.SUPPORTS_DNSSEC)
+        self.assertFalse(provider.SUPPORTS_DNSSEC_MULTI_SIGNER)
+        self.assertEqual(frozenset(), provider.DNSSEC_ALGORITHMS)
+
+    def _dnssec_zone_and_changes(self, dnssec):
+        zone = Zone('unit.tests.', [], dnssec=dnssec)
+        record = Record.new(
+            zone, 'a', {'ttl': 30, 'type': 'A', 'value': '1.2.3.4'}
+        )
+        zone.add_record(record)
+        return zone, [Create(record)]
+
+    def test_plan_dnssec_supported(self):
+        zone, changes = self._dnssec_zone_and_changes({'enabled': True})
+        provider = HelperProvider(changes)
+        provider.SUPPORTS_DNSSEC = True
+        provider.strict_supports = True
+
+        plan = provider.plan(zone)
+        self.assertEqual({'enabled': True}, plan.desired.dnssec)
+        # plan's desired is a copy, not the caller's zone
+        self.assertIsNot(zone, plan.desired)
+
+        # enabled: False is carried through as well
+        zone, changes = self._dnssec_zone_and_changes({'enabled': False})
+        provider = HelperProvider(changes)
+        provider.SUPPORTS_DNSSEC = True
+        plan = provider.plan(zone)
+        self.assertEqual({'enabled': False}, plan.desired.dnssec)
+
+    def test_plan_dnssec_unsupported_strict(self):
+        zone, changes = self._dnssec_zone_and_changes({'enabled': True})
+        provider = HelperProvider(changes)
+        provider.strict_supports = True
+
+        with self.assertRaises(SupportsException) as ctx:
+            provider.plan(zone)
+        self.assertEqual(
+            'test: DNSSEC not supported for unit.tests.', str(ctx.exception)
+        )
+
+    def test_plan_dnssec_unsupported_non_strict(self):
+        zone, changes = self._dnssec_zone_and_changes({'enabled': True})
+        provider = HelperProvider(changes)
+        provider.strict_supports = False
+
+        with self.assertLogs('HelperProvider', level='WARNING') as lc:
+            plan = provider.plan(zone)
+        self.assertIn(
+            'WARNING:HelperProvider:DNSSEC not supported for unit.tests.; '
+            'ignoring dnssec config',
+            lc.output,
+        )
+        # cleared on this target's desired
+        self.assertEqual({}, plan.desired.dnssec)
+        # caller's zone is untouched
+        self.assertEqual({'enabled': True}, zone.dnssec)
+
+    def test_plan_dnssec_unsupported_disabled_or_unset(self):
+        for dnssec in ({'enabled': False}, {}, None):
+            zone, changes = self._dnssec_zone_and_changes(dnssec)
+            provider = HelperProvider(changes)
+            # strict so any warning would raise
+            provider.strict_supports = True
+            plan = provider.plan(zone)
+            self.assertEqual(dnssec or {}, plan.desired.dnssec)
+
 
 class TestBaseProviderSupportsRootNs(TestCase):
     class Provider(BaseProvider):
