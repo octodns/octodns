@@ -1,0 +1,8 @@
+---
+disable:
+  type: DS
+  value:
+    algorithm: 13
+    digest: abababababababababababababababababababababababababababababababab
+    digest_type: 2
+    key_tag: 12345

@@ -28,6 +28,12 @@ def main():
         help='Acknowledge that significant changes are being made and do them',
     )
     parser.add_argument(
+        '--force-dnssec-disable',
+        action='store_true',
+        default=False,
+        help='Stop DNSSEC signing for zones without the DS safety checks. Without this flag, before a plan that stops signing a zone can proceed octoDNS refuses if another plan in the same sync creates or updates the zone\'s DS records, or if a live DNS query for the zone\'s DS records finds one or fails. The query is one resolver\'s view of the parent and an empty answer doesn\'t prove removal: confirm the DS records are gone at the parent and let their TTL expire before signing stops. This one flag skips both checks. --force does not skip them',
+    )
+    parser.add_argument(
         '--checksum',
         default=None,
         help="Provide the expected checksum, apply will only continue if it matches the plan's computed checksum",
@@ -63,6 +69,7 @@ def main():
         dry_run=not args.doit,
         force=args.force,
         checksum=args.checksum,
+        force_dnssec_disable=args.force_dnssec_disable,
     )
 
 

@@ -6,8 +6,11 @@ import warnings
 from os import environ, listdir, remove
 from os.path import dirname, isfile, join
 from unittest import TestCase
-from unittest.mock import MagicMock, patch
+from unittest.mock import MagicMock, call, patch
 
+import dns.exception
+import dns.resolver
+from dns.rdata import from_text as Rdata_from_text
 from helpers import (
     DummySecrets,
     DynamicProvider,
@@ -32,7 +35,12 @@ from octodns.manager import (
 )
 from octodns.merge import CaaMerger, TxtMerger
 from octodns.processor.base import BaseProcessor
-from octodns.provider.plan import Plan
+from octodns.provider.plan import (
+    DnssecDisableUnsafe,
+    Plan,
+    RootNsChange,
+    UnsafePlan,
+)
 from octodns.provider.yaml import YamlProvider
 from octodns.record import Create, Delete, Record, Update
 from octodns.record.exception import ValidationError as RecordValidationError
@@ -2424,6 +2432,427 @@ zones:
         with self.assertLogs('Plan', level='INFO') as logs:
             manager.sync()
         self.assertIn('No changes were planned', '\n'.join(logs.output))
+
+    def _dnssec_disable_manager(self):
+        manager = Manager(get_config_filename('dnssec-disable.yaml'))
+        signer = manager.providers['signer']
+        signer2 = manager.providers['signer2']
+        # both targets currently sign disable.tests., which is configured
+        # with enabled: false
+        signer.dnssec_state['disable.tests.'] = {'signing': True}
+        signer2.dnssec_state['disable.tests.'] = {'signing': True}
+        return manager, signer, signer2
+
+    @patch('dns.resolver.resolve')
+    def test_sync_dnssec_disable_ds_present(self, resolve_mock):
+        ds = Rdata_from_text(
+            'IN', 'DS', '12345 13 2 ' + 'ab' * 32
+        )  # rdata, as dnspython's Answer yields
+        resolve_mock.return_value = [ds]
+
+        for dry_run in (True, False):
+            manager, signer, signer2 = self._dnssec_disable_manager()
+            resolve_mock.reset_mock()
+            with self.assertLogs('Manager', level='INFO') as logs:
+                with self.assertRaises(DnssecDisableUnsafe) as ctx:
+                    manager.sync(['disable.tests.'], dry_run=dry_run)
+            msg = str(ctx.exception)
+            self.assertTrue(msg.startswith('[disable.tests.] '))
+            self.assertIn(
+                'a DS lookup still finds DS records for it at its parent: '
+                f'12345 13 2 {"ab" * 32}',
+                msg,
+            )
+            self.assertIn(
+                'validating resolvers will treat the zone as bogus', msg
+            )
+            self.assertIn(
+                "The DS lookup is one resolver's view, an empty answer doesn't "
+                'prove removal: remove the DS records at the registrar/parent, '
+                'confirm they are gone there, and wait for their TTL to expire '
+                'before signing stops',
+                msg,
+            )
+            self.assertIn('--force-dnssec-disable', msg)
+            self.assertIn('force_dnssec_disable=True', msg)
+            # it's an UnsafePlan like the other safety checks
+            self.assertIsInstance(ctx.exception, UnsafePlan)
+
+            # one lookup, shared by the two disabling targets
+            resolve_mock.assert_called_once_with('disable.tests.', 'DS')
+            output = '\n'.join(logs.output)
+            self.assertIn(
+                'INFO:Manager:_dnssec_parent_ds: zone=disable.tests., making a '
+                'live DNS query for its DS records as a safety check before '
+                'DNSSEC signing stops',
+                output,
+            )
+            self.assertIn(
+                '_dnssec_parent_ds: zone=disable.tests., found DS records:',
+                output,
+            )
+            # nothing was applied
+            self.assertEqual(
+                {'disable.tests.': {'signing': True}}, signer.dnssec_state
+            )
+            self.assertEqual(
+                {'disable.tests.': {'signing': True}}, signer2.dnssec_state
+            )
+
+        # force doesn't bypass the check
+        manager, signer, _ = self._dnssec_disable_manager()
+        resolve_mock.reset_mock()
+        with self.assertRaises(DnssecDisableUnsafe):
+            manager.sync(['disable.tests.'], dry_run=False, force=True)
+        resolve_mock.assert_called_once_with('disable.tests.', 'DS')
+        self.assertEqual(
+            {'disable.tests.': {'signing': True}}, signer.dnssec_state
+        )
+
+    @patch('dns.resolver.resolve')
+    def test_sync_dnssec_disable_no_ds(self, resolve_mock):
+        for exc in (
+            dns.resolver.NoAnswer(),
+            dns.resolver.NXDOMAIN(qnames=['disable.tests.']),
+        ):
+            manager, signer, signer2 = self._dnssec_disable_manager()
+            resolve_mock.reset_mock()
+            resolve_mock.side_effect = exc
+
+            # dry-run checks, but changes nothing
+            self.assertEqual(0, manager.sync(['disable.tests.']))
+            resolve_mock.assert_called_once_with('disable.tests.', 'DS')
+            self.assertEqual(
+                {'disable.tests.': {'signing': True}}, signer.dnssec_state
+            )
+
+            resolve_mock.reset_mock()
+            with self.assertLogs('Manager', level='INFO') as logs:
+                manager.sync(['disable.tests.'], dry_run=False)
+            # one lookup for both targets
+            resolve_mock.assert_called_once_with('disable.tests.', 'DS')
+            self.assertIn(
+                'INFO:Manager:_dnssec_parent_ds: zone=disable.tests., no DS '
+                f'records found ({exc.__class__.__name__}), this is one '
+                "resolver's view, confirm removal at the parent and let the "
+                'old DS TTL expire before signing stops',
+                logs.output,
+            )
+            self.assertEqual(
+                {'disable.tests.': {'signing': False}}, signer.dnssec_state
+            )
+            self.assertEqual(
+                {'disable.tests.': {'signing': False}}, signer2.dnssec_state
+            )
+
+            # now unsigned, nothing to disable so no lookup
+            resolve_mock.reset_mock()
+            manager.sync(['disable.tests.'], dry_run=False)
+            resolve_mock.assert_not_called()
+
+    @patch('dns.resolver.resolve')
+    def test_sync_dnssec_disable_lookup_fails(self, resolve_mock):
+        for exc, text in (
+            (
+                dns.resolver.NoNameservers(),
+                'lookup failed: All nameservers failed to answer the query. '
+                'Signing must stay',
+            ),
+            (dns.exception.Timeout(timeout=5.0), 'timed out after 5.0'),
+        ):
+            manager, signer, signer2 = self._dnssec_disable_manager()
+            resolve_mock.reset_mock()
+            resolve_mock.side_effect = exc
+            with self.assertLogs('Manager', level='INFO') as logs:
+                with self.assertRaises(DnssecDisableUnsafe) as ctx:
+                    manager.sync(['disable.tests.'], dry_run=False)
+            msg = str(ctx.exception)
+            self.assertTrue(msg.startswith('[disable.tests.] '))
+            self.assertIn(
+                "the safety check couldn't look for DS records at its parent, "
+                'the DS lookup failed: ',
+                msg,
+            )
+            self.assertIn(text, msg)
+            self.assertIn('--force-dnssec-disable', msg)
+            self.assertIn(
+                'INFO:Manager:_dnssec_parent_ds: zone=disable.tests., DS '
+                f'lookup failed: {exc}',
+                logs.output,
+            )
+            resolve_mock.assert_called_once_with('disable.tests.', 'DS')
+            self.assertEqual(
+                {'disable.tests.': {'signing': True}}, signer.dnssec_state
+            )
+            self.assertEqual(
+                {'disable.tests.': {'signing': True}}, signer2.dnssec_state
+            )
+
+    @patch('dns.resolver.resolve')
+    def test_sync_dnssec_disable_forced(self, resolve_mock):
+        manager, signer, signer2 = self._dnssec_disable_manager()
+        with self.assertLogs('Manager', level='WARNING') as logs:
+            manager.sync(
+                ['disable.tests.'], dry_run=False, force_dnssec_disable=True
+            )
+        resolve_mock.assert_not_called()
+        self.assertEqual(
+            [
+                f'WARNING:Manager:_dnssec_check_disables: zone=disable.tests., target={t}, stopping DNSSEC signing without the DS safety checks, force_dnssec_disable is set'
+                for t in ('signer', 'signer2')
+            ],
+            logs.output,
+        )
+        self.assertEqual(
+            {'disable.tests.': {'signing': False}}, signer.dnssec_state
+        )
+        self.assertEqual(
+            {'disable.tests.': {'signing': False}}, signer2.dnssec_state
+        )
+
+    @patch('dns.resolver.resolve')
+    def test_sync_dnssec_disable_force_dnssec_disable_not_force(
+        self, resolve_mock
+    ):
+        # force_dnssec_disable doesn't bypass the other safety checks
+        manager, _, _ = self._dnssec_disable_manager()
+        with patch.object(
+            Plan, 'raise_if_unsafe', side_effect=RootNsChange
+        ) as unsafe_mock:
+            with self.assertRaises(RootNsChange):
+                manager.sync(['disable.tests.'], force_dnssec_disable=True)
+        unsafe_mock.assert_called()
+        resolve_mock.assert_not_called()
+
+    @patch('dns.resolver.resolve')
+    def test_sync_dnssec_no_disable_no_lookup(self, resolve_mock):
+        manager = Manager(get_config_filename('dnssec-disable.yaml'))
+        signer = manager.providers['signer']
+
+        # enabled: false on an already unsigned zone, enabling a zone, and a
+        # zone without dnssec config, none of them look up DS records
+        self.assertEqual(
+            0,
+            manager.sync(
+                ['disable.tests.', 'enable.tests.', 'unconfigured.tests.'],
+                dry_run=False,
+            ),
+        )
+        self.assertEqual(
+            {'enable.tests.': {'signing': True}}, signer.dnssec_state
+        )
+        resolve_mock.assert_not_called()
+
+    @patch('dns.resolver.resolve')
+    def test_sync_dnssec_withdraw_ds_no_lookup(self, resolve_mock):
+        resolve_mock.side_effect = dns.resolver.NoAnswer()
+        manager, signer, signer2 = self._dnssec_disable_manager()
+        for target in (signer, signer2):
+            target.SUPPORTS_DNSSEC_DS_WITHDRAWAL = True
+
+        # asking the parent to withdraw the DS isn't gated, no lookup
+        self.assertEqual(0, manager.sync(['disable.tests.'], dry_run=False))
+        resolve_mock.assert_not_called()
+        for target in (signer, signer2):
+            self.assertEqual(
+                [('disable.tests.', 'withdraw_ds')], target.dnssec_applied
+            )
+
+        # the next step stops signing, that's checked
+        self.assertEqual(0, manager.sync(['disable.tests.'], dry_run=False))
+        resolve_mock.assert_called_once_with('disable.tests.', 'DS')
+        for target in (signer, signer2):
+            self.assertEqual(
+                [
+                    ('disable.tests.', 'withdraw_ds'),
+                    ('disable.tests.', 'stop_signing'),
+                ],
+                target.dnssec_applied,
+            )
+
+    @patch('dns.resolver.resolve')
+    def test_sync_dnssec_disable_same_sync_ds_create(self, resolve_mock):
+        # the live lookup finds nothing, the DS is only being created now
+        resolve_mock.side_effect = dns.resolver.NoAnswer()
+        for dry_run in (True, False):
+            manager, signer, signer2 = self._dnssec_disable_manager()
+            plain = manager.providers['plain']
+            with patch.object(plain, '_apply') as apply_mock:
+                with self.assertRaises(DnssecDisableUnsafe) as ctx:
+                    manager.sync(['disable.tests.', 'tests.'], dry_run=dry_run)
+            msg = str(ctx.exception)
+            self.assertTrue(
+                msg.startswith(
+                    '[disable.tests.] Stopping DNSSEC signing is unsafe, the '
+                    'plan for tests. on target plain in this sync creates or '
+                    'updates DS records for it. '
+                ),
+                msg,
+            )
+            self.assertIn('--force-dnssec-disable', msg)
+            # refused before the lookup and before anything was applied
+            resolve_mock.assert_not_called()
+            apply_mock.assert_not_called()
+            self.assertEqual([], signer.dnssec_applied)
+            self.assertEqual([], signer2.dnssec_applied)
+
+        # force_dnssec_disable skips this check along with the lookup
+        manager, signer, signer2 = self._dnssec_disable_manager()
+        plain = manager.providers['plain']
+        with patch.object(plain, '_apply') as apply_mock:
+            with self.assertLogs('Manager', level='WARNING'):
+                manager.sync(
+                    ['disable.tests.', 'tests.'],
+                    dry_run=False,
+                    force_dnssec_disable=True,
+                )
+        resolve_mock.assert_not_called()
+        apply_mock.assert_called_once()
+        self.assertEqual(
+            [('disable.tests.', 'stop_signing')], signer.dnssec_applied
+        )
+
+    @patch('dns.resolver.resolve')
+    def test_dnssec_check_disables_same_sync_ds(self, resolve_mock):
+        manager = Manager(get_config_filename('dnssec-disable.yaml'))
+        signer = manager.providers['signer']
+        plain = manager.providers['plain']
+
+        child = Zone('disable.tests.', [])
+        stop = (
+            signer,
+            Plan(
+                child,
+                child,
+                [],
+                True,
+                meta={
+                    'dnssec': {'enabled': False, 'operations': ['stop_signing']}
+                },
+            ),
+        )
+
+        parent = Zone('tests.', [])
+
+        def ds(name, key_tag):
+            return Record.new(
+                parent,
+                name,
+                {
+                    'type': 'DS',
+                    'ttl': 3600,
+                    'value': {
+                        'key_tag': key_tag,
+                        'algorithm': 13,
+                        'digest_type': 2,
+                        'digest': 'ab' * 32,
+                    },
+                },
+            )
+
+        def parent_plan(*changes):
+            return (plain, Plan(parent, parent, list(changes), True))
+
+        # an update of the child's DS is refused
+        with self.assertRaises(DnssecDisableUnsafe) as ctx:
+            manager._dnssec_check_disables(
+                [stop, parent_plan(Update(ds('disable', 1), ds('disable', 2)))]
+            )
+        self.assertIn(
+            'the plan for tests. on target plain in this sync creates or '
+            'updates DS records for it',
+            str(ctx.exception),
+        )
+        # so is a create, whatever the plan order
+        with self.assertRaises(DnssecDisableUnsafe):
+            manager._dnssec_check_disables(
+                [parent_plan(Create(ds('disable', 1))), stop]
+            )
+        resolve_mock.assert_not_called()
+
+        # deletes, other names' DS records, and other record types at the
+        # child's name don't publish its DS, the lookup decides
+        resolve_mock.side_effect = dns.resolver.NoAnswer()
+        ns = Record.new(
+            parent,
+            'disable',
+            {'type': 'NS', 'ttl': 3600, 'value': 'ns1.unit.tests.'},
+        )
+        manager._dnssec_check_disables(
+            [
+                stop,
+                parent_plan(
+                    Delete(ds('disable', 1)),
+                    Create(ds('other', 1)),
+                    Update(ds('other', 1), ds('other', 2)),
+                    Create(ns),
+                ),
+            ]
+        )
+        resolve_mock.assert_called_once_with('disable.tests.', 'DS')
+
+        # force skips both checks
+        resolve_mock.reset_mock()
+        with self.assertLogs('Manager', level='WARNING'):
+            manager._dnssec_check_disables(
+                [stop, parent_plan(Create(ds('disable', 1)))],
+                force_dnssec_disable=True,
+            )
+        resolve_mock.assert_not_called()
+
+    @patch('dns.resolver.resolve')
+    def test_dnssec_check_disables_meta_shapes(self, resolve_mock):
+        manager = Manager(get_config_filename('dnssec-disable.yaml'))
+        target = manager.providers['signer']
+        zone = Zone('disable.tests.', [])
+
+        def plan(meta):
+            return (target, Plan(zone, zone, [], True, meta=meta))
+
+        # meta that isn't a dnssec disable is ignored
+        manager._dnssec_check_disables(
+            [
+                plan(None),
+                plan(42),
+                plan({'other': True}),
+                plan({'dnssec': 'nope'}),
+                plan({'dnssec': {}}),
+                plan({'dnssec': {'enabled': False}}),
+                plan({'dnssec': {'operations': 'stop_signing'}}),
+                plan({'dnssec': {'operations': []}}),
+                plan({'dnssec': {'operations': ['enable']}}),
+                plan({'dnssec': {'operations': ['withdraw_ds']}}),
+            ]
+        )
+        resolve_mock.assert_not_called()
+
+        # one lookup per zone across plans, each zone looked up
+        resolve_mock.side_effect = dns.resolver.NoAnswer()
+        disable = {'dnssec': {'enabled': False, 'operations': ['stop_signing']}}
+        other = Zone('other.tests.', [])
+        manager._dnssec_check_disables(
+            [
+                plan(disable),
+                plan(disable),
+                (target, Plan(other, other, [], True, meta=disable)),
+            ]
+        )
+        self.assertEqual(
+            [call('disable.tests.', 'DS'), call('other.tests.', 'DS')],
+            resolve_mock.call_args_list,
+        )
+
+    @patch('dns.resolver.resolve')
+    def test_dnssec_parent_ds_idna(self, resolve_mock):
+        manager = Manager(get_config_filename('dnssec-disable.yaml'))
+        resolve_mock.side_effect = dns.resolver.NoAnswer()
+        with self.assertLogs('Manager', level='INFO') as logs:
+            self.assertEqual(
+                [], manager._dnssec_parent_ds(idna_encode('déjà.vu.'))
+            )
+        # the query uses the encoded name, the logs the decoded one
+        resolve_mock.assert_called_once_with('xn--dj-kia8a.vu.', 'DS')
+        self.assertIn('zone=déjà.vu.', logs.output[0])
 
     def test_dnssec_strict_config(self):
         # strict by default
