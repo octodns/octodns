@@ -280,9 +280,26 @@ class BaseProvider(BaseSource):
                     self.log.warning('%s; %s', msg, fallback)
                 desired.remove_record(record)
 
+        dnssec_targets = desired.dnssec.get('targets')
+        if dnssec_targets is not None and self.id not in dnssec_targets:
+            # The zone's dnssec setting is scoped to other targets, this one
+            # is left alone, records only, whatever it supports
+            if self.SUPPORTS_DNSSEC:
+                state = self._dnssec_normalize_state(
+                    desired, self._dnssec_state(desired)
+                )
+                if state['signing'] is True:
+                    self.log.warning(
+                        'DNSSEC signing is on for %s, but %s isn\'t listed in the zone\'s dnssec.targets; leaving signing as is',
+                        desired.decoded_name,
+                        self.id,
+                    )
+            # desired is this target's own copy (see plan), clearing it here
+            # doesn't affect the source zone or other targets
+            desired.dnssec = {}
         # enabled: False (or unset) on a provider without DNSSEC support is a
         # no-op, there's nothing to turn off
-        if desired.dnssec.get('enabled') is True and not self.SUPPORTS_DNSSEC:
+        elif desired.dnssec.get('enabled') is True and not self.SUPPORTS_DNSSEC:
             msg = f'DNSSEC not supported for {desired.decoded_name}'
             fallback = 'ignoring dnssec config'
             self.supports_warn_or_except(msg, fallback)
@@ -417,7 +434,9 @@ class BaseProvider(BaseSource):
 
         Only called during planning when the provider has ``SUPPORTS_DNSSEC``
         set and the zone's ``dnssec.enabled`` is configured, so it costs one
-        extra lookup per zone per plan only when DNSSEC is configured.
+        extra lookup per zone per plan only when DNSSEC is configured. That
+        includes providers left out of the zone's ``dnssec.targets``, which
+        check whether the zone is signed there in order to warn about it.
 
         The returned dict holds observed facts only, it must never depend on
         the zone's desired ``dnssec`` config. Supported keys, all but
@@ -435,7 +454,9 @@ class BaseProvider(BaseSource):
         - **in_progress**: True if a DNSSEC operation is still running at the
           provider (default: False)
         - **can_stop_signing**: False for providers that always sign the zone
-          (default: True)
+          (default: True). Providers with ``DNSSEC_ALWAYS_SIGNS`` should
+          report False, including for zones that don't exist yet, since
+          they'll be signed when they're created.
         - **provider_state**: The provider's raw status string, for display
           (default: None)
 
@@ -495,9 +516,11 @@ class BaseProvider(BaseSource):
         - Enabling: :attr:`DNSSEC_OP_ENABLE` unless the zone is already signed
           without a pending DS withdrawal. This also covers unknown signing
           state and cancelling a withdrawal.
-        - Disabling a zone that is, or may be, signed: nothing if the
-          provider can't stop signing (see :meth:`supports_warn_or_except`),
-          otherwise :attr:`DNSSEC_OP_WITHDRAW_DS` first when the provider
+        - Disabling: nothing if the provider can't stop signing (see
+          :meth:`supports_warn_or_except`), whatever the zone's current
+          signing state, since a provider that always signs will sign a zone
+          that doesn't exist yet when it's created. Otherwise, for a zone that
+          is, or may be, signed, :attr:`DNSSEC_OP_WITHDRAW_DS` first when the provider
           supports DS withdrawal and hasn't requested it yet, and
           :attr:`DNSSEC_OP_STOP_SIGNING` after that. The two are never
           planned together.
@@ -529,13 +552,15 @@ class BaseProvider(BaseSource):
             ):
                 return []
             return [self.DNSSEC_OP_ENABLE]
-        if state['signing'] is False:
-            return []
+        # Checked before the signing state, a provider that always signs will
+        # sign a zone that doesn't exist yet as soon as it's created
         if not state['can_stop_signing']:
             self.supports_warn_or_except(
                 f'DNSSEC can not be disabled for {zone.decoded_name}',
                 'leaving it signed',
             )
+            return []
+        if state['signing'] is False:
             return []
         if (
             self.SUPPORTS_DNSSEC_DS_WITHDRAWAL

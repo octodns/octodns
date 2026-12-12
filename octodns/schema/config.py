@@ -362,11 +362,12 @@ def _zone_validators_def():
 def _zone_dnssec_def():
     # Per-zone DNSSEC config. A mapping so more fields can be added later.
     # `enabled` is tri-state: absent leaves the provider's current setting
-    # alone, true/false ensure signing is on/off.
+    # alone, true/false ensure signing is on/off. `targets` scopes `enabled`
+    # to the listed targets, the zone's other targets are left alone.
     return {
         'type': 'object',
         'additionalProperties': False,
-        'properties': {'enabled': {'type': 'boolean'}},
+        'properties': {'enabled': {'type': 'boolean'}, 'targets': _STRING_LIST},
     }
 
 

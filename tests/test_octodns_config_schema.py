@@ -771,6 +771,15 @@ class TestConfigSchema(TestCase):
         self._valid(self._dnssec_zone({'enabled': True}))
         self._valid(self._dnssec_zone({'enabled': False}))
         self._valid(self._dnssec_zone({}))
+        self._valid(
+            self._dnssec_zone({'enabled': True, 'targets': ['route53']})
+        )
+
+    def test_zone_dnssec_targets_rejected(self):
+        for targets in ([], 'route53', [42], None):
+            self._invalid(
+                self._dnssec_zone({'enabled': True, 'targets': targets})
+            )
 
     def test_zone_dnssec_bad_type_rejected(self):
         self._invalid(self._dnssec_zone(True))

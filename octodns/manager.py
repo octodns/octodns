@@ -1617,6 +1617,9 @@ class Manager(object):
         treated as unset here since sync and validate_configs raise their own
         errors for bad aliases.
 
+        `dnssec.targets` scopes `dnssec.enabled` to the listed targets, which
+        must all be targets of the zone (the source zone's for an alias).
+
         :return: The validated `dnssec` mapping or None if it isn't set.
         '''
         dnssec_config = zone_config
@@ -1629,7 +1632,7 @@ class Manager(object):
                 raise ManagerException(
                     f'Invalid dnssec config for zone {zone_name}, must be a mapping'
                 )
-            unknown = sorted(set(dnssec) - {'enabled'})
+            unknown = sorted(set(dnssec) - {'enabled', 'targets'})
             if unknown:
                 raise ManagerException(
                     f'Invalid dnssec config for zone {zone_name}, unknown keys: {", ".join(unknown)}'
@@ -1638,62 +1641,112 @@ class Manager(object):
                 raise ManagerException(
                     f'Invalid dnssec config for zone {zone_name}, enabled must be a boolean'
                 )
+            if 'targets' in dnssec:
+                self._zone_dnssec_targets(zone_name, dnssec, dnssec_config)
         return dnssec
 
-    def _dnssec_active_targets(self, zone_name, targets):
+    def _zone_dnssec_targets(self, zone_name, dnssec, zone_config):
         '''
-        Filter a zone's configured targets down to those actively serving it.
+        Validate a zone's `dnssec.targets` list.
 
-        Every configured target is currently treated as active, i.e. serving
-        the zone, so this returns `targets` unchanged. This is the single
-        place to change when cold/standby/backup targets can be exempted or
-        detected; DNSSEC guardrail logic must go through it rather than
-        assuming configured targets are active.
+        :param zone_name: The zone's name.
+        :param dnssec: The zone's `dnssec` mapping, which has `targets`.
+        :param zone_config: The config the `dnssec` mapping came from, the
+                            source zone's for an alias.
+        '''
+        targets = dnssec['targets']
+        if (
+            not isinstance(targets, list)
+            or not targets
+            or not all(isinstance(t, str) for t in targets)
+        ):
+            raise ManagerException(
+                f'Invalid dnssec config for zone {zone_name}, targets must be a non-empty list of strings'
+            )
+        duplicates = sorted({t for t in targets if targets.count(t) > 1})
+        if duplicates:
+            raise ManagerException(
+                f'Invalid dnssec config for zone {zone_name}, duplicate targets: {", ".join(duplicates)}'
+            )
+        if 'enabled' not in dnssec:
+            raise ManagerException(
+                f'Invalid dnssec config for zone {zone_name}, targets requires enabled'
+            )
+        configured = zone_config.get('targets') or []
+        missing = [t for t in targets if t not in configured]
+        if missing:
+            raise ManagerException(
+                f'Invalid dnssec config for zone {zone_name}, targets that aren\'t targets of the zone: {", ".join(missing)}'
+            )
+
+    def _dnssec_active_targets(self, zone_name, targets, dnssec):
+        '''
+        Filter a zone's configured targets down to those its `dnssec` setting
+        applies to.
+
+        With a `dnssec.targets` list only the listed targets are active, the
+        others are left alone, records only. Without one every configured
+        target is active. DNSSEC guardrail logic must go through this rather
+        than assuming configured targets are active.
 
         :param zone_name: The zone's name.
         :param targets: The zone's configured target provider objects.
-        :return: The targets actively serving the zone.
+        :param dnssec: The zone's validated `dnssec` mapping.
+        :return: The targets the zone's `dnssec` setting applies to.
         '''
-        return targets
+        listed = dnssec.get('targets')
+        if listed is None:
+            return targets
+        return [t for t in targets if t.id in listed]
 
     def _dnssec_guardrails(self, zone_name, zone_config):
         '''
-        Check a DNSSEC-enabled zone's active targets for configurations that
-        would break validation.
+        Check a zone's active targets for DNSSEC configurations that would
+        break validation.
 
         A resolver that gets an unsigned answer from one nameserver while a DS
         exists at the parent treats the zone as bogus, so every active target
         must sign. Two targets signing with unrelated keys fail validation as
         well, and multi-signer configuration isn't supported yet, so at most
-        one active target may sign.
+        one active target may sign. See :meth:`_dnssec_active_targets` for
+        which targets are active.
 
         Whenever the zone's resolved `dnssec.enabled` is set, True or False,
-        every configured target must be a known provider. An unknown one
-        always raises a ManagerException, whatever `manager.dnssec.strict`
-        says.
+        every configured target, active or not, must be a known provider. An
+        unknown one always raises a ManagerException, whatever
+        `manager.dnssec.strict` says.
 
-        The signing checks only apply when `dnssec.enabled` is True.
+        The signing checks only apply when `dnssec.enabled` is True. When it's
+        False an active target with `DNSSEC_ALWAYS_SIGNS` can't comply.
         Violations raise a ManagerException when `manager.dnssec.strict` is
         True (the default) and are logged as warnings otherwise.
+
+        When `dnssec.enabled` isn't set, a zone served by both targets that
+        always sign and targets that don't is only logged as a warning, never
+        raised, so that existing configs keep working.
 
         :param zone_name: The zone's name.
         :param zone_config: The zone's config; alias zones are checked against
                             their source zone's targets.
         '''
         dnssec = self._zone_dnssec_config(zone_name, zone_config)
-        if not dnssec or dnssec.get('enabled') is None:
-            return
 
         decoded_zone_name = idna_decode(zone_name)
         targets_config = zone_config
         alias = zone_config.get('alias')
         if alias:
             targets_config = self.config['zones'].get(alias) or {}
+        target_names = targets_config.get('targets') or []
+
+        if not dnssec or dnssec.get('enabled') is None:
+            self._dnssec_check_always_signs(decoded_zone_name, target_names)
+            return
+
         # Every configured target must resolve, sync only reports unknown
         # targets that are eligible for the run, and a partial run must not
         # change signing while part of the zone's configuration is unknown.
         targets = []
-        for name in targets_config.get('targets') or []:
+        for name in target_names:
             try:
                 targets.append(self.providers[name])
             except KeyError:
@@ -1701,28 +1754,36 @@ class Manager(object):
                     f'Zone {decoded_zone_name}, unknown target: {name}'
                 )
 
-        if dnssec['enabled'] is not True:
-            return
-
-        targets = self._dnssec_active_targets(zone_name, targets)
-
-        unsigned = []
-        signing = []
-        for target in targets:
-            if getattr(target, 'SUPPORTS_DNSSEC', False):
-                signing.append(target.id)
-            else:
-                unsigned.append(target.id)
+        targets = self._dnssec_active_targets(zone_name, targets, dnssec)
 
         violations = []
-        if unsigned:
-            violations.append(
-                f'Zone {decoded_zone_name} has dnssec enabled, but targets cannot sign it: {", ".join(unsigned)}; every active target must sign a DNSSEC-enabled zone'
-            )
-        if len(signing) > 1:
-            violations.append(
-                f'Zone {decoded_zone_name} has dnssec enabled with multiple signing targets: {", ".join(signing)}; multi-signer DNSSEC is not yet supported'
-            )
+        if dnssec['enabled'] is True:
+            unsigned = []
+            signing = []
+            for target in targets:
+                if getattr(target, 'SUPPORTS_DNSSEC', False):
+                    signing.append(target.id)
+                else:
+                    unsigned.append(target.id)
+
+            if unsigned:
+                violations.append(
+                    f'Zone {decoded_zone_name} has dnssec enabled, but targets cannot sign it: {", ".join(unsigned)}; every active target must sign a DNSSEC-enabled zone'
+                )
+            if len(signing) > 1:
+                violations.append(
+                    f'Zone {decoded_zone_name} has dnssec enabled with multiple signing targets: {", ".join(signing)}; multi-signer DNSSEC is not yet supported'
+                )
+        else:
+            always = [
+                t.id
+                for t in targets
+                if getattr(t, 'DNSSEC_ALWAYS_SIGNS', False)
+            ]
+            if always:
+                violations.append(
+                    f'Zone {decoded_zone_name} has dnssec disabled, but targets always sign it and can\'t have DNSSEC disabled: {", ".join(always)}; leave them out of dnssec.targets or remove the dnssec setting'
+                )
 
         if not violations:
             return
@@ -1730,6 +1791,38 @@ class Manager(object):
             raise ManagerException('; '.join(violations))
         for violation in violations:
             self.log.warning(violation)
+
+    def _dnssec_check_always_signs(self, decoded_zone_name, target_names):
+        '''
+        Warn about a zone without a `dnssec.enabled` setting that's served by
+        both targets that always sign and targets that don't.
+
+        Only ever a warning, whatever `manager.dnssec.strict` says, so that
+        existing configs keep working. Unknown targets are skipped, sync and
+        validate_configs report them on their own.
+
+        :param decoded_zone_name: The zone's decoded name.
+        :param target_names: The zone's configured target ids.
+        '''
+        if len(target_names) < 2:
+            return
+        always = []
+        others = []
+        for name in target_names:
+            target = self.providers.get(name)
+            if target is None:
+                continue
+            if getattr(target, 'DNSSEC_ALWAYS_SIGNS', False):
+                always.append(name)
+            else:
+                others.append(name)
+        if always and others:
+            self.log.warning(
+                'Zone %s is always signed at %s, but may not be signed at %s, which breaks validation if they all serve the zone while a DS exists at the parent',
+                decoded_zone_name,
+                ', '.join(always),
+                ', '.join(others),
+            )
 
     def get_zone(self, zone_name):
         if not zone_name[-1] == '.':
