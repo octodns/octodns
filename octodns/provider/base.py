@@ -5,7 +5,7 @@
 from ..deprecation import deprecated
 from ..source.base import BaseSource
 from ..zone import Zone
-from . import SupportsException
+from . import ProviderException, SupportsException
 from .plan import Plan
 
 
@@ -37,6 +37,10 @@ class BaseProvider(BaseSource):
     - **_include_change(change)**: Filter out false positive changes
     - **_extra_changes(existing, desired, changes)**: Add provider-specific changes
     - **_plan_meta(existing, desired, changes)**: Add metadata to the plan
+    - **_dnssec_state(zone)**: Report a zone's observed DNSSEC state;
+      required when ``SUPPORTS_DNSSEC`` is True
+    - **_dnssec_operations(zone, state, enabled)**: Choose the DNSSEC operations
+      to plan
 
     Example provider configuration::
 
@@ -67,6 +71,21 @@ class BaseProvider(BaseSource):
         - :class:`octodns.provider.yaml.YamlProvider`
         - :doc:`/zone_lifecycle`
     '''
+
+    # DNSSEC operations planned in plan.meta['dnssec']['operations'], see
+    # _dnssec_operations
+    DNSSEC_OP_ENABLE = 'enable'
+    DNSSEC_OP_WITHDRAW_DS = 'withdraw_ds'
+    DNSSEC_OP_STOP_SIGNING = 'stop_signing'
+
+    # Optional _dnssec_state keys and their defaults, signing is required
+    DNSSEC_STATE_DEFAULTS = {
+        'ds_withdrawal_requested': False,
+        'parent_ds_seen': None,
+        'in_progress': False,
+        'can_stop_signing': True,
+        'provider_state': None,
+    }
 
     def __init__(
         self,
@@ -379,8 +398,190 @@ class BaseProvider(BaseSource):
                  requirement is that ``pprint.pformat`` can display it. A dict
                  is recommended. Return None if no meta changes.
         :rtype: dict or None
+
+        The base implementation returns the result of
+        :meth:`_plan_dnssec_meta`, so providers with ``SUPPORTS_DNSSEC`` get
+        DNSSEC signing state changes reported without overriding this method.
+
+        .. important::
+           - Providers that override this method for their own metadata and
+             also support DNSSEC must merge the result of
+             ``self._plan_dnssec_meta(desired)`` into what they return
+             themselves.
         '''
-        return None
+        return self._plan_dnssec_meta(desired)
+
+    def _dnssec_state(self, zone):
+        '''
+        Report the observed DNSSEC state of a zone at the provider.
+
+        Only called during planning when the provider has ``SUPPORTS_DNSSEC``
+        set and the zone's ``dnssec.enabled`` is configured, so it costs one
+        extra lookup per zone per plan only when DNSSEC is configured.
+
+        The returned dict holds observed facts only, it must never depend on
+        the zone's desired ``dnssec`` config. Supported keys, all but
+        ``signing`` are optional and default as noted:
+
+        - **signing**: True if the zone is signed, False if it isn't, None if
+          the state is unknown, e.g. a failed provider operation. A zone that
+          doesn't exist yet is False. Required.
+        - **ds_withdrawal_requested**: True if the provider has asked the
+          parent to withdraw the zone's DS records but is still signing
+          (default: False)
+        - **parent_ds_seen**: The provider's own view of whether the parent
+          publishes DS records for the zone, True, False, or None if it
+          doesn't know (default: None)
+        - **in_progress**: True if a DNSSEC operation is still running at the
+          provider (default: False)
+        - **can_stop_signing**: False for providers that always sign the zone
+          (default: True)
+        - **provider_state**: The provider's raw status string, for display
+          (default: None)
+
+        :param zone: The zone to check.
+        :type zone: octodns.zone.Zone
+
+        :return: The observed state, see above.
+        :rtype: dict
+
+        :raises NotImplementedError: This base class method must be overridden
+                                     by subclasses that set
+                                     ``SUPPORTS_DNSSEC``.
+        '''
+        raise NotImplementedError(
+            'Abstract base class, _dnssec_state method missing'
+        )
+
+    def _dnssec_normalize_state(self, zone, state):
+        '''
+        Validate a :meth:`_dnssec_state` result and fill in defaults for the
+        optional keys.
+
+        :param zone: The zone the state is for, used in error messages.
+        :type zone: octodns.zone.Zone
+        :param state: The state returned by :meth:`_dnssec_state`.
+        :type state: dict
+
+        :return: A new dict with every supported key set.
+        :rtype: dict
+
+        :raises ProviderException: If ``signing`` is missing or there are
+                                   unknown keys.
+        '''
+        unknown = sorted(
+            set(state) - set(self.DNSSEC_STATE_DEFAULTS) - {'signing'}
+        )
+        if unknown:
+            raise ProviderException(
+                f'{self.id}: invalid DNSSEC state for {zone.decoded_name}, unknown keys: {", ".join(unknown)}'
+            )
+        if 'signing' not in state:
+            raise ProviderException(
+                f'{self.id}: invalid DNSSEC state for {zone.decoded_name}, missing signing'
+            )
+        normalized = {'signing': state['signing']}
+        for key, default in self.DNSSEC_STATE_DEFAULTS.items():
+            normalized[key] = state.get(key, default)
+        return normalized
+
+    def _dnssec_operations(self, zone, state, enabled):
+        '''
+        Choose the DNSSEC operations to plan for a zone.
+
+        The default plans at most one step per sync:
+
+        - Nothing while a provider-side operation is ``in_progress``.
+        - Enabling: :attr:`DNSSEC_OP_ENABLE` unless the zone is already signed
+          without a pending DS withdrawal. This also covers unknown signing
+          state and cancelling a withdrawal.
+        - Disabling a zone that is, or may be, signed: nothing if the
+          provider can't stop signing (see :meth:`supports_warn_or_except`),
+          otherwise :attr:`DNSSEC_OP_WITHDRAW_DS` first when the provider
+          supports DS withdrawal and hasn't requested it yet, and
+          :attr:`DNSSEC_OP_STOP_SIGNING` after that. The two are never
+          planned together.
+
+        Providers may override this to plan their own sequence.
+
+        :param zone: The zone being planned.
+        :type zone: octodns.zone.Zone
+        :param state: The normalized observed state, see
+                      :meth:`_dnssec_state`.
+        :type state: dict
+        :param enabled: The desired ``dnssec.enabled`` value.
+        :type enabled: bool
+
+        :return: The operations to apply, in order. Empty if there is nothing
+                 to do.
+        :rtype: list[str]
+        '''
+        if state['in_progress']:
+            self.log.warning(
+                'DNSSEC operation in progress at the provider for %s, no DNSSEC change planned',
+                zone.decoded_name,
+            )
+            return []
+        if enabled:
+            if (
+                state['signing'] is True
+                and not state['ds_withdrawal_requested']
+            ):
+                return []
+            return [self.DNSSEC_OP_ENABLE]
+        if state['signing'] is False:
+            return []
+        if not state['can_stop_signing']:
+            self.supports_warn_or_except(
+                f'DNSSEC can not be disabled for {zone.decoded_name}',
+                'leaving it signed',
+            )
+            return []
+        if (
+            self.SUPPORTS_DNSSEC_DS_WITHDRAWAL
+            and not state['ds_withdrawal_requested']
+        ):
+            return [self.DNSSEC_OP_WITHDRAW_DS]
+        return [self.DNSSEC_OP_STOP_SIGNING]
+
+    def _plan_dnssec_meta(self, desired):
+        '''
+        Compute the plan metadata for DNSSEC signing operations.
+
+        DNSSEC signing state is a zone-level setting, not a record, so changes
+        to it are reported through :meth:`_plan_meta` rather than as record
+        changes. Providers act on ``plan.meta['dnssec']['operations']``, in
+        order, in their :meth:`_apply`.
+
+        :param desired: The desired zone state.
+        :type desired: octodns.zone.Zone
+
+        :return: None if the provider doesn't support DNSSEC, the zone doesn't
+                 configure ``dnssec.enabled``, or there are no operations to
+                 plan. Otherwise ``{'dnssec': {'state': dict, 'enabled': bool,
+                 'operations': list[str]}}`` where ``state`` is the normalized
+                 result of :meth:`_dnssec_state` and ``operations`` comes from
+                 :meth:`_dnssec_operations`.
+        :rtype: dict or None
+        '''
+        if not self.SUPPORTS_DNSSEC:
+            return None
+        enabled = desired.dnssec.get('enabled')
+        if enabled is None:
+            return None
+        state = self._dnssec_normalize_state(
+            desired, self._dnssec_state(desired)
+        )
+        operations = self._dnssec_operations(desired, state, enabled)
+        if not operations:
+            return None
+        return {
+            'dnssec': {
+                'state': state,
+                'enabled': enabled,
+                'operations': operations,
+            }
+        }
 
     def supports_warn_or_except(self, msg, fallback):
         '''
@@ -419,7 +620,8 @@ class BaseProvider(BaseSource):
         6. Compute changes between existing and desired
         7. Filter changes via :meth:`_include_change`
         8. Add extra changes via :meth:`_extra_changes`
-        9. Add metadata via :meth:`_plan_meta`
+        9. Add metadata, including DNSSEC signing state changes, via
+           :meth:`_plan_meta`
         10. Create and return a Plan (or None if no changes)
 
         :param desired: The desired zone state to sync to this provider.

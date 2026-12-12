@@ -32,6 +32,7 @@ from octodns.manager import (
 )
 from octodns.merge import CaaMerger, TxtMerger
 from octodns.processor.base import BaseProcessor
+from octodns.provider.plan import Plan
 from octodns.provider.yaml import YamlProvider
 from octodns.record import Create, Delete, Record, Update
 from octodns.record.exception import ValidationError as RecordValidationError
@@ -2386,6 +2387,83 @@ zones:
             with self.assertRaises(ManagerException) as ctx:
                 manager.get_zone('unset-alias.tests.')
             self.assertIn('enabled must be a boolean', str(ctx.exception))
+
+    def test_sync_dnssec(self):
+        manager = Manager(get_config_filename('zone-dnssec-sync.yaml'))
+        signer = manager.providers['signer']
+        self.assertEqual({}, signer.dnssec_state)
+
+        # dry-run plans the signing change as meta, without record changes
+        with self.assertLogs('Plan', level='INFO') as logs:
+            self.assertEqual(0, manager.sync())
+        self.assertEqual({}, signer.dnssec_state)
+        output = '\n'.join(logs.output)
+        self.assertIn('* dnssec.tests.', output)
+        self.assertIn("'operations': ['enable']", output)
+        self.assertIn(
+            'Creates=0, Updates=0, Deletes=0, Existing=0, Meta=True', output
+        )
+
+        plans, _ = manager._populate_and_plan(
+            'dnssec.tests.', [], [manager.providers['in']], [signer]
+        )
+        self.assertEqual(1, len(plans))
+        self.assertEqual([], plans[0][1].changes)
+        dnssec = plans[0][1].meta['dnssec']
+        self.assertTrue(dnssec['enabled'])
+        self.assertFalse(dnssec['state']['signing'])
+        self.assertEqual(['enable'], dnssec['operations'])
+
+        # applying signs the zone, no record changes to count
+        self.assertEqual(0, manager.sync(dry_run=False))
+        self.assertEqual(
+            {'dnssec.tests.': {'signing': True}}, signer.dnssec_state
+        )
+
+        # and now there's nothing left to do
+        with self.assertLogs('Plan', level='INFO') as logs:
+            manager.sync()
+        self.assertIn('No changes were planned', '\n'.join(logs.output))
+
+    def test_plan_keyer(self):
+        parent = Zone('unit.tests.', [])
+        ds = Record.new(
+            parent,
+            'sub',
+            {
+                'type': 'DS',
+                'ttl': 3600,
+                'value': {
+                    'key_tag': 60485,
+                    'algorithm': 13,
+                    'digest_type': 2,
+                    'digest': '2bb183af5f22588179a53b0a98631fad1a292118',
+                },
+            },
+        )
+        parent.add_record(ds)
+        parent_plan = Plan(parent, parent, [Create(ds)], True)
+
+        # a child that only starts signing, no record changes
+        child = Zone('sub.unit.tests.', [])
+        child_plan = Plan(
+            child, child, [], True, meta={'dnssec': {'operations': ['enable']}}
+        )
+
+        target = SimpleProvider()
+        plans = [(target, parent_plan), (target, child_plan)]
+        plans.sort(key=Manager._plan_keyer, reverse=True)
+        # child first so it's signing before the parent publishes its DS
+        self.assertEqual([child_plan, parent_plan], [p[1] for p in plans])
+
+        # plans without a desired zone fall back to their changes
+        self.assertEqual(
+            len('unit.tests.'),
+            Manager._plan_keyer((target, Plan(None, None, [Create(ds)], True))),
+        )
+        self.assertEqual(
+            0, Manager._plan_keyer((target, Plan(None, None, [], True)))
+        )
 
     def test_zone_ignore_subzone_adds(self):
         with TemporaryDirectory() as tmpdir:
