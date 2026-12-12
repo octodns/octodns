@@ -925,7 +925,6 @@ class TestBaseProvider(TestCase):
         provider = HelperProvider()
         self.assertFalse(provider.SUPPORTS_DNSSEC)
         self.assertFalse(provider.SUPPORTS_DNSSEC_MULTI_SIGNER)
-        self.assertEqual(frozenset(), provider.DNSSEC_ALGORITHMS)
 
         provider = DnssecProvider('test')
         zone = Zone('unit.tests.', [])

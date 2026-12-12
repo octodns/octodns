@@ -166,7 +166,6 @@ class DnssecProvider(PlannableProvider):
     log = getLogger('DnssecProvider')
 
     SUPPORTS_DNSSEC = True
-    DNSSEC_ALGORITHMS = frozenset((13,))
 
     def __init__(self, *args, dnssec_state=None, **kwargs):
         super().__init__(*args, **kwargs)
