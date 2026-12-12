@@ -802,6 +802,51 @@ class TestManager(TestCase):
             tc = manager.sync(checksum=checksum)
             self.assertEqual(28, tc)
 
+    def test_checksum_covers_zone_and_target(self):
+        with TemporaryDirectory() as tmpdir:
+            # two zones with identical content, each with two targets
+            for zone_name in ('a.tests.', 'b.tests.'):
+                with open(join(tmpdir.dirname, f'{zone_name}yaml'), 'w') as fh:
+                    fh.write('www:\n  type: A\n  value: 1.2.3.4\n')
+            config_filename = join(tmpdir.dirname, 'config.yaml')
+            with open(config_filename, 'w') as fh:
+                fh.write(f'''providers:
+  in:
+    class: octodns.provider.yaml.YamlProvider
+    directory: {tmpdir.dirname}
+  one:
+    class: octodns.provider.yaml.YamlProvider
+    directory: {tmpdir.dirname}/one
+  two:
+    class: octodns.provider.yaml.YamlProvider
+    directory: {tmpdir.dirname}/two
+zones:
+  a.tests.:
+    sources: [in]
+    targets: [one, two]
+  b.tests.:
+    sources: [in]
+    targets: [one, two]
+''')
+            manager = Manager(config_filename, enable_checksum=True)
+
+            def computed(zone, target):
+                with self.assertRaises(ManagerException) as ctx:
+                    manager.sync(
+                        eligible_zones=[zone],
+                        eligible_targets=[target],
+                        checksum='xyz',
+                    )
+                return str(ctx.exception).rsplit('=', 1)[1]
+
+            a_one = computed('a.tests.', 'one')
+            # same change, different zone
+            self.assertNotEqual(a_one, computed('b.tests.', 'one'))
+            # same change, different target
+            self.assertNotEqual(a_one, computed('a.tests.', 'two'))
+            # stable for the same zone & target
+            self.assertEqual(a_one, computed('a.tests.', 'one'))
+
     def test_idna_eligible_zones(self):
         # loading w/simple, but we'll be blowing it away and doing some manual
         # stuff

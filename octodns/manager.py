@@ -1159,7 +1159,14 @@ class Manager(object):
 
         computed_checksum = None
         if plans and self.enable_checksum:
-            data = [p[1].data for p in plans]
+            data = [
+                {
+                    'zone': plan.desired.name,
+                    'target': target.id,
+                    'plan': plan.data,
+                }
+                for target, plan in plans
+            ]
             data = dumps(data)
             csum = sha256()
             csum.update(data.encode('utf-8'))
