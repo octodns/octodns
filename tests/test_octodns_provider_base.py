@@ -1064,7 +1064,7 @@ class TestBaseProvider(TestCase):
     def _dnssec_ops(self, provider, enabled, **state):
         zone = Zone('unit.tests.', [])
         return provider._dnssec_operations(
-            provider._dnssec_normalize_state(zone, state), enabled
+            zone, provider._dnssec_normalize_state(zone, state), enabled
         )
 
     def test_dnssec_operations_in_progress(self):
@@ -1081,7 +1081,7 @@ class TestBaseProvider(TestCase):
                 self.assertEqual(
                     [
                         'WARNING:DnssecProvider:DNSSEC operation in progress at '
-                        'the provider, no DNSSEC change planned'
+                        'the provider for unit.tests., no DNSSEC change planned'
                     ],
                     lc.output,
                 )
@@ -1163,7 +1163,7 @@ class TestBaseProvider(TestCase):
             self.assertEqual(
                 [
                     'WARNING:DnssecProvider:DNSSEC can not be disabled for '
-                    'this zone; leaving it signed'
+                    'unit.tests.; leaving it signed'
                 ],
                 lc.output,
             )
@@ -1181,7 +1181,8 @@ class TestBaseProvider(TestCase):
                 provider, False, signing=True, can_stop_signing=False
             )
         self.assertEqual(
-            'test: DNSSEC can not be disabled for this zone', str(ctx.exception)
+            'test: DNSSEC can not be disabled for unit.tests.',
+            str(ctx.exception),
         )
 
     def _dnssec_meta(self, enabled, operations, **state):
@@ -1256,7 +1257,7 @@ class TestBaseProvider(TestCase):
 
         # provider overriding _dnssec_operations
         class MultiStepProvider(DnssecProvider):
-            def _dnssec_operations(self, state, enabled):
+            def _dnssec_operations(self, zone, state, enabled):
                 return ['withdraw_ds', 'stop_signing']
 
         provider = MultiStepProvider(
