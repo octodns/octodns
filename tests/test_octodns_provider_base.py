@@ -1049,43 +1049,22 @@ class TestBaseProvider(TestCase):
             # caller's zone is untouched
             self.assertEqual(dnssec, zone.dnssec)
 
-        # one with DNSSEC support isn't asked to change anything, whether
-        # the zone is signed there or not
+        # one with DNSSEC support isn't asked to change anything, and its
+        # state isn't even looked at, whether the zone is signed there or not
         for enabled in (True, False):
             dnssec = {'enabled': enabled, 'targets': ['other']}
             zone = Zone('unit.tests.', [], dnssec=dnssec)
-            for signing in (False, None):
+            for signing in (True, False, None):
                 provider = DnssecProvider(
                     'test',
                     strict_supports=True,
+                    dnssec_always_signs=True,
                     dnssec_state={'unit.tests.': {'signing': signing}},
                 )
                 with self.assertNoLogs('DnssecProvider', level='WARNING'):
                     desired = provider._process_desired_zone(zone.copy())
                 self.assertEqual({}, desired.dnssec)
-                self.assertEqual(['unit.tests.'], provider.dnssec_state_calls)
-
-            # signed there, it's warned about and left as is
-            provider = DnssecProvider(
-                'test',
-                strict_supports=True,
-                dnssec_always_signs=True,
-                dnssec_state={'unit.tests.': {'signing': True}},
-            )
-            with self.assertLogs('DnssecProvider', level='WARNING') as lc:
-                plan = provider.plan(zone)
-            self.assertIn(
-                "WARNING:DnssecProvider:DNSSEC signing is on for unit.tests., but test isn't listed in the zone's dnssec.targets; leaving signing as is",
-                lc.output,
-            )
-            self.assertIsNone(plan)
-
-        # an invalid state is still an error
-        provider = DnssecProvider(
-            'test', dnssec_state={'unit.tests.': {'nope': True}}
-        )
-        with self.assertRaises(ProviderException):
-            provider.plan(zone)
+                self.assertEqual([], provider.dnssec_state_calls)
 
     def test_dnssec_state_base(self):
         with self.assertRaises(NotImplementedError) as ctx:

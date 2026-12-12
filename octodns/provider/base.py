@@ -283,17 +283,7 @@ class BaseProvider(BaseSource):
         dnssec_targets = desired.dnssec.get('targets')
         if dnssec_targets is not None and self.id not in dnssec_targets:
             # The zone's dnssec setting is scoped to other targets, this one
-            # is left alone, records only, whatever it supports
-            if self.SUPPORTS_DNSSEC:
-                state = self._dnssec_normalize_state(
-                    desired, self._dnssec_state(desired)
-                )
-                if state['signing'] is True:
-                    self.log.warning(
-                        'DNSSEC signing is on for %s, but %s isn\'t listed in the zone\'s dnssec.targets; leaving signing as is',
-                        desired.decoded_name,
-                        self.id,
-                    )
+            # is left alone, records only, whatever it supports or is doing
             # desired is this target's own copy (see plan), clearing it here
             # doesn't affect the source zone or other targets
             desired.dnssec = {}
@@ -434,9 +424,8 @@ class BaseProvider(BaseSource):
 
         Only called during planning when the provider has ``SUPPORTS_DNSSEC``
         set and the zone's ``dnssec.enabled`` is configured, so it costs one
-        extra lookup per zone per plan only when DNSSEC is configured. That
-        includes providers left out of the zone's ``dnssec.targets``, which
-        check whether the zone is signed there in order to warn about it.
+        extra lookup per zone per plan only when DNSSEC is configured. It
+        isn't called for providers left out of the zone's ``dnssec.targets``.
 
         The returned dict holds observed facts only, it must never depend on
         the zone's desired ``dnssec`` config. Supported keys, all but

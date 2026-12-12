@@ -3352,27 +3352,19 @@ zones:
         signer.dnssec_state['scoped-disable.tests.'] = {'signing': True}
         signer2.dnssec_state['scoped-disable.tests.'] = {'signing': True}
 
-        # disabling scoped to signer leaves signer2 signing, it's only warned
-        # about
-        with self.assertLogs('DnssecProvider', level='WARNING') as logs:
-            plans, _ = manager._populate_and_plan(
-                'scoped-disable.tests.',
-                [],
-                [manager.providers['in']],
-                [signer, signer2],
-            )
-        self.assertEqual(
-            [
-                'WARNING:DnssecProvider:DNSSEC signing is on for scoped-disable.tests., but signer2 isn\'t listed in the zone\'s dnssec.targets; leaving signing as is'
-            ],
-            self._dnssec_warnings(logs.output),
+        # disabling scoped to signer leaves signer2 signing
+        plans, _ = manager._populate_and_plan(
+            'scoped-disable.tests.',
+            [],
+            [manager.providers['in']],
+            [signer, signer2],
         )
         self.assertEqual(1, len(plans))
         target, plan = plans[0]
         self.assertEqual('signer', target.id)
         self.assertEqual(['stop_signing'], plan.meta['dnssec']['operations'])
-        # both were looked at, signer2 only to warn
-        self.assertEqual(['scoped-disable.tests.'], signer2.dnssec_state_calls)
+        # signer2 isn't listed, its state isn't even looked at
+        self.assertEqual([], signer2.dnssec_state_calls)
 
     def test_dnssec_guardrails_targets(self):
         manager = self._dnssec_targets_manager()
@@ -3515,17 +3507,11 @@ zones:
         always = manager.providers['always']
         always.dnssec_state['always-unlisted.tests.'] = {'signing': True}
 
-        # signing at an unlisted target is warned about and left alone
-        with self.assertLogs('DnssecProvider', level='WARNING') as logs:
-            self.assertEqual(
-                0, manager.sync(['always-unlisted.tests.'], dry_run=False)
-            )
+        # signing at an unlisted target is left alone
         self.assertEqual(
-            [
-                'WARNING:DnssecProvider:DNSSEC signing is on for always-unlisted.tests., but always isn\'t listed in the zone\'s dnssec.targets; leaving signing as is'
-            ],
-            self._dnssec_warnings(logs.output),
+            0, manager.sync(['always-unlisted.tests.'], dry_run=False)
         )
+        self.assertEqual([], always.dnssec_state_calls)
         self.assertEqual(
             {'always-unlisted.tests.': {'signing': True}}, always.dnssec_state
         )
