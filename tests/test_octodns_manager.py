@@ -3370,19 +3370,15 @@ zones:
         manager = self._dnssec_targets_manager()
         zones = manager.config['zones']
 
-        # one listed signer among several capable targets, and a listed
-        # always signing target next to a record-only one, are fine
+        # one listed signer among several capable targets is fine
         for zone_name in (
             'scoped.tests.',
             'scoped-capable.tests.',
             'scoped-disable.tests.',
-            'always.tests.',
         ):
             with self.assertNoLogs('Manager', level='WARNING'):
                 manager._dnssec_guardrails(zone_name, zones[zone_name])
-        self.assertEqual(
-            0, manager.sync(['scoped-capable.tests.', 'always.tests.'])
-        )
+        self.assertEqual(0, manager.sync(['scoped-capable.tests.']))
 
         # two listed signers is multi-signer
         zones['scoped-capable.tests.']['dnssec']['targets'] = [
@@ -3451,143 +3447,11 @@ zones:
             'multiple signing targets: signer, signer2', str(ctx.exception)
         )
 
-    def test_dnssec_guardrails_always_signs(self):
-        manager = self._dnssec_targets_manager()
-        zones = manager.config['zones']
-        always = manager.providers['always']
-        self.assertTrue(always.DNSSEC_ALWAYS_SIGNS)
-        self.assertFalse(manager.providers['signer'].DNSSEC_ALWAYS_SIGNS)
-
-        # an always signing target that isn't listed doesn't count as a
-        # signer, nor does it block disabling at the listed targets
-        for zone_name in (
-            'always-unlisted.tests.',
-            'always-unlisted-disable.tests.',
-        ):
-            with self.assertNoLogs('Manager', level='WARNING'):
-                manager._dnssec_guardrails(zone_name, zones[zone_name])
-
-        # disabling at an always signing target
-        zones['always-unlisted-disable.tests.']['dnssec']['targets'] = [
-            'always',
-            'signer',
-        ]
-        msg = 'Zone always-unlisted-disable.tests. has dnssec disabled, but targets always sign it and can\'t have DNSSEC disabled: always; leave them out of dnssec.targets or remove the dnssec setting'
-        with self.assertRaises(ManagerException) as ctx:
-            manager.sync(['always-unlisted-disable.tests.'])
-        self.assertEqual(msg, str(ctx.exception))
-        # it's the default without a list too
-        del zones['always-unlisted-disable.tests.']['dnssec']['targets']
-        with self.assertRaises(ManagerException) as ctx:
-            manager.sync(['always-unlisted-disable.tests.'])
-        self.assertEqual(msg, str(ctx.exception))
-        with self.assertRaises(ManagerException) as ctx:
-            manager.validate_configs()
-        self.assertEqual(msg, str(ctx.exception))
-
-        # not strict, it's a warning, and the provider then warns that it
-        # can't disable signing
-        manager.dnssec_strict = False
-        always.strict_supports = False
-        with self.assertLogs('Manager', level='WARNING') as logs:
-            with self.assertLogs('DnssecProvider', level='WARNING') as plogs:
-                self.assertEqual(
-                    0, manager.sync(['always-unlisted-disable.tests.'])
-                )
-        self.assertEqual([f'WARNING:Manager:{msg}'], logs.output)
-        self.assertEqual(
-            [
-                'WARNING:DnssecProvider:DNSSEC can not be disabled for always-unlisted-disable.tests.; leaving it signed'
-            ],
-            self._dnssec_warnings(plogs.output),
-        )
-
-    def test_dnssec_guardrails_always_signs_unlisted_signing(self):
-        manager = self._dnssec_targets_manager()
-        always = manager.providers['always']
-        always.dnssec_state['always-unlisted.tests.'] = {'signing': True}
-
-        # signing at an unlisted target is left alone
-        self.assertEqual(
-            0, manager.sync(['always-unlisted.tests.'], dry_run=False)
-        )
-        self.assertEqual([], always.dnssec_state_calls)
-        self.assertEqual(
-            {'always-unlisted.tests.': {'signing': True}}, always.dnssec_state
-        )
-        self.assertEqual([], always.dnssec_applied)
-        self.assertEqual(
-            {'always-unlisted.tests.': {'signing': True}},
-            manager.providers['signer'].dnssec_state,
-        )
-
-    def test_dnssec_guardrails_always_signs_unset(self):
-        manager = self._dnssec_targets_manager()
-        zones = manager.config['zones']
-        msg = 'WARNING:Manager:Zone always-mixed.tests. is always signed at always, but may not be signed at plain, which breaks validation if they all serve the zone while a DS exists at the parent'
-
-        # without a dnssec setting a zone signed at some of its targets, but
-        # not others, is only ever a warning
-        for strict in (True, False):
-            manager.dnssec_strict = strict
-            with self.assertLogs('Manager', level='WARNING') as logs:
-                self.assertEqual(0, manager.sync(['always-mixed.tests.']))
-            self.assertEqual([msg], logs.output)
-        manager.dnssec_strict = True
-
-        # an alias is covered by its source, once
-        with self.assertLogs('Manager', level='WARNING') as logs:
-            manager.sync(['always-mixed.tests.', 'always-mixed-alias.tests.'])
-        self.assertEqual([msg], logs.output)
-        # called directly, the alias is checked against its source's targets
-        with self.assertLogs('Manager', level='WARNING') as logs:
-            manager._dnssec_guardrails(
-                'always-mixed-alias.tests.', zones['always-mixed-alias.tests.']
-            )
-        self.assertEqual(
-            [msg.replace('always-mixed.tests.', 'always-mixed-alias.tests.')],
-            logs.output,
-        )
-
-        # an empty dnssec mapping is the same as none
-        zones['always-mixed.tests.']['dnssec'] = {}
-        with self.assertLogs('Manager', level='WARNING') as logs:
-            manager._dnssec_guardrails(
-                'always-mixed.tests.', zones['always-mixed.tests.']
-            )
-        self.assertEqual([msg], logs.output)
-
-        # only always signing targets, a single target, or none that always
-        # sign aren't warned about, nor are unknown targets
-        zones['always-mixed.tests.']['targets'] = ['always', 'missing']
-        zones['always-only.tests.']['targets'] = ['always', 'always']
-        zones['no-targets.tests.'] = {'sources': ['in']}
-        for zone_name in (
-            'always-mixed.tests.',
-            'always-only.tests.',
-            'scoped-capable.tests.',
-            'no-targets.tests.',
-        ):
-            with self.assertNoLogs('Manager', level='WARNING'):
-                manager._dnssec_guardrails(zone_name, zones[zone_name])
-        zones['always-only.tests.']['targets'] = ['always']
-        with self.assertNoLogs('Manager', level='WARNING'):
-            manager._dnssec_guardrails(
-                'always-only.tests.', zones['always-only.tests.']
-            )
-
     def test_dnssec_targets_validate_configs(self):
         manager = self._dnssec_targets_manager()
-        # the fixture is valid, the mixed always signing zone is warned about
-        # once, its alias isn't
-        with self.assertLogs('Manager', level='WARNING') as logs:
+        # the fixture is valid
+        with self.assertNoLogs('Manager', level='WARNING'):
             manager.validate_configs()
-        self.assertEqual(
-            [
-                'WARNING:Manager:Zone always-mixed.tests. is always signed at always, but may not be signed at plain, which breaks validation if they all serve the zone while a DS exists at the parent'
-            ],
-            logs.output,
-        )
 
         # two listed signers
         zones = manager.config['zones']

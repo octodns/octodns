@@ -925,19 +925,10 @@ class TestBaseProvider(TestCase):
         provider = HelperProvider()
         self.assertFalse(provider.SUPPORTS_DNSSEC)
         self.assertFalse(provider.SUPPORTS_DNSSEC_MULTI_SIGNER)
-        self.assertFalse(provider.DNSSEC_ALWAYS_SIGNS)
         self.assertEqual(frozenset(), provider.DNSSEC_ALGORITHMS)
 
-        # the helper can always sign per instance, and then reports it can't
-        # stop signing unless told otherwise
-        provider = DnssecProvider('test', dnssec_always_signs=True)
-        self.assertTrue(provider.DNSSEC_ALWAYS_SIGNS)
-        self.assertFalse(DnssecProvider.DNSSEC_ALWAYS_SIGNS)
+        provider = DnssecProvider('test')
         zone = Zone('unit.tests.', [])
-        self.assertEqual(
-            {'signing': False, 'can_stop_signing': False},
-            provider._dnssec_state(zone),
-        )
         provider.dnssec_state['unit.tests.'] = {
             'signing': True,
             'can_stop_signing': True,
@@ -1058,7 +1049,6 @@ class TestBaseProvider(TestCase):
                 provider = DnssecProvider(
                     'test',
                     strict_supports=True,
-                    dnssec_always_signs=True,
                     dnssec_state={'unit.tests.': {'signing': signing}},
                 )
                 with self.assertNoLogs('DnssecProvider', level='WARNING'):
@@ -1268,10 +1258,14 @@ class TestBaseProvider(TestCase):
                 str(ctx.exception),
             )
 
-        # planning a zone that doesn't exist yet at an always signing
-        # provider with dnssec disabled
+        # planning a zone that doesn't exist yet at a provider that can't stop
+        # signing, with dnssec disabled
         provider = DnssecProvider(
-            'test', strict_supports=True, dnssec_always_signs=True
+            'test',
+            strict_supports=True,
+            dnssec_state={
+                'unit.tests.': {'signing': False, 'can_stop_signing': False}
+            },
         )
         zone = Zone('unit.tests.', [], dnssec={'enabled': False})
         with self.assertRaises(SupportsException) as ctx:

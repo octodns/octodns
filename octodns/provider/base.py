@@ -442,10 +442,9 @@ class BaseProvider(BaseSource):
           doesn't know (default: None)
         - **in_progress**: True if a DNSSEC operation is still running at the
           provider (default: False)
-        - **can_stop_signing**: False for providers that always sign the zone
-          (default: True). Providers with ``DNSSEC_ALWAYS_SIGNS`` should
-          report False, including for zones that don't exist yet, since
-          they'll be signed when they're created.
+        - **can_stop_signing**: False when the provider can't turn signing
+          off for the zone, including for a zone that doesn't exist yet if it
+          would be signed on creation (default: True).
         - **provider_state**: The provider's raw status string, for display
           (default: None)
 
