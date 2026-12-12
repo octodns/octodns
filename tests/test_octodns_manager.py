@@ -2455,16 +2455,95 @@ class TestManager(TestCase):
                 manager._dnssec_guardrails(zone_name, zones[zone_name])
         self.assertEqual([], signer.dnssec_state_calls)
 
-        # unknown targets are skipped, sync reports those itself
-        manager.dnssec_strict = True
-        manager._dnssec_guardrails(
-            'good.tests.',
-            {'dnssec': {'enabled': True}, 'targets': ['signer', 'missing']},
-        )
+    def test_dnssec_guardrails_unknown_target(self):
+        manager = Manager(get_config_filename('dnssec-guardrails.yaml'))
+        signer = manager.providers['signer']
+        zones = manager.config['zones']
+
+        # a run narrowed to the signing target must not sign while another
+        # configured target is unknown
         zones['good.tests.']['targets'].append('missing')
         with self.assertRaises(ManagerException) as ctx:
+            manager.sync(['good.tests.'], eligible_targets=['signer'])
+        self.assertEqual(
+            'Zone good.tests., unknown target: missing', str(ctx.exception)
+        )
+        self.assertEqual([], signer.dnssec_state_calls)
+
+        # the same message as sync's own unknown target check
+        with self.assertRaises(ManagerException) as ctx:
             manager.sync(['good.tests.'])
-        self.assertIn('unknown target: missing', str(ctx.exception))
+        self.assertEqual(
+            'Zone good.tests., unknown target: missing', str(ctx.exception)
+        )
+
+        # and validate_configs reports it as well
+        with self.assertRaises(ManagerException) as ctx:
+            manager.validate_configs()
+        self.assertEqual(
+            'Zone good.tests., unknown target: missing', str(ctx.exception)
+        )
+
+        # strict doesn't matter, it's a config error
+        manager.dnssec_strict = False
+        with self.assertRaises(ManagerException) as ctx:
+            manager.sync(['good.tests.'], eligible_targets=['signer'])
+        self.assertEqual(
+            'Zone good.tests., unknown target: missing', str(ctx.exception)
+        )
+        manager.dnssec_strict = True
+
+        # disabling is covered too
+        zones['disabled.tests.']['targets'].append('missing')
+        with self.assertRaises(ManagerException) as ctx:
+            manager.sync(['disabled.tests.'], eligible_targets=['signer'])
+        self.assertEqual(
+            'Zone disabled.tests., unknown target: missing', str(ctx.exception)
+        )
+
+        # without dnssec config a narrowed run is unchanged
+        zones['unset.tests.']['targets'].append('missing')
+        self.assertEqual(
+            0, manager.sync(['unset.tests.'], eligible_targets=['signer'])
+        )
+        # as is an empty dnssec config
+        zones['unset.tests.']['dnssec'] = {}
+        self.assertEqual(
+            0, manager.sync(['unset.tests.'], eligible_targets=['signer'])
+        )
+
+    def test_dnssec_guardrails_participating_zones(self):
+        manager = Manager(get_config_filename('dnssec-guardrails.yaml'))
+        signer = manager.providers['signer']
+        zones = manager.config['zones']
+
+        # mixed.tests. now violates the guardrail without involving signer
+        zones['mixed.tests.']['targets'] = ['plain']
+
+        # a run narrowed to signer doesn't include mixed.tests., so it isn't
+        # checked and doesn't block good.tests.
+        self.assertEqual(
+            0,
+            manager.sync(
+                ['good.tests.', 'mixed.tests.'], eligible_targets=['signer']
+            ),
+        )
+        self.assertEqual(['good.tests.'], signer.dnssec_state_calls)
+
+        # same for a zone without eligible sources
+        zones['mixed.tests.']['sources'] = ['signer2']
+        zones['mixed.tests.']['targets'] = ['signer', 'plain']
+        self.assertEqual(
+            0,
+            manager.sync(
+                ['good.tests.', 'mixed.tests.'], eligible_sources=['in']
+            ),
+        )
+
+        # once it takes part it's checked
+        with self.assertRaises(ManagerException) as ctx:
+            manager.sync(['good.tests.', 'mixed.tests.'])
+        self.assertIn('targets cannot sign it: plain', str(ctx.exception))
 
     def test_dnssec_guardrails_not_strict(self):
         manager = Manager(
