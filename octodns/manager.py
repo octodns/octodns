@@ -96,6 +96,11 @@ class Manager(object):
     @classmethod
     def _plan_keyer(cls, p):
         plan = p[1]
+        # Key on the plan's zone so that plans without record changes, e.g. a
+        # child zone that only starts signing, still sort ahead of their
+        # parents
+        if plan.desired is not None:
+            return len(plan.desired.name)
         return len(plan.changes[0].record.zone.name) if plan.changes else 0
 
     def __init__(
@@ -1362,6 +1367,10 @@ class Manager(object):
                     zone = processor.process_source_zone(zone, sources=sources)
 
             zone.validate(lenient=lenient)
+
+            # dump is a record export, DNSSEC signing intent isn't something
+            # the output provider should act on (or reject), drop it
+            zone.dnssec = {}
 
             plan = target.plan(zone)
             if plan is None:

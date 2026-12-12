@@ -32,6 +32,7 @@ from octodns.manager import (
 )
 from octodns.merge import CaaMerger, TxtMerger
 from octodns.processor.base import BaseProcessor
+from octodns.provider.plan import Plan
 from octodns.provider.yaml import YamlProvider
 from octodns.record import Create, Delete, Record, Update
 from octodns.record.exception import ValidationError as RecordValidationError
@@ -1030,6 +1031,31 @@ class TestManager(TestCase):
                     split=True,
                     sources=['in'],
                 )
+
+    def test_dump_dnssec(self):
+        with TemporaryDirectory() as tmpdir:
+            environ['YAML_TMP_DIR'] = tmpdir.dirname
+            manager = Manager(get_config_filename('zone-dnssec.yaml'))
+
+            # dump is a record export, a zone with signing enabled must not
+            # trip the (strict) default output provider's DNSSEC support check
+            manager.dump(
+                zone='unit.tests.', output_dir=tmpdir.dirname, sources=['in']
+            )
+            self.assertTrue(isfile(join(tmpdir.dirname, 'unit.tests.yaml')))
+
+            # same for a configured output provider, without the clear this
+            # would only warn since dump is configured with strict_supports
+            # False, so check that DNSSEC never reaches the provider
+            target = manager.providers['dump']
+            with patch.object(target, 'plan', wraps=target.plan) as plan_mock:
+                manager.dump(
+                    zone='unit.tests.',
+                    output_dir=tmpdir.dirname,
+                    output_provider='dump',
+                    sources=['in'],
+                )
+            self.assertEqual({}, plan_mock.call_args[0][0].dnssec)
 
     def test_dump_empty(self):
         with TemporaryDirectory() as tmpdir:
@@ -2296,10 +2322,7 @@ class TestManager(TestCase):
         self.assertEqual({}, signer.dnssec_state)
         output = '\n'.join(logs.output)
         self.assertIn('* dnssec.tests.', output)
-        self.assertIn(
-            "{'dnssec': {'enabled': {'desired': True, 'existing': False}}}",
-            output,
-        )
+        self.assertIn("'operations': ['enable']", output)
         self.assertIn(
             'Creates=0, Updates=0, Deletes=0, Existing=0, Meta=True', output
         )
@@ -2309,14 +2332,16 @@ class TestManager(TestCase):
         )
         self.assertEqual(1, len(plans))
         self.assertEqual([], plans[0][1].changes)
-        self.assertEqual(
-            {'dnssec': {'enabled': {'existing': False, 'desired': True}}},
-            plans[0][1].meta,
-        )
+        dnssec = plans[0][1].meta['dnssec']
+        self.assertTrue(dnssec['enabled'])
+        self.assertFalse(dnssec['state']['signing'])
+        self.assertEqual(['enable'], dnssec['operations'])
 
         # applying signs the zone, no record changes to count
         self.assertEqual(0, manager.sync(dry_run=False))
-        self.assertEqual({'dnssec.tests.': True}, signer.dnssec_state)
+        self.assertEqual(
+            {'dnssec.tests.': {'signing': True}}, signer.dnssec_state
+        )
 
         # and now there's nothing left to do
         with self.assertLogs('Plan', level='INFO') as logs:
@@ -2370,7 +2395,7 @@ class TestManager(TestCase):
         with self.assertLogs('Plan', level='INFO') as logs:
             self.assertEqual(0, manager.sync(['good.tests.']))
         self.assertIn('* good.tests.', '\n'.join(logs.output))
-        self.assertEqual(['good.tests.'], signer.dnssec_enabled_calls)
+        self.assertEqual(['good.tests.'], signer.dnssec_state_calls)
 
         # a target that can't sign
         with self.assertRaises(ManagerException) as ctx:
@@ -2398,18 +2423,18 @@ class TestManager(TestCase):
         )
 
         # it also runs when not a dry-run, before anything is planned
-        signer.dnssec_enabled_calls.clear()
+        signer.dnssec_state_calls.clear()
         with self.assertRaises(ManagerException) as ctx:
             manager.sync(['mixed.tests.'], dry_run=False)
         self.assertIn('targets cannot sign it: plain', str(ctx.exception))
-        self.assertEqual([], signer.dnssec_enabled_calls)
+        self.assertEqual([], signer.dnssec_state_calls)
 
         # narrowing the run to the signing target still sees all of the zone's
         # configured targets
         with self.assertRaises(ManagerException) as ctx:
             manager.sync(['mixed.tests.'], eligible_targets=['signer'])
         self.assertIn('targets cannot sign it: plain', str(ctx.exception))
-        self.assertEqual([], signer.dnssec_enabled_calls)
+        self.assertEqual([], signer.dnssec_state_calls)
 
     def test_dnssec_guardrails_not_enabled(self):
         manager = Manager(get_config_filename('dnssec-guardrails.yaml'))
@@ -2421,14 +2446,14 @@ class TestManager(TestCase):
         for zone_name in ('disabled.tests.', 'unset.tests.'):
             with self.assertNoLogs('Manager', level='WARNING'):
                 manager._dnssec_guardrails(zone_name, zones[zone_name])
-        self.assertEqual([], signer.dnssec_enabled_calls)
+        self.assertEqual([], signer.dnssec_state_calls)
 
         # it's the same with the non-strict config
         manager.dnssec_strict = False
         for zone_name in ('disabled.tests.', 'unset.tests.'):
             with self.assertNoLogs('Manager', level='WARNING'):
                 manager._dnssec_guardrails(zone_name, zones[zone_name])
-        self.assertEqual([], signer.dnssec_enabled_calls)
+        self.assertEqual([], signer.dnssec_state_calls)
 
         # unknown targets are skipped, sync reports those itself
         manager.dnssec_strict = True
@@ -2458,7 +2483,7 @@ class TestManager(TestCase):
             logs.output,
         )
         self.assertIn('* mixed.tests.', '\n'.join(plan_logs.output))
-        self.assertEqual(['mixed.tests.'], signer.dnssec_enabled_calls)
+        self.assertEqual(['mixed.tests.'], signer.dnssec_state_calls)
 
     def test_dnssec_guardrails_alias(self):
         manager = Manager(get_config_filename('dnssec-guardrails.yaml'))
@@ -2587,6 +2612,46 @@ class TestManager(TestCase):
                 'mixed.tests.', manager.config['zones']['mixed.tests.']
             )
         mock.assert_called_once_with('mixed.tests.', targets)
+
+    def test_plan_keyer(self):
+        parent = Zone('unit.tests.', [])
+        ds = Record.new(
+            parent,
+            'sub',
+            {
+                'type': 'DS',
+                'ttl': 3600,
+                'value': {
+                    'key_tag': 60485,
+                    'algorithm': 13,
+                    'digest_type': 2,
+                    'digest': '2bb183af5f22588179a53b0a98631fad1a292118',
+                },
+            },
+        )
+        parent.add_record(ds)
+        parent_plan = Plan(parent, parent, [Create(ds)], True)
+
+        # a child that only starts signing, no record changes
+        child = Zone('sub.unit.tests.', [])
+        child_plan = Plan(
+            child, child, [], True, meta={'dnssec': {'operations': ['enable']}}
+        )
+
+        target = SimpleProvider()
+        plans = [(target, parent_plan), (target, child_plan)]
+        plans.sort(key=Manager._plan_keyer, reverse=True)
+        # child first so it's signing before the parent publishes its DS
+        self.assertEqual([child_plan, parent_plan], [p[1] for p in plans])
+
+        # plans without a desired zone fall back to their changes
+        self.assertEqual(
+            len('unit.tests.'),
+            Manager._plan_keyer((target, Plan(None, None, [Create(ds)], True))),
+        )
+        self.assertEqual(
+            0, Manager._plan_keyer((target, Plan(None, None, [], True)))
+        )
 
     def test_zone_ignore_subzone_adds(self):
         with TemporaryDirectory() as tmpdir:
