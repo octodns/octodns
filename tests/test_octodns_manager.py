@@ -1031,6 +1031,31 @@ class TestManager(TestCase):
                     sources=['in'],
                 )
 
+    def test_dump_dnssec(self):
+        with TemporaryDirectory() as tmpdir:
+            environ['YAML_TMP_DIR'] = tmpdir.dirname
+            manager = Manager(get_config_filename('zone-dnssec.yaml'))
+
+            # dump is a record export, a zone with signing enabled must not
+            # trip the (strict) default output provider's DNSSEC support check
+            manager.dump(
+                zone='unit.tests.', output_dir=tmpdir.dirname, sources=['in']
+            )
+            self.assertTrue(isfile(join(tmpdir.dirname, 'unit.tests.yaml')))
+
+            # same for a configured output provider, without the clear this
+            # would only warn since dump is configured with strict_supports
+            # False, so check that DNSSEC never reaches the provider
+            target = manager.providers['dump']
+            with patch.object(target, 'plan', wraps=target.plan) as plan_mock:
+                manager.dump(
+                    zone='unit.tests.',
+                    output_dir=tmpdir.dirname,
+                    output_provider='dump',
+                    sources=['in'],
+                )
+            self.assertEqual({}, plan_mock.call_args[0][0].dnssec)
+
     def test_dump_empty(self):
         with TemporaryDirectory() as tmpdir:
             environ['YAML_TMP_DIR'] = tmpdir.dirname

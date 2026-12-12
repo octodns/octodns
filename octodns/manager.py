@@ -1331,6 +1331,10 @@ class Manager(object):
 
             zone.validate(lenient=lenient)
 
+            # dump is a record export, DNSSEC signing intent isn't something
+            # the output provider should act on (or reject), drop it
+            zone.dnssec = {}
+
             plan = target.plan(zone)
             if plan is None:
                 plan = Plan(zone, zone, [], False)
