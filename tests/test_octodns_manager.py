@@ -947,6 +947,38 @@ zones:
                 str(ctx.exception),
             )
 
+    def test_aliases_eligible(self):
+        with TemporaryDirectory() as tmpdir:
+            dump = join(tmpdir.dirname, 'dump')
+            dump2 = join(tmpdir.dirname, 'dump2')
+            environ['YAML_TMP_DIR'] = dump
+            environ['YAML_TMP_DIR2'] = dump2
+
+            # alias zones are only planned against their source zone's
+            # eligible targets
+            tc = Manager(get_config_filename('alias-zone-eligible.yaml')).sync(
+                dry_run=False, eligible_targets=['dump']
+            )
+            # unit.tests. and its alias, both to dump only
+            self.assertEqual(2 * 22, tc)
+            self.assertTrue(isfile(join(dump, 'unit.tests.yaml')))
+            self.assertTrue(isfile(join(dump, 'alias.tests.yaml')))
+            self.assertFalse(isfile(join(dump2, 'unit.tests.yaml')))
+            self.assertFalse(isfile(join(dump2, 'alias.tests.yaml')))
+
+            # when the source zone is skipped for having no eligible targets
+            # its aliases are skipped as well
+            tc = Manager(get_config_filename('alias-zone-eligible.yaml')).sync(
+                eligible_targets=['nope']
+            )
+            self.assertEqual(0, tc)
+
+            # same when it's skipped for having no eligible sources
+            tc = Manager(get_config_filename('alias-zone-eligible.yaml')).sync(
+                eligible_sources=['other']
+            )
+            self.assertEqual(0, tc)
+
     def test_compare(self):
         with TemporaryDirectory() as tmpdir:
             environ['YAML_TMP_DIR'] = tmpdir.dirname
