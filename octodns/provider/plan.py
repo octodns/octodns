@@ -34,20 +34,25 @@ class TooMuchChange(UnsafePlan):
 
 
 class DnssecDisableUnsafe(UnsafePlan):
-    def __init__(self, name, ds=None, error=None):
-        if error is not None:
+    def __init__(self, name, ds=None, error=None, publisher=None):
+        if publisher is not None:
+            target, parent = publisher
+            why = f'the plan for {parent} on target {target} in this sync creates or updates DS records for it'
+        elif error is not None:
             # dnspython's messages often end with a period of their own
             error = str(error).rstrip('.')
-            why = f'unable to confirm that its parent has no DS records, the DS lookup failed: {error}'
+            why = f'the safety check couldn\'t look for DS records at its parent, the DS lookup failed: {error}'
         else:
-            why = f'its parent still has DS records for it: {"; ".join(ds)}'
+            why = f'a DS lookup still finds DS records for it at its parent: {"; ".join(ds)}'
         msg = (
-            f'[{name}] Disabling DNSSEC is unsafe, {why}. Signing must stay '
-            'enabled while a DS record exists at the parent or validating '
-            'resolvers will treat the zone as bogus. Remove the DS records at '
-            'the registrar/parent and wait for their TTL to expire, or pass '
-            '--force-dnssec-disable (force_dnssec_disable=True) to skip this '
-            'check'
+            f'[{name}] Stopping DNSSEC signing is unsafe, {why}. Signing must '
+            'stay enabled while a DS record exists at the parent or validating '
+            'resolvers will treat the zone as bogus. The DS lookup is one '
+            'resolver\'s view, an empty answer doesn\'t prove removal: remove '
+            'the DS records at the registrar/parent, confirm they are gone '
+            'there, and wait for their TTL to expire before signing stops. '
+            'Pass --force-dnssec-disable (force_dnssec_disable=True) to skip '
+            'these checks'
         )
         super().__init__(msg)
 

@@ -7,6 +7,11 @@ providers:
     class: helpers.DnssecProvider
   signer2:
     class: helpers.DnssecProvider
+  parent-in:
+    class: octodns.provider.yaml.YamlProvider
+    directory: tests/config/dnssec-disable
+  plain:
+    class: helpers.PlannableProvider
 zones:
   disable.tests.:
     dnssec:
@@ -30,3 +35,10 @@ zones:
       - in
     targets:
       - signer
+
+  # parent of the zones above, only synced by tests that want a DS create
+  tests.:
+    sources:
+      - parent-in
+    targets:
+      - plain
