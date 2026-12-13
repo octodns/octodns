@@ -367,7 +367,9 @@ a DS line explains it:
 
 If getting a target's state or keys fails, for example a provider API error,
 the target shows the error in place of its state and keys, and the report
-goes on with the other targets and zones::
+goes on with the other targets and zones. With ``--check-parent``, a parent
+DS that matches none of the other targets' keys is then listed as one that
+can't be checked, since it may belong to the target that failed::
 
   Target signer
     Unable to get its DNSSEC details: signer: invalid DNSSEC state for example.com., unknown keys: algo
@@ -489,9 +491,14 @@ Disabling DNSSEC
 
      Not stopping DNSSEC signing for example.com., the provider still sees a DS for the zone at its parent; signing will stop in a later sync once the DS is removed there and the provider no longer sees it, nothing in octoDNS overrides this
 
-   Keep running the sync. Once the provider no longer sees the DS, a sync
-   plans ``stop_signing``. A provider without DS withdrawal that reports a DS
-   at the parent holds ``stop_signing`` the same way.
+   The hold lasts for as long as the provider reports the DS, and nothing in
+   octoDNS overrides it. ``octodns-dnssec`` shows what the provider reports
+   in its ``Parent DS seen by the provider`` line. Once that's no longer
+   ``yes``, a sync plans ``stop_signing``. If it stays ``yes`` after you've
+   confirmed the DS is gone from the parent and its TTL has passed, the
+   provider's view is out of date and has to be resolved with the provider,
+   see its module's documentation. A provider without DS withdrawal that
+   reports a DS at the parent holds ``stop_signing`` the same way.
 
 Safety checks before stopping signing
 .....................................
@@ -588,8 +595,9 @@ the zone is unsigned (insecure):
    more than one sync: an operation still in progress at the provider defers
    the next step, DS withdrawal is a separate step from stopping signing, and
    while ``old``'s provider still sees a DS at the parent it holds
-   ``stop_signing`` with a warning. Repeat the sync until this shows
-   ``Signing: no`` for ``old`` before you go on::
+   ``stop_signing`` with a warning, for as long as this shows
+   ``Parent DS seen by the provider: yes`` for ``old``. Repeat the sync until
+   it shows ``Signing: no`` for ``old`` before you go on::
 
      octodns-dnssec --config-file=./config/production.yaml example.com.
 
