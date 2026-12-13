@@ -1269,6 +1269,7 @@ class TestBaseProvider(TestCase):
                 {
                     'dnskey': ksk,
                     'key_tag': 55648,
+                    'algorithm': 13,
                     'role': 'ksk',
                     'state': 'active',
                     'ds': [ds],
@@ -1277,6 +1278,7 @@ class TestBaseProvider(TestCase):
                 {
                     'dnskey': other,
                     'key_tag': 10769,
+                    'algorithm': 13,
                     'role': 'zsk',
                     'state': 'published',
                     'ds': [],
@@ -1284,6 +1286,7 @@ class TestBaseProvider(TestCase):
                 {
                     'dnskey': zsk,
                     'key_tag': 55647,
+                    'algorithm': 13,
                     'role': 'zsk',
                     'state': None,
                     'ds': [],
@@ -1306,6 +1309,7 @@ class TestBaseProvider(TestCase):
                 {
                     'dnskey': ksk,
                     'key_tag': 55648,
+                    'algorithm': 13,
                     'role': 'csk',
                     'state': 'retired',
                     'ds': [ds],
@@ -1313,6 +1317,7 @@ class TestBaseProvider(TestCase):
                 {
                     'dnskey': zsk,
                     'key_tag': 55647,
+                    'algorithm': 13,
                     'role': 'zsk',
                     'state': None,
                     'ds': [],
@@ -1354,6 +1359,287 @@ class TestBaseProvider(TestCase):
         self.assertEqual('ksk', got[0]['role'])
         self.assertEqual([], got[0]['ds'])
 
+    # RFC 4034 section 5.4 dskey.example.com. RSA/SHA-1 ZSK, key tag 60485,
+    # and its SHA-1 DS
+    DNSSEC_RFC4034_ZSK = (
+        'AQOeiiR0GOMYkDshWoSKz9XzfwJr1AYtsmx3TGkJaNXVbfi/2pHm822aJ5iI9BMzNXxe'
+        'YCmZDRD99WYwYqUSdjMmmAphXdvxegXd/M5+X7OrzKBaMbCVdFLUUh6DhweJBjEVv5f2'
+        'wwjM9XzcnOf+EPbtG9DMBmADjFDc2w/rljwvFw=='
+    )
+    DNSSEC_RFC4034_ZSK_DS = '60485 5 1 2BB183AF5F22588179A53B0A98631FAD1A292118'
+
+    def test_dnssec_keys_ds_only(self):
+        zone = Zone('example.net.', [])
+        ds = DsValue(DsValue.from_rdata_text(self.DNSSEC_KSK_DS))
+        provider = DnssecProvider('test')
+        expected = {
+            'dnskey': None,
+            'key_tag': 55648,
+            'algorithm': 13,
+            'role': 'ksk',
+            'state': None,
+            'ds': [ds],
+        }
+        # rdata text, upper-case and chunked, a dict, a DsValue
+        key_tag, algorithm, digest_type, digest = self.DNSSEC_KSK_DS.split()
+        for value in (
+            self.DNSSEC_KSK_DS,
+            f'{key_tag} {algorithm} {digest_type} {digest[:32].upper()} '
+            f'{digest[32:].upper()}',
+            dict(ds),
+            DsValue(dict(ds)),
+        ):
+            provider.dnssec_keys_data['example.net.'] = [{'ds': [value]}]
+            got = provider.dnssec_keys(zone)
+            self.assertEqual([expected], got)
+            self.assertIsInstance(got[0]['ds'][0], DsValue)
+            self.assertEqual(digest, got[0]['ds'][0].digest)
+
+        # multiple digest types are ordered by digest type and duplicates
+        # dropped, DS-only digests aren't verified, the role and state come
+        # from the provider
+        sha384 = DsValue(
+            {
+                'key_tag': 55648,
+                'algorithm': 13,
+                'digest_type': 4,
+                'digest': 'ab' * 48,
+            }
+        )
+        sha1 = DsValue(
+            {
+                'key_tag': 55648,
+                'algorithm': 13,
+                'digest_type': 1,
+                'digest': 'cd' * 20,
+            }
+        )
+        provider.dnssec_keys_data['example.net.'] = [
+            {
+                'ds': [sha384, self.DNSSEC_KSK_DS.upper(), sha1, dict(ds)],
+                'role': 'csk',
+                'state': 'active',
+            }
+        ]
+        self.assertEqual(
+            [
+                {
+                    'dnskey': None,
+                    'key_tag': 55648,
+                    'algorithm': 13,
+                    'role': 'csk',
+                    'state': 'active',
+                    'ds': [sha1, ds, sha384],
+                }
+            ],
+            provider.dnssec_keys(zone),
+        )
+
+        # the DS records must refer to one key
+        prefix = 'test: invalid DNSSEC key for example.net., '
+        for other in (
+            {**ds, 'key_tag': 55649},
+            {**ds, 'algorithm': 14},
+            {**ds, 'key_tag': 55649, 'algorithm': 14},
+        ):
+            provider.dnssec_keys_data['example.net.'] = [{'ds': [ds, other]}]
+            with self.assertRaises(ProviderException) as ctx:
+                provider.dnssec_keys(zone)
+            self.assertEqual(
+                f'{prefix}ds records disagree on key tag or algorithm',
+                str(ctx.exception),
+            )
+
+        for value, msg in (
+            ([], 'invalid ds: expected a non-empty list'),
+            (None, 'invalid ds: expected a non-empty list'),
+            (self.DNSSEC_KSK_DS, 'invalid ds: expected a non-empty list'),
+            ((self.DNSSEC_KSK_DS,), 'invalid ds: expected a non-empty list'),
+            (
+                ['55648 13 2'],
+                'invalid ds: invalid DS "55648 13 2", expected key_tag '
+                'algorithm digest_type digest',
+            ),
+            ([42], 'invalid ds: invalid DS, expected a dict or RDATA text'),
+            (
+                [ds, '55648 13 2 xyz'],
+                'invalid ds: invalid DS digest "xyz", must be hex',
+            ),
+            (
+                [{**ds, 'key_tag': 65536}],
+                'invalid ds: invalid DS key_tag "65536", must be 0-65535',
+            ),
+            (
+                [{'key_tag': 1, 'algorithm': 13, 'digest_type': 2}],
+                'invalid ds: invalid DS, missing digest',
+            ),
+        ):
+            provider.dnssec_keys_data['example.net.'] = [{'ds': value}]
+            with self.assertRaises(ProviderException) as ctx:
+                provider.dnssec_keys(zone)
+            self.assertEqual(f'{prefix}{msg}', str(ctx.exception))
+        # an invalid ds is invalid alongside a dnskey too
+        provider.dnssec_keys_data['example.net.'] = [
+            {'dnskey': self._dnssec_key(257), 'ds': []}
+        ]
+        with self.assertRaises(ProviderException) as ctx:
+            provider.dnssec_keys(zone)
+        self.assertEqual(
+            f'{prefix}invalid ds: expected a non-empty list', str(ctx.exception)
+        )
+
+    def test_dnssec_keys_dnskey_and_ds(self):
+        zone = Zone('example.net.', [])
+        ds = DsValue(DsValue.from_rdata_text(self.DNSSEC_KSK_DS))
+        ksk = self._dnssec_key(257)
+        prefix = 'test: invalid DNSSEC key for example.net., '
+        provider = DnssecProvider('test')
+        expected = [
+            {
+                'dnskey': ksk,
+                'key_tag': 55648,
+                'algorithm': 13,
+                'role': 'ksk',
+                'state': None,
+                'ds': [ds],
+            }
+        ]
+
+        # a matching SHA-256 DS, the result is the same as without it
+        provider.dnssec_keys_data['example.net.'] = [
+            {'dnskey': ksk, 'ds': [self.DNSSEC_KSK_DS.upper()]}
+        ]
+        self.assertEqual(expected, provider.dnssec_keys(zone))
+
+        # unverifiable digest types are ignored, whatever they say, and the
+        # provider's DS records aren't reported
+        for digest_type in (3, 5):
+            provider.dnssec_keys_data['example.net.'] = [
+                {
+                    'dnskey': ksk,
+                    'ds': [
+                        f'1 8 {digest_type} abcd',
+                        f'55648 13 {digest_type} abcd',
+                    ],
+                }
+            ]
+            self.assertEqual(expected, provider.dnssec_keys(zone))
+
+        # a DS that doesn't match fails, wrong digest, key tag, algorithm or
+        # a verifiable digest type that the provider got wrong
+        bad_digest = 'b5' + ds.digest[2:]
+        for value, text in (
+            ({**ds, 'digest': bad_digest}, f'55648 13 2 {bad_digest}'),
+            ({**ds, 'key_tag': 55649}, f'55649 13 2 {ds.digest}'),
+            ({**ds, 'algorithm': 8}, f'55648 8 2 {ds.digest}'),
+            ({**ds, 'digest_type': 4}, f'55648 13 4 {ds.digest}'),
+            ({**ds, 'digest_type': 1}, f'55648 13 1 {ds.digest}'),
+        ):
+            provider.dnssec_keys_data['example.net.'] = [
+                {'dnskey': ksk, 'ds': [ds, value]}
+            ]
+            with self.assertRaises(ProviderException) as ctx:
+                provider.dnssec_keys(zone)
+            self.assertEqual(
+                f"{prefix}provider ds {text} doesn't match its dnskey",
+                str(ctx.exception),
+            )
+
+        # a matching SHA-1 DS on a key that isn't DS-eligible, it's checked
+        # but no DS is computed
+        zone = Zone('dskey.example.com.', [])
+        zsk = DnskeyValue(
+            {
+                'flags': 256,
+                'protocol': 3,
+                'algorithm': 5,
+                'public_key': self.DNSSEC_RFC4034_ZSK,
+            }
+        )
+        provider.dnssec_keys_data['dskey.example.com.'] = [
+            {'dnskey': zsk, 'ds': [self.DNSSEC_RFC4034_ZSK_DS]}
+        ]
+        self.assertEqual(
+            [
+                {
+                    'dnskey': zsk,
+                    'key_tag': 60485,
+                    'algorithm': 5,
+                    'role': 'zsk',
+                    'state': None,
+                    'ds': [],
+                }
+            ],
+            provider.dnssec_keys(zone),
+        )
+        bad = self.DNSSEC_RFC4034_ZSK_DS[:-1] + '9'
+        provider.dnssec_keys_data['dskey.example.com.'] = [
+            {'dnskey': zsk, 'ds': [bad]}
+        ]
+        with self.assertRaises(ProviderException) as ctx:
+            provider.dnssec_keys(zone)
+        self.assertEqual(
+            'test: invalid DNSSEC key for dskey.example.com., provider ds '
+            f"{bad.lower()} doesn't match its dnskey",
+            str(ctx.exception),
+        )
+
+    def test_dnssec_keys_order_mixed(self):
+        zone = Zone('example.net.', [])
+        ksk = self._dnssec_key(257)
+        zsk = self._dnssec_key(256)
+
+        def ds(key_tag, algorithm, digest):
+            return DsValue(
+                {
+                    'key_tag': key_tag,
+                    'algorithm': algorithm,
+                    'digest_type': 2,
+                    'digest': digest * 32,
+                }
+            )
+
+        def entry(dnskey, key_tag, algorithm, role, dss):
+            return {
+                'dnskey': dnskey,
+                'key_tag': key_tag,
+                'algorithm': algorithm,
+                'role': role,
+                'state': None,
+                'ds': dss,
+            }
+
+        provider = DnssecProvider(
+            'test',
+            dnssec_keys={
+                'example.net.': [
+                    {'dnskey': zsk},
+                    {'ds': [ds(1, 13, 'aa')], 'role': 'zsk'},
+                    {'ds': [ds(55648, 13, 'cc')]},
+                    {'ds': [ds(55648, 13, 'bb')]},
+                    {'dnskey': ksk},
+                    {'ds': [ds(55648, 8, 'dd')]},
+                    {'ds': [ds(60000, 13, 'ee')], 'role': 'csk'},
+                ]
+            },
+        )
+        self.assertEqual(
+            [
+                # KSKs and CSKs first, by key tag, then algorithm
+                entry(None, 55648, 8, 'ksk', [ds(55648, 8, 'dd')]),
+                # keys with a DNSKEY before DS-only ones
+                entry(ksk, 55648, 13, 'ksk', [ksk.ds('example.net.')]),
+                # then by DS
+                entry(None, 55648, 13, 'ksk', [ds(55648, 13, 'bb')]),
+                entry(None, 55648, 13, 'ksk', [ds(55648, 13, 'cc')]),
+                entry(None, 60000, 13, 'csk', [ds(60000, 13, 'ee')]),
+                # ZSKs last
+                entry(None, 1, 13, 'zsk', [ds(1, 13, 'aa')]),
+                entry(zsk, 55647, 13, 'zsk', []),
+            ],
+            provider.dnssec_keys(zone),
+        )
+
     def test_dnssec_keys_invalid(self):
         zone = Zone('example.net.', [])
         provider = DnssecProvider('test')
@@ -1367,7 +1653,7 @@ class TestBaseProvider(TestCase):
                 [{'dnskey': dnskey, 'private_key': 'x', 'key_tag': 1}],
                 'unknown keys: key_tag, private_key',
             ),
-            ([{'role': 'ksk'}], 'missing dnskey'),
+            ([{'role': 'ksk'}], 'missing dnskey or ds'),
             ([{'dnskey': '257 3 13'}], 'invalid dnskey: '),
             ([{'dnskey': '257 3 13 !!!!'}], 'invalid dnskey: '),
             ([{'dnskey': {'flags': 257}}], 'invalid dnskey: '),
@@ -1439,6 +1725,24 @@ class TestBaseProvider(TestCase):
                 {'dnskey': self._dnssec_key(257), 'state': state},
                 {'dnskey': other, 'state': 'published'},
                 {'dnskey': self._dnssec_key(385), 'state': 'retired'},
+            ]
+            with self.assertLogs('DnssecProvider', level='INFO') as logs:
+                self.assertEqual([ds], provider._dnssec_log_ds(zone))
+            self.assertEqual(
+                [
+                    'INFO:DnssecProvider:DS for example.net., publish at the '
+                    'parent only once test serves the delegation for the '
+                    f'zone: {self.DNSSEC_KSK_DS}'
+                ],
+                logs.output,
+            )
+
+        # a DS-only key's DS is logged the same way
+        for state in ('active', None):
+            provider.dnssec_keys_data['example.net.'] = [
+                {'ds': [self.DNSSEC_KSK_DS], 'state': state},
+                {'ds': ['1 13 2 abcd'], 'state': 'published'},
+                {'ds': ['2 13 2 abcd'], 'state': 'retired'},
             ]
             with self.assertLogs('DnssecProvider', level='INFO') as logs:
                 self.assertEqual([ds], provider._dnssec_log_ds(zone))

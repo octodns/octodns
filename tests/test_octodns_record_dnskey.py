@@ -5,7 +5,7 @@
 from unittest import TestCase
 
 from octodns.record import Record
-from octodns.record.dnskey import DnskeyValue
+from octodns.record.dnskey import DnskeyValue, parse_ds
 from octodns.record.ds import DsValue
 from octodns.record.rr import RdataParseError
 
@@ -392,3 +392,94 @@ class TestDnskeyValue(TestCase):
         # ds() still refuses SHA-1
         with self.assertRaises(ValueError):
             zsk.ds('dskey.example.com.', 1)
+
+
+class TestParseDs(TestCase):
+    def test_parse(self):
+        expected = DsValue(
+            {
+                'key_tag': 55648,
+                'algorithm': 13,
+                'digest_type': 2,
+                'digest': RFC6605_P256_DS,
+            }
+        )
+        upper = RFC6605_P256_DS.upper()
+        for value in (
+            # rdata text, the digest lower-cased
+            f'55648 13 2 {upper}',
+            # with the digest split into chunks, as dnspython does
+            f'55648  13 2 {upper[:32]} {upper[32:]}',
+            # dict, ints as strs are fine
+            {
+                'key_tag': '55648',
+                'algorithm': 13,
+                'digest_type': 2,
+                'digest': upper,
+            },
+            # DsValue
+            DsValue(dict(expected)),
+        ):
+            got = parse_ds(value)
+            self.assertIsInstance(got, DsValue)
+            self.assertEqual(expected, got)
+            self.assertEqual(RFC6605_P256_DS, got.digest)
+
+        # only the DS fields are kept, legacy field names aren't a DS
+        self.assertEqual(
+            {
+                'key_tag': 55648,
+                'algorithm': 13,
+                'digest_type': 2,
+                'digest': RFC6605_P256_DS,
+            },
+            dict(parse_ds({**expected, 'flags': 257, 'other': 'x'})),
+        )
+
+    def test_invalid(self):
+        valid = {
+            'key_tag': 55648,
+            'algorithm': 13,
+            'digest_type': 2,
+            'digest': RFC6605_P256_DS,
+        }
+        for value, msg in (
+            (
+                '55648 13 2',
+                'invalid DS "55648 13 2", expected key_tag algorithm '
+                'digest_type digest',
+            ),
+            ('', 'invalid DS "", expected'),
+            (42, 'invalid DS, expected a dict or RDATA text'),
+            (None, 'invalid DS, expected a dict or RDATA text'),
+            (['55648 13 2 ab'], 'invalid DS, expected a dict or RDATA text'),
+            (f'x 13 2 {RFC6605_P256_DS}', 'invalid DS key_tag "x"'),
+            (
+                f'65536 13 2 {RFC6605_P256_DS}',
+                'invalid DS key_tag "65536", must be 0-65535',
+            ),
+            (
+                f'55648 256 2 {RFC6605_P256_DS}',
+                'invalid DS algorithm "256", must be 0-255',
+            ),
+            (
+                f'55648 13 -1 {RFC6605_P256_DS}',
+                'invalid DS digest_type "-1", must be 0-255',
+            ),
+            ('55648 13 2 xyz', 'invalid DS digest "xyz", must be hex'),
+            ({**valid, 'digest': ''}, 'invalid DS digest "", must be hex'),
+            ({**valid, 'digest': 'ab\n'}, 'invalid DS digest "ab\n", must'),
+            ({**valid, 'digest': 42}, 'invalid DS digest "42", must be hex'),
+            ({**valid, 'digest_type': None}, 'invalid DS digest_type "None"'),
+        ):
+            with self.assertRaises(ValueError) as ctx:
+                parse_ds(value)
+            self.assertTrue(
+                str(ctx.exception).startswith(msg), str(ctx.exception)
+            )
+        for field in ('key_tag', 'algorithm', 'digest_type', 'digest'):
+            value = dict(valid)
+            del value[field]
+            with self.assertRaises(ValueError) as ctx:
+                parse_ds(value)
+            self.assertEqual(f'invalid DS, missing {field}', str(ctx.exception))
