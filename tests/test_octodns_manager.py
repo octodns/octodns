@@ -3037,7 +3037,7 @@ zones:
                     'WARNING:DnssecProvider:Not stopping DNSSEC signing for '
                     'disable.tests., the provider still sees a DS for the '
                     'zone at its parent; signing will stop in a later sync '
-                    'once the DS is gone'
+                    'once the provider no longer does, nothing in octoDNS overrides this'
                 ]
                 * 2,
                 [o for o in logs.output if 'DNSSEC' in o],
