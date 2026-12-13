@@ -1036,6 +1036,50 @@ class TestBaseProvider(TestCase):
             state, provider._dnssec_normalize_state(zone, dict(state))
         )
 
+        # not a dict
+        for bad in (None, [], 'signing'):
+            with self.assertRaises(ProviderException) as ctx:
+                provider._dnssec_normalize_state(zone, bad)
+            self.assertEqual(
+                'test: invalid DNSSEC state for unit.tests., must be a dict',
+                str(ctx.exception),
+            )
+
+        # signing and parent_ds_seen are True, False or None
+        for key in ('signing', 'parent_ds_seen'):
+            for bad in (1, 0, 'yes', 'SIGNING', {}):
+                state = {'signing': True, key: bad}
+                with self.assertRaises(ProviderException) as ctx:
+                    provider._dnssec_normalize_state(zone, state)
+                self.assertEqual(
+                    f'test: invalid DNSSEC state for unit.tests., {key} must be True, False or None',
+                    str(ctx.exception),
+                )
+
+        # the other flags are True or False
+        for key in (
+            'ds_withdrawal_requested',
+            'in_progress',
+            'can_stop_signing',
+        ):
+            for bad in (None, 1, 'no'):
+                state = {'signing': True, key: bad}
+                with self.assertRaises(ProviderException) as ctx:
+                    provider._dnssec_normalize_state(zone, state)
+                self.assertEqual(
+                    f'test: invalid DNSSEC state for unit.tests., {key} must be True or False',
+                    str(ctx.exception),
+                )
+
+        # provider_state is free-form
+        for value in ('SIGNING', 42, {'raw': 'state'}, None):
+            self.assertEqual(
+                value,
+                provider._dnssec_normalize_state(
+                    zone, {'signing': False, 'provider_state': value}
+                )['provider_state'],
+            )
+
         # signing is required
         with self.assertRaises(ProviderException) as ctx:
             provider._dnssec_normalize_state(zone, {'in_progress': True})

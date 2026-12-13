@@ -7,6 +7,7 @@ from logging import getLogger
 from uuid import uuid4
 
 from .. import __version__
+from ..provider.plan import Plan
 from ..record import Record
 from .base import BaseProcessor
 
@@ -160,7 +161,19 @@ class MetaProcessor(BaseProcessor):
             # the only change is the meta record, and it's not meaningfully
             # changing so we don't actually want to make the update, meta should
             # only be enough to cause a plan on its own if the fields changed
-            return None
+            if not plan.meta:
+                return None
+            # the plan has meta, e.g. DNSSEC operations, keep it and drop the
+            # no-op meta record update
+            return Plan(
+                plan.existing,
+                plan.desired,
+                [],
+                plan.exists,
+                plan.update_pcent_threshold,
+                plan.delete_pcent_threshold,
+                meta=plan.meta,
+            )
 
         # There's more than one thing changing so meta should update and/or meta
         # is meaningfully changing or being created...
