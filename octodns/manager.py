@@ -28,6 +28,8 @@ from .provider.base import BaseProvider
 from .provider.plan import DnssecDisableUnsafe, Plan
 from .provider.yaml import SplitYamlProvider, YamlProvider
 from .record import Create, Record, Update
+from .record.dnskey import DnskeyValue
+from .record.ds import DsValue
 from .record.exception import RecordException
 from .record.validator import RecordValidator, ValueValidator
 from .secret.environ import EnvironSecrets
@@ -1797,6 +1799,218 @@ class Manager(object):
             raise ManagerException('; '.join(violations))
         for violation in violations:
             self.log.warning(violation)
+
+    def dnssec_details(self, eligible_zones=None, check_parent=False):
+        '''
+        Report the DNSSEC state, keys and DS records of zones at their signing
+        targets.
+
+        This is a read-only reporting call: nothing is planned or applied and
+        no source is populated.
+
+        Zones are selected after dynamic zone expansion. With
+        ``eligible_zones`` each named zone is reported, whether or not it
+        configures ``dnssec``. Without it every zone whose resolved
+        ``dnssec.enabled`` is True is, in name order. Alias zones follow their
+        source zone's ``dnssec`` config and targets.
+
+        A zone's signing targets are those in its ``dnssec.targets`` when set,
+        otherwise all of its targets, keeping only targets with
+        ``SUPPORTS_DNSSEC``. Others are skipped.
+
+        Each zone's entry is a dict with:
+
+        - **enabled**: The zone's resolved ``dnssec.enabled``, None if it isn't
+          set.
+        - **targets**: A dict, in the zone's configured target order, of
+          target id to a dict with:
+
+          - **state**: The target's observed state, see
+            :meth:`octodns.provider.base.BaseProvider._dnssec_state`, with
+            defaults filled in.
+          - **keys**: The target's keys, see
+            :meth:`octodns.provider.base.BaseProvider.dnssec_keys`.
+
+          Empty when the zone has no signing targets.
+        - **parent_ds**: The DS records a live lookup found for the zone at
+          its parent, a list of :class:`octodns.record.ds.DsValue`, empty if
+          none were found. None when ``check_parent`` is False or the lookup
+          failed.
+        - **parent_ds_error**: Why the lookup failed, a str, otherwise None.
+        - **parent_ds_unmatched**: The entries of ``parent_ds`` that refer to
+          none of the keys in ``targets``, None when ``parent_ds`` is.
+
+        The lookup is one resolver's view of the parent and may come from its
+        cache, see :meth:`_dnssec_parent_ds`.
+
+        :param eligible_zones: The names of the zones to report, all
+                               DNSSEC-enabled zones when empty or None.
+        :type eligible_zones: list[str] or None
+        :param check_parent: Look up each zone's DS records at its parent.
+        :type check_parent: bool
+
+        :return: The IDNA encoded zone name to the zone's entry, see above.
+        :rtype: dict
+
+        :raises ManagerException: If a named zone isn't configured, an alias
+                                  zone's source is missing or is an alias, a
+                                  target is unknown, or a zone's ``dnssec``
+                                  config is invalid.
+        :raises ProviderException: If a target reports an invalid state or
+                                   keys. Other provider errors propagate as
+                                   well.
+        '''
+        self.log.info(
+            'dnssec_details: eligible_zones=%s, check_parent=%s',
+            eligible_zones,
+            check_parent,
+        )
+
+        zones = self._preprocess_zones(self.config['zones'])
+
+        selected = {}
+        if eligible_zones:
+            for name in eligible_zones:
+                config = zones.get(name)
+                if config is None:
+                    raise ManagerException(
+                        f'Requested zone "{name}" not found in config'
+                    )
+                selected[idna_encode(name)] = config
+        else:
+            for name in sorted(zones.keys()):
+                config = zones[name]
+                dnssec = self._zone_dnssec_config(name, config)
+                if dnssec and dnssec.get('enabled') is True:
+                    selected[name] = config
+
+        details = {}
+        for zone_name, config in selected.items():
+            details[zone_name] = self._dnssec_zone_details(
+                zone_name, config, check_parent
+            )
+        return details
+
+    def _dnssec_zone_details(self, zone_name, config, check_parent):
+        '''
+        Build one zone's entry for :meth:`dnssec_details`.
+
+        :param zone_name: The zone's (IDNA encoded) name.
+        :param config: The zone's config.
+        :param check_parent: Look up the zone's DS records at its parent.
+        :return: The zone's entry, see :meth:`dnssec_details`.
+        '''
+        decoded_zone_name = idna_decode(zone_name)
+        targets_config = config
+        alias = config.get('alias')
+        if alias:
+            if alias not in self.config['zones']:
+                raise ManagerException(
+                    f'Invalid alias zone {decoded_zone_name}: source zone {idna_decode(alias)} does not exist'
+                )
+            targets_config = self.config['zones'][alias]
+            if 'alias' in targets_config:
+                raise ManagerException(
+                    f'Invalid alias zone {decoded_zone_name}: source zone {idna_decode(alias)} is an alias zone'
+                )
+
+        dnssec = self._zone_dnssec_config(zone_name, config) or {}
+
+        targets = []
+        for name in targets_config.get('targets') or []:
+            try:
+                targets.append(self.providers[name])
+            except KeyError:
+                raise ManagerException(
+                    f'Zone {decoded_zone_name}, unknown target: {name}'
+                )
+        targets = self._dnssec_active_targets(zone_name, targets, dnssec)
+
+        zone = self.get_zone(zone_name)
+        target_details = {}
+        for target in targets:
+            if not getattr(target, 'SUPPORTS_DNSSEC', False):
+                self.log.info(
+                    'dnssec_details: zone=%s, target=%s, skipping, no DNSSEC support',
+                    decoded_zone_name,
+                    target.id,
+                )
+                continue
+            state = target._dnssec_state(zone)
+            target_details[target.id] = {
+                'state': target._dnssec_normalize_state(zone, state),
+                'keys': target.dnssec_keys(zone),
+            }
+
+        parent_ds = None
+        parent_ds_error = None
+        parent_ds_unmatched = None
+        if check_parent:
+            try:
+                found = self._dnssec_parent_ds(zone_name)
+            except dns.exception.DNSException as e:
+                parent_ds_error = str(e)
+            else:
+                parent_ds = [self._dnssec_ds_from_text(ds) for ds in found]
+                dnskeys = [
+                    key['dnskey']
+                    for target in target_details.values()
+                    for key in target['keys']
+                ]
+                parent_ds_unmatched = [
+                    ds
+                    for ds in parent_ds
+                    if not any(
+                        self._dnssec_ds_matches(zone_name, dnskey, ds)
+                        for dnskey in dnskeys
+                    )
+                ]
+
+        return {
+            'enabled': dnssec.get('enabled'),
+            'targets': target_details,
+            'parent_ds': parent_ds,
+            'parent_ds_error': parent_ds_error,
+            'parent_ds_unmatched': parent_ds_unmatched,
+        }
+
+    def _dnssec_ds_from_text(self, text):
+        '''
+        Parse a DS record's text as :meth:`_dnssec_parent_ds` returns it.
+
+        dnspython may split a long digest into space separated chunks, they're
+        joined.
+
+        :param text: The DS RDATA text.
+        :type text: str
+        :rtype: octodns.record.ds.DsValue
+        '''
+        key_tag, algorithm, digest_type, digest = text.split(None, 3)
+        return DsValue(
+            {
+                'key_tag': key_tag,
+                'algorithm': algorithm,
+                'digest_type': digest_type,
+                'digest': ''.join(digest.split()),
+            }
+        )
+
+    def _dnssec_ds_matches(self, zone_name, dnskey, ds):
+        '''
+        Check whether a DS record refers to a key, for any digest type
+        :meth:`octodns.record.dnskey.DnskeyValue.ds` can compute.
+
+        :param zone_name: The zone's (IDNA encoded) name.
+        :param dnskey: The key.
+        :type dnskey: octodns.record.dnskey.DnskeyValue
+        :param ds: The DS record.
+        :type ds: octodns.record.ds.DsValue
+        :rtype: bool
+        '''
+        return (
+            ds.digest_type in DnskeyValue.DS_DIGEST_TYPES
+            and dnskey.ds(zone_name, ds.digest_type) == ds
+        )
 
     def get_zone(self, zone_name):
         if not zone_name[-1] == '.':

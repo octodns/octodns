@@ -35,6 +35,7 @@ from octodns.manager import (
 )
 from octodns.merge import CaaMerger, TxtMerger
 from octodns.processor.base import BaseProcessor
+from octodns.provider import ProviderException
 from octodns.provider.plan import (
     DnssecDisableUnsafe,
     Plan,
@@ -43,6 +44,8 @@ from octodns.provider.plan import (
 )
 from octodns.provider.yaml import YamlProvider
 from octodns.record import Create, Delete, Record, Update
+from octodns.record.dnskey import DnskeyValue
+from octodns.record.ds import DsValue
 from octodns.record.exception import ValidationError as RecordValidationError
 from octodns.record.validator import RecordValidator
 from octodns.secret.environ import EnvironSecretsException
@@ -3464,6 +3467,324 @@ zones:
         self.assertIn(
             'Zone scoped-capable.tests. has dnssec enabled with multiple signing targets',
             str(ctx.exception),
+        )
+
+    DNSSEC_KEY = (
+        'GojIhhXUN/u4v54ZQqGSnyhWJwaubCvTmeexv7bR6edb'
+        'krSqQpF64cYbcB7wNcP+e+MAnLr+Wi9xMWyQLc8NAA=='
+    )
+
+    def _dnssec_state(self, **kwargs):
+        state = {
+            'signing': False,
+            'ds_withdrawal_requested': False,
+            'parent_ds_seen': None,
+            'in_progress': False,
+            'can_stop_signing': True,
+            'provider_state': None,
+        }
+        state.update(kwargs)
+        return state
+
+    def _dnssec_ksk(self, zone_name, state=None):
+        dnskey = DnskeyValue(
+            DnskeyValue.from_rdata_text(f'257 3 13 {self.DNSSEC_KEY}')
+        )
+        return {
+            'dnskey': dnskey,
+            'key_tag': 55648,
+            'role': 'ksk',
+            'state': state,
+            'ds': [dnskey.ds(zone_name)],
+        }
+
+    def _dnssec_details_entry(self, enabled, targets, **parent):
+        entry = {
+            'enabled': enabled,
+            'targets': targets,
+            'parent_ds': None,
+            'parent_ds_error': None,
+            'parent_ds_unmatched': None,
+        }
+        entry.update(parent)
+        return entry
+
+    @patch('octodns.provider.yaml.YamlProvider.populate')
+    @patch('dns.resolver.resolve')
+    def test_dnssec_details(self, resolve_mock, populate_mock):
+        manager = Manager(get_config_filename('dnssec-details.yaml'))
+        signer = manager.providers['signer']
+        signer2 = manager.providers['signer2']
+
+        details = manager.dnssec_details()
+
+        # every dnssec enabled zone, in name order, including the dynamic and
+        # alias zones, but not disabled.tests. or unset.tests.
+        self.assertEqual(
+            [
+                'dynamic.tests.',
+                'nosigner.tests.',
+                'scoped.tests.',
+                'signed-alias.tests.',
+                'signed.tests.',
+            ],
+            list(details.keys()),
+        )
+
+        zsk = DnskeyValue.from_rdata_text(f'256 3 13 {self.DNSSEC_KEY}')
+        self.assertEqual(
+            self._dnssec_details_entry(
+                True,
+                {
+                    # plain can't sign and is skipped
+                    'signer': {
+                        'state': self._dnssec_state(
+                            signing=True, provider_state='ACTIVE'
+                        ),
+                        'keys': [
+                            self._dnssec_ksk('signed.tests.', 'active'),
+                            {
+                                'dnskey': DnskeyValue(zsk),
+                                'key_tag': 55647,
+                                'role': 'zsk',
+                                'state': 'active',
+                                'ds': [],
+                            },
+                        ],
+                    }
+                },
+            ),
+            details['signed.tests.'],
+        )
+        # the alias follows its source zone's config and targets, with its
+        # own state and keys
+        self.assertEqual(
+            self._dnssec_details_entry(
+                True,
+                {
+                    'signer': {
+                        'state': self._dnssec_state(signing=True),
+                        'keys': [self._dnssec_ksk('signed-alias.tests.')],
+                    }
+                },
+            ),
+            details['signed-alias.tests.'],
+        )
+        # only the dnssec.targets target
+        self.assertEqual(
+            self._dnssec_details_entry(
+                True,
+                {
+                    'signer2': {
+                        'state': self._dnssec_state(
+                            signing=None, in_progress=True
+                        ),
+                        'keys': [],
+                    }
+                },
+            ),
+            details['scoped.tests.'],
+        )
+        # no target that can sign
+        self.assertEqual(
+            self._dnssec_details_entry(True, {}), details['nosigner.tests.']
+        )
+        # dynamic zone
+        self.assertEqual(
+            self._dnssec_details_entry(
+                True, {'signer': {'state': self._dnssec_state(), 'keys': []}}
+            ),
+            details['dynamic.tests.'],
+        )
+
+        # it's read-only, nothing populated, planned, applied or looked up
+        populate_mock.assert_not_called()
+        resolve_mock.assert_not_called()
+        self.assertEqual([], signer.dnssec_applied)
+        self.assertEqual([], signer2.dnssec_applied)
+        self.assertEqual(
+            {'signing': None, 'in_progress': True},
+            signer2.dnssec_state['scoped.tests.'],
+        )
+
+    def test_dnssec_details_named(self):
+        manager = Manager(get_config_filename('dnssec-details.yaml'))
+
+        unsigned = {'signer': {'state': self._dnssec_state(), 'keys': []}}
+        # named zones are reported in the order given whatever their dnssec
+        # config, names are normalized
+        details = manager.dnssec_details(
+            ['UNSET.tests.', 'déjà.tests.', 'disabled.tests.', 'unset.tests.']
+        )
+        self.assertEqual(
+            {
+                'unset.tests.': self._dnssec_details_entry(None, unsigned),
+                idna_encode('déjà.tests.'): self._dnssec_details_entry(
+                    None, unsigned
+                ),
+                'disabled.tests.': self._dnssec_details_entry(False, unsigned),
+            },
+            details,
+        )
+        self.assertEqual(
+            ['unset.tests.', 'xn--dj-kia8a.tests.', 'disabled.tests.'],
+            list(details.keys()),
+        )
+
+        # an empty list is all zones
+        self.assertEqual(
+            list(manager.dnssec_details().keys()),
+            list(manager.dnssec_details([]).keys()),
+        )
+
+        # unknown zone
+        with self.assertRaises(ManagerException) as ctx:
+            manager.dnssec_details(['signed.tests.', 'missing.tests.'])
+        self.assertEqual(
+            'Requested zone "missing.tests." not found in config',
+            str(ctx.exception),
+        )
+
+    def test_dnssec_details_errors(self):
+        manager = Manager(get_config_filename('dnssec-details.yaml'))
+        zones = manager.config['zones']
+
+        # unknown target
+        zones['unset.tests.']['targets'].append('nope')
+        with self.assertRaises(ManagerException) as ctx:
+            manager.dnssec_details(['unset.tests.'])
+        self.assertEqual(
+            'Zone unset.tests., unknown target: nope', str(ctx.exception)
+        )
+
+        # an alias of a missing zone
+        zones['signed-alias.tests.']['alias'] = 'missing.tests.'
+        with self.assertRaises(ManagerException) as ctx:
+            manager.dnssec_details(['signed-alias.tests.'])
+        self.assertEqual(
+            'Invalid alias zone signed-alias.tests.: source zone missing.tests. does not exist',
+            str(ctx.exception),
+        )
+
+        # an alias of an alias
+        zones['other-alias.tests.'] = {'alias': 'signed.tests.'}
+        zones['signed-alias.tests.']['alias'] = 'other-alias.tests.'
+        with self.assertRaises(ManagerException) as ctx:
+            manager.dnssec_details(['signed-alias.tests.'])
+        self.assertEqual(
+            'Invalid alias zone signed-alias.tests.: source zone other-alias.tests. is an alias zone',
+            str(ctx.exception),
+        )
+
+        # invalid dnssec config
+        zones['disabled.tests.']['dnssec']['bogus'] = True
+        with self.assertRaises(ManagerException) as ctx:
+            manager.dnssec_details()
+        self.assertEqual(
+            'Invalid dnssec config for zone disabled.tests., unknown keys: bogus',
+            str(ctx.exception),
+        )
+
+        # provider errors propagate
+        manager = Manager(get_config_filename('dnssec-details.yaml'))
+        signer = manager.providers['signer']
+        signer.dnssec_state['signed.tests.']['bogus'] = True
+        with self.assertRaises(ProviderException) as ctx:
+            manager.dnssec_details(['signed.tests.'])
+        self.assertEqual(
+            'signer: invalid DNSSEC state for signed.tests., unknown keys: bogus',
+            str(ctx.exception),
+        )
+        del signer.dnssec_state['signed.tests.']['bogus']
+        signer.dnssec_keys_data['signed.tests.'] = [{'dnskey': 'nope'}]
+        with self.assertRaises(ProviderException):
+            manager.dnssec_details(['signed.tests.'])
+
+    @patch('dns.resolver.resolve')
+    def test_dnssec_details_check_parent(self, resolve_mock):
+        manager = Manager(get_config_filename('dnssec-details.yaml'))
+
+        ksk = self._dnssec_ksk('signed.tests.')['dnskey']
+        published = ksk.ds('signed.tests.')
+        # another digest type for the same key matches it
+        sha384 = ksk.ds('signed.tests.', 4)
+        # a digest type ds() can't compute, and a key that isn't reported
+        sha1 = DsValue(
+            {
+                'key_tag': 55648,
+                'algorithm': 13,
+                'digest_type': 1,
+                'digest': 'ab' * 20,
+            }
+        )
+        other = DsValue(
+            {
+                'key_tag': 12345,
+                'algorithm': 13,
+                'digest_type': 2,
+                'digest': 'cd' * 32,
+            }
+        )
+        parent = [published, sha384, sha1, other]
+
+        def resolve(zone_name, _type):
+            self.assertEqual('DS', _type)
+            if zone_name == 'signed.tests.':
+                # rdata, as dnspython's Answer yields, with the SHA-384
+                # digest chunked
+                rdatas = [
+                    Rdata_from_text('IN', 'DS', ds.to_rdata_text())
+                    for ds in parent
+                ]
+                rdatas[1] = MagicMock()
+                rdatas[1].to_text.return_value = (
+                    f'55648 13 4 {sha384.digest[:48]} {sha384.digest[48:]}'
+                )
+                return rdatas
+            elif zone_name == 'scoped.tests.':
+                raise dns.resolver.NoNameservers()
+            elif zone_name == 'nosigner.tests.':
+                raise dns.exception.Timeout(timeout=5.0)
+            raise dns.resolver.NoAnswer()
+
+        resolve_mock.side_effect = resolve
+
+        details = manager.dnssec_details(check_parent=True)
+        # one lookup per zone
+        self.assertEqual(
+            [
+                call('dynamic.tests.', 'DS'),
+                call('nosigner.tests.', 'DS'),
+                call('scoped.tests.', 'DS'),
+                call('signed-alias.tests.', 'DS'),
+                call('signed.tests.', 'DS'),
+            ],
+            resolve_mock.call_args_list,
+        )
+
+        signed = details['signed.tests.']
+        self.assertEqual(parent, signed['parent_ds'])
+        for ds in signed['parent_ds']:
+            self.assertIsInstance(ds, DsValue)
+        self.assertIsNone(signed['parent_ds_error'])
+        self.assertEqual([sha1, other], signed['parent_ds_unmatched'])
+
+        # nothing found
+        alias = details['signed-alias.tests.']
+        self.assertEqual([], alias['parent_ds'])
+        self.assertIsNone(alias['parent_ds_error'])
+        self.assertEqual([], alias['parent_ds_unmatched'])
+
+        # failed lookups are reported, not raised
+        scoped = details['scoped.tests.']
+        self.assertIsNone(scoped['parent_ds'])
+        self.assertEqual(
+            'All nameservers failed to answer the query.',
+            scoped['parent_ds_error'],
+        )
+        self.assertIsNone(scoped['parent_ds_unmatched'])
+        self.assertIn(
+            'timed out', details['nosigner.tests.']['parent_ds_error']
         )
 
     def test_plan_keyer(self):
