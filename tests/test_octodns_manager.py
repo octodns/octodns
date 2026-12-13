@@ -2383,10 +2383,38 @@ zones:
                 str(ctx.exception),
             )
 
-            # alias zones get their source's validation
+            # alias zones get their source's validation, the error names the
+            # source zone the config came from
             with self.assertRaises(ManagerException) as ctx:
                 manager.get_zone('unset-alias.tests.')
-            self.assertIn('enabled must be a boolean', str(ctx.exception))
+            self.assertEqual(
+                'Invalid dnssec config for zone unset.tests., enabled must be a boolean',
+                str(ctx.exception),
+            )
+
+    def test_zone_dnssec_alias_set(self):
+        with TemporaryDirectory() as tmpdir:
+            environ['YAML_TMP_DIR'] = tmpdir.dirname
+
+            manager = Manager(get_config_filename('zone-dnssec.yaml'))
+            # validate_configs populates every zone, keep the ones that have
+            # zone files
+            zones = manager.config['zones']
+            for name in ('empty.tests.', 'unset.tests.', 'unset-alias.tests.'):
+                del zones[name]
+            alias_config = zones['alias.tests.']
+            msg = 'Invalid dnssec config for zone alias.tests., alias zones follow their source zone and cannot set dnssec'
+
+            # any value, valid or not, even one matching the source's
+            for value in ({'enabled': True}, {}, None, 'nope'):
+                alias_config['dnssec'] = value
+                with self.assertRaises(ManagerException) as ctx:
+                    manager.get_zone('alias.tests.')
+                self.assertEqual(msg, str(ctx.exception))
+
+                with self.assertRaises(ManagerException) as ctx:
+                    manager.validate_configs()
+                self.assertEqual(msg, str(ctx.exception))
 
     def test_sync_dnssec(self):
         manager = Manager(get_config_filename('zone-dnssec-sync.yaml'))
