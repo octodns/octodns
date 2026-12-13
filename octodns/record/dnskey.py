@@ -6,12 +6,9 @@ import re
 from base64 import b64decode, b64encode
 from binascii import Error as BinasciiError
 from hashlib import sha1, sha256, sha384
+from struct import pack
 
-import dns.dnssec
 import dns.name
-import dns.rdataclass
-import dns.rdatatype
-from dns.rdtypes.ANY.DNSKEY import DNSKEY
 
 from ..equality import EqualityTupleMixin
 from .ds import DsValue, DsValueRfcValidator
@@ -255,15 +252,14 @@ class DnskeyValue(EqualityTupleMixin, dict):
         mask = self.ZONE_KEY_FLAG | self.SEP_FLAG | self.REVOKE_FLAG
         return self.flags & mask == self.ZONE_KEY_FLAG | self.SEP_FLAG
 
-    def _rdata(self):
-        return DNSKEY(
-            dns.rdataclass.IN,
-            dns.rdatatype.DNSKEY,
-            self.flags,
-            self.protocol,
-            self.algorithm,
-            b64decode(self.public_key),
-        )
+    # Key tags and digests are computed here rather than with dns.dnssec,
+    # importing it pulls in the optional cryptography package when that's
+    # installed, which nothing here needs
+    def _rdata_wire(self):
+        # the DNSKEY RDATA wire format, RFC 4034 section 2.1
+        return pack(
+            '!HBB', self.flags, self.protocol, self.algorithm
+        ) + b64decode(self.public_key)
 
     @property
     def key_tag(self):
@@ -272,7 +268,19 @@ class DnskeyValue(EqualityTupleMixin, dict):
 
         :rtype: int
         '''
-        return dns.dnssec.key_id(self._rdata())
+        wire = self._rdata_wire()
+        if self.algorithm == 1:
+            # RSA/MD5 uses part of the modulus instead, appendix B.1
+            return (wire[-3] << 8) + wire[-2]
+        total = sum(wire[0::2]) * 256 + sum(wire[1::2])
+        total += (total >> 16) & 0xFFFF
+        return total & 0xFFFF
+
+    def _digest(self, zone_name, digest):
+        # canonical (lower-cased) owner name wire format followed by the
+        # DNSKEY RDATA wire format, RFC 4034 section 5.1.4
+        data = dns.name.from_text(zone_name).to_digestable()
+        return digest(data + self._rdata_wire()).hexdigest()
 
     def ds(self, zone_name, digest_type=2):
         '''
@@ -297,17 +305,14 @@ class DnskeyValue(EqualityTupleMixin, dict):
             raise ValueError(
                 f'unsupported DS digest_type "{digest_type}", supported: {supported}'
             )
-        ds = dns.dnssec.make_ds(
-            dns.name.from_text(zone_name),
-            self._rdata(),
-            dns.dnssec.DSDigest(digest_type),
-        )
         return DsValue(
             {
-                'key_tag': ds.key_tag,
-                'algorithm': int(ds.algorithm),
-                'digest_type': int(ds.digest_type),
-                'digest': ds.digest.hex(),
+                'key_tag': self.key_tag,
+                'algorithm': self.algorithm,
+                'digest_type': digest_type,
+                'digest': self._digest(
+                    zone_name, self.MATCH_DS_DIGEST_TYPES[digest_type]
+                ),
             }
         )
 
@@ -336,11 +341,7 @@ class DnskeyValue(EqualityTupleMixin, dict):
             return None
         if ds.key_tag != self.key_tag or ds.algorithm != self.algorithm:
             return False
-        # canonical (lower-cased) owner name wire format followed by the
-        # DNSKEY RDATA wire format
-        data = dns.name.from_text(zone_name).to_digestable()
-        data += self._rdata().to_digestable()
-        return digest(data).hexdigest() == ds.digest.lower()
+        return self._digest(zone_name, digest) == ds.digest.lower()
 
     def to_rdata_text(self):
         '''Render this DNSKEY value as one RDATA presentation string.

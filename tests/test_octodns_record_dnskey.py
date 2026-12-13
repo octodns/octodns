@@ -260,6 +260,15 @@ class TestDnskeyValue(TestCase):
         self.assertEqual(10771, _key(257, 14, RFC6605_P384).key_tag)
         # RFC 4034 section 5.4 example
         self.assertEqual(60485, _key(256, 5, RFC4034_ZSK).key_tag)
+        # RSA/MD5, algorithm 1, is the exception in RFC 4034 appendix B.1:
+        # the tag is the most significant 16 of the least significant 24
+        # bits of the key, here 0x03 0x04 of 01 02 03 04 05
+        self.assertEqual(0x0304, _key(256, 1, 'AQIDBAU=').key_tag)
+        # an odd number of octets, the last one counts as a high octet
+        odd = _key(256, 13, 'AQID')
+        self.assertEqual(7, len(odd._rdata_wire()))
+        # 0x0100 + 0x030d + 0x0102 + 0x0300
+        self.assertEqual(0x080F, odd.key_tag)
 
     def test_ds(self):
         for key, zone_name, digest_type, expected in (
