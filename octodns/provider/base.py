@@ -3,7 +3,7 @@
 #
 
 from ..deprecation import deprecated
-from ..record.dnskey import DnskeyValue
+from ..record.dnskey import DnskeyValue, parse_ds
 from ..record.rr import RdataParseError
 from ..source.base import BaseSource
 from ..zone import Zone
@@ -642,10 +642,13 @@ class BaseProvider(BaseSource):
         - **dnskey**: The public key, a
           :class:`octodns.record.dnskey.DnskeyValue`, a dict with ``flags``,
           ``protocol``, ``algorithm`` and ``public_key``, or DNSKEY RDATA
-          presentation text, e.g. ``257 3 13 <base64>``. Required.
+          presentation text, e.g. ``257 3 13 <base64>``.
+        - **ds**: The DS records that refer to the key, a non-empty list whose
+          items are each a :class:`octodns.record.ds.DsValue`, a dict with
+          ``key_tag``, ``algorithm``, ``digest_type`` and ``digest``, or DS
+          RDATA presentation text, e.g. ``55648 13 2 <hex>``.
         - **role**: One of :attr:`DNSSEC_KEY_ROLES`, ``ksk``, ``zsk`` or
-          ``csk``. Optional, inferred from the key's flags when missing, see
-          :attr:`octodns.record.dnskey.DnskeyValue.ds_eligible`.
+          ``csk``. Optional, inferred when missing, see :meth:`dnssec_keys`.
         - **state**: One of :attr:`DNSSEC_KEY_STATES`. Optional, None means
           the provider can't tell. The states are:
 
@@ -655,12 +658,24 @@ class BaseProvider(BaseSource):
           - ``retired``: No longer used for signing and on its way out,
             whether or not it's still in the DNSKEY RRset.
 
-        No other keys are allowed. In particular providers don't supply key
-        tags or DS records, :meth:`dnssec_keys` computes both from the
-        DNSKEY.
+        At least one of ``dnskey`` and ``ds`` is required. Supply ``dnskey``
+        whenever the provider's API has it, :meth:`dnssec_keys` computes the
+        key tag and DS from it. Supply ``ds`` when the API has no DNSKEY for
+        the key, and optionally alongside a DNSKEY so core can check its own
+        computation against the provider's: each DS whose digest type
+        :meth:`octodns.record.dnskey.DnskeyValue.matches_ds` can verify must
+        refer to the DNSKEY, others are ignored.
 
-        A key whose public key isn't available yet, e.g. one the provider is
-        still generating, must be left out of the list.
+        A key reported with only ``ds`` can't be checked for the zone key,
+        SEP and revoke flags, so its DS is taken as one to publish. Leave out
+        such keys when they shouldn't be referenced by a DS at the parent,
+        e.g. a ZSK or a revoked key.
+
+        No other keys are allowed. In particular providers don't supply key
+        tags, :meth:`dnssec_keys` takes them from the DNSKEY or DS.
+
+        A key whose public key or DS isn't available yet, e.g. one the
+        provider is still generating, must be left out of the list.
 
         The DS to publish at the parent is that of an ``active``, or
         unknown-state, DS-eligible key. A ``published`` key's DS is only
@@ -692,19 +707,27 @@ class BaseProvider(BaseSource):
         Each entry in the returned list is a dict with exactly:
 
         - **dnskey**: The public key, a
-          :class:`octodns.record.dnskey.DnskeyValue`.
-        - **key_tag**: The key's tag, an int, computed from ``dnskey``.
+          :class:`octodns.record.dnskey.DnskeyValue`, None when the provider
+          only supplied DS records for the key.
+        - **key_tag**: The key's tag, an int, computed from ``dnskey``, or
+          when there's none, from the provider's DS records.
+        - **algorithm**: The key's DNSSEC algorithm number, an int, from
+          ``dnskey`` or the provider's DS records.
         - **role**: ``ksk``, ``zsk`` or ``csk``, the provider's value, or when
-          it didn't supply one ``ksk`` if the key is DS-eligible (see
+          it didn't supply one: ``ksk`` if the key is DS-eligible (see
           :attr:`octodns.record.dnskey.DnskeyValue.ds_eligible`) and ``zsk``
-          otherwise.
+          otherwise, ``ksk`` for a key without a ``dnskey``.
         - **state**: ``active``, ``published``, ``retired``, or None if
           unknown, see :meth:`_dnssec_keys`.
-        - **ds**: A list of :class:`octodns.record.ds.DsValue`, one SHA-256
-          DS computed from ``dnskey`` for a DS-eligible key, i.e. a zone key
-          with the SEP flag set that isn't revoked, empty for any other.
+        - **ds**: A list of :class:`octodns.record.ds.DsValue`. With a
+          ``dnskey``, one SHA-256 DS computed from it for a DS-eligible key,
+          i.e. a zone key with the SEP flag set that isn't revoked, empty for
+          any other, the provider's DS records are only checked against it.
+          Without one, the provider's DS records, ordered by digest type and
+          de-duplicated.
 
-        KSKs and CSKs come before ZSKs, then keys are ordered by key tag.
+        KSKs and CSKs come before ZSKs, then keys are ordered by key tag and
+        algorithm.
 
         :param zone: The zone to get keys for.
         :type zone: octodns.zone.Zone
@@ -727,44 +750,91 @@ class BaseProvider(BaseSource):
             # private key material along with the public key and passing it
             # through would risk it ending up in output or logs
             unknown = sorted(
-                str(k) for k in set(key) - {'dnskey', 'role', 'state'}
+                str(k) for k in set(key) - {'dnskey', 'ds', 'role', 'state'}
             )
             if unknown:
                 raise ProviderException(
                     f'{prefix}, unknown keys: {", ".join(unknown)}'
                 )
-            if 'dnskey' not in key:
-                raise ProviderException(f'{prefix}, missing dnskey')
-            dnskey = key['dnskey']
-            try:
-                if isinstance(dnskey, str):
-                    dnskey = DnskeyValue.from_rdata_text(dnskey)
-                dnskey = DnskeyValue(dnskey)
-            except (RdataParseError, TypeError, ValueError) as e:
-                raise ProviderException(f'{prefix}, invalid dnskey: {e}') from e
+            if 'dnskey' not in key and 'ds' not in key:
+                raise ProviderException(f'{prefix}, missing dnskey or ds')
+            dnskey = None
+            if 'dnskey' in key:
+                dnskey = key['dnskey']
+                try:
+                    if isinstance(dnskey, str):
+                        dnskey = DnskeyValue.from_rdata_text(dnskey)
+                    dnskey = DnskeyValue(dnskey)
+                except (RdataParseError, TypeError, ValueError) as e:
+                    raise ProviderException(
+                        f'{prefix}, invalid dnskey: {e}'
+                    ) from e
+            provider_ds = None
+            if 'ds' in key:
+                provider_ds = key['ds']
+                if not isinstance(provider_ds, list) or not provider_ds:
+                    raise ProviderException(
+                        f'{prefix}, invalid ds: expected a non-empty list'
+                    )
+                try:
+                    provider_ds = [parse_ds(ds) for ds in provider_ds]
+                except ValueError as e:
+                    raise ProviderException(f'{prefix}, invalid ds: {e}') from e
             role = key.get('role')
-            if role is None:
-                role = 'ksk' if dnskey.ds_eligible else 'zsk'
-            elif role not in self.DNSSEC_KEY_ROLES:
+            if role is not None and role not in self.DNSSEC_KEY_ROLES:
                 raise ProviderException(f'{prefix}, invalid role "{role}"')
             state = key.get('state')
             if state is not None and state not in self.DNSSEC_KEY_STATES:
                 raise ProviderException(f'{prefix}, invalid state "{state}"')
+            if dnskey is None:
+                # DS only, all we know about the key comes from its DS
+                # records, which must agree on what they refer to
+                if len({(ds.key_tag, ds.algorithm) for ds in provider_ds}) != 1:
+                    raise ProviderException(
+                        f'{prefix}, ds records disagree on key tag or algorithm'
+                    )
+                dss = []
+                for ds in sorted(
+                    provider_ds, key=lambda d: (d.digest_type, d.digest)
+                ):
+                    if ds not in dss:
+                        dss.append(ds)
+                key_tag = dss[0].key_tag
+                algorithm = dss[0].algorithm
+                if role is None:
+                    role = 'ksk'
+            else:
+                # check the provider's DS records, if any, against the key,
+                # the ones whose digest type can't be verified are skipped
+                for ds in provider_ds or []:
+                    if dnskey.matches_ds(zone.name, ds) is False:
+                        raise ProviderException(
+                            f"{prefix}, provider ds {ds.to_rdata_text()} doesn't match its dnskey"
+                        )
+                key_tag = dnskey.key_tag
+                algorithm = dnskey.algorithm
+                if role is None:
+                    role = 'ksk' if dnskey.ds_eligible else 'zsk'
+                dss = [dnskey.ds(zone.name)] if dnskey.ds_eligible else []
             normalized.append(
                 {
                     'dnskey': dnskey,
-                    'key_tag': dnskey.key_tag,
+                    'key_tag': key_tag,
+                    'algorithm': algorithm,
                     'role': role,
                     'state': state,
-                    'ds': [dnskey.ds(zone.name)] if dnskey.ds_eligible else [],
+                    'ds': dss,
                 }
             )
         normalized.sort(
             key=lambda k: (
                 k['role'] == 'zsk',
                 k['key_tag'],
-                k['dnskey'].algorithm,
-                k['dnskey'].public_key,
+                k['algorithm'],
+                # then something stable, keys with a DNSKEY first
+                k['dnskey'] is None,
+                '' if k['dnskey'] is None else k['dnskey'].public_key,
+                [ds.to_rdata_text() for ds in k['ds']],
             )
         )
         return normalized

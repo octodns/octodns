@@ -64,7 +64,9 @@ def publish_blocker(state, key):
 def to_json(details):
     '''
     Convert :meth:`octodns.manager.Manager.dnssec_details` output to plain
-    types, DNSKEY and DS values become dicts with their RDATA text added.
+    types, DNSKEY and DS values become dicts with their RDATA text added, a
+    key's ``dnskey`` stays None when the provider only reported its DS
+    records.
     '''
     ret = {}
     for zone_name, zone in details.items():
@@ -73,10 +75,12 @@ def to_json(details):
             keys = []
             for key in target['keys']:
                 dnskey = key['dnskey']
+                if dnskey is not None:
+                    dnskey = {**dnskey, 'rdata': dnskey.to_rdata_text()}
                 keys.append(
                     {
                         **key,
-                        'dnskey': {**dnskey, 'rdata': dnskey.to_rdata_text()},
+                        'dnskey': dnskey,
                         'ds': _ds_list(key['ds']),
                         'parent_ds': _ds_list(key['parent_ds']),
                     }
@@ -145,10 +149,13 @@ def to_text(details, check_parent):
                 dnskey = key['dnskey']
                 lines.append(
                     f'    Key {key["role"]}, key tag {key["key_tag"]}, '
-                    f'algorithm {dnskey.algorithm}, '
+                    f'algorithm {key["algorithm"]}, '
                     f'state {key["state"] or "unknown"}'
                 )
-                lines.append(f'      DNSKEY {dnskey.to_rdata_text()}')
+                if dnskey is None:
+                    lines.append('      DNSKEY not available from the provider')
+                else:
+                    lines.append(f'      DNSKEY {dnskey.to_rdata_text()}')
                 blocker = publish_blocker(state, key)
                 for ds in key['ds']:
                     line = f'      {zone_name} IN DS {ds.to_rdata_text()}'

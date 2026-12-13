@@ -3526,6 +3526,7 @@ zones:
         return {
             'dnskey': dnskey,
             'key_tag': 55648,
+            'algorithm': 13,
             'role': 'ksk',
             'state': state,
             'ds': [dnskey.ds(zone_name)],
@@ -3581,6 +3582,7 @@ zones:
                             {
                                 'dnskey': DnskeyValue(zsk),
                                 'key_tag': 55647,
+                                'algorithm': 13,
                                 'role': 'zsk',
                                 'state': 'active',
                                 'ds': [],
@@ -3864,6 +3866,91 @@ zones:
         self.assertIsNone(scoped['parent_ds_unverified'])
         self.assertIn(
             'timed out', details['nosigner.tests.']['parent_ds_error']
+        )
+
+    @patch('dns.resolver.resolve')
+    def test_dnssec_details_check_parent_ds_only(self, resolve_mock):
+        manager = Manager(get_config_filename('dnssec-details.yaml'))
+        signer = manager.providers['signer']
+
+        def ds(key_tag, algorithm, digest_type, digest):
+            return DsValue(
+                {
+                    'key_tag': key_tag,
+                    'algorithm': algorithm,
+                    'digest_type': digest_type,
+                    'digest': digest,
+                }
+            )
+
+        # keys the provider only reports DS records for, and one with a
+        # DNSKEY
+        sha256 = ds(1000, 13, 2, 'aa' * 32)
+        gost = ds(1000, 13, 3, 'bb' * 32)
+        other_sha256 = ds(2000, 8, 2, 'cc' * 32)
+        ksk = self._dnssec_ksk('dynamic.tests.')['dnskey']
+        signer.dnssec_keys_data['dynamic.tests.'] = [
+            {'ds': [sha256, gost]},
+            {'ds': [other_sha256]},
+            {'dnskey': ksk},
+        ]
+
+        # equal to one of the key's DS, whatever the digest type
+        matched = [sha256, gost]
+        # the key's tag and algorithm with a digest type it has no DS for,
+        # verifiable or not, and a digest type nothing can verify
+        unverified = [
+            ds(1000, 13, 1, 'dd' * 20),
+            ds(1000, 13, 4, 'ee' * 48),
+            ds(3000, 13, 3, 'ff' * 32),
+        ]
+        # the key's tag, algorithm and digest type with another digest, and
+        # another key's tag with a different algorithm
+        unmatched = [ds(1000, 13, 2, 'ab' * 32), ds(2000, 13, 4, 'cd' * 48)]
+        parent = [
+            unmatched[0],
+            sha256,
+            unverified[0],
+            ksk.ds('dynamic.tests.'),
+            gost,
+            unverified[1],
+            unmatched[1],
+            unverified[2],
+        ]
+        resolve_mock.return_value = [
+            Rdata_from_text('IN', 'DS', ds.to_rdata_text()) for ds in parent
+        ]
+
+        details = manager.dnssec_details(['dynamic.tests.'], check_parent=True)
+        dynamic = details['dynamic.tests.']
+        self.assertEqual(parent, dynamic['parent_ds'])
+        self.assertEqual(unmatched, dynamic['parent_ds_unmatched'])
+        self.assertEqual(unverified, dynamic['parent_ds_unverified'])
+        self.assertEqual(
+            [
+                {
+                    'dnskey': None,
+                    'key_tag': 1000,
+                    'algorithm': 13,
+                    'role': 'ksk',
+                    'state': None,
+                    'ds': [sha256, gost],
+                    'parent_ds': matched,
+                },
+                {
+                    'dnskey': None,
+                    'key_tag': 2000,
+                    'algorithm': 8,
+                    'role': 'ksk',
+                    'state': None,
+                    'ds': [other_sha256],
+                    'parent_ds': [],
+                },
+                self._dnssec_ksk(
+                    'dynamic.tests.', parent_ds=[ksk.ds('dynamic.tests.')]
+                ),
+            ],
+            dynamic['targets']['signer']['keys'],
         )
 
     @patch('dns.resolver.resolve')

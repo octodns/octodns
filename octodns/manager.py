@@ -28,8 +28,7 @@ from .provider.base import BaseProvider
 from .provider.plan import DnssecDisableUnsafe, Plan
 from .provider.yaml import SplitYamlProvider, YamlProvider
 from .record import Create, Record, Update
-from .record.dnskey import DnskeyValue
-from .record.ds import DsValue
+from .record.dnskey import DnskeyValue, parse_ds
 from .record.exception import RecordException
 from .record.validator import RecordValidator, ValueValidator
 from .secret.environ import EnvironSecrets
@@ -1838,9 +1837,11 @@ class Manager(object):
           - **keys**: The target's keys, see
             :meth:`octodns.provider.base.BaseProvider.dnssec_keys`, each with
             an added **parent_ds**: the entries of the zone's ``parent_ds``
-            that refer to the key, of any digest type
+            that refer to the key, None when the zone's ``parent_ds`` is. For
+            a key with a ``dnskey`` those of any digest type
             :meth:`octodns.record.dnskey.DnskeyValue.matches_ds` can verify,
-            None when the zone's ``parent_ds`` is.
+            for a key without one, reported only by its DS records, those
+            equal to one of its ``ds``.
 
           Empty when the zone has no signing targets.
         - **parent_ds**: The DS records a live lookup found for the zone at
@@ -1851,10 +1852,12 @@ class Manager(object):
         - **parent_ds_unmatched**: The entries of ``parent_ds`` that verifiably
           refer to none of the keys in ``targets``, None when ``parent_ds``
           is.
-        - **parent_ds_unverified**: The entries of ``parent_ds`` with a digest
-          type that can't be verified, see
-          :meth:`octodns.record.dnskey.DnskeyValue.matches_ds`, so they
-          couldn't be checked against any key. None when ``parent_ds`` is.
+        - **parent_ds_unverified**: The entries of ``parent_ds`` that refer to
+          none of the keys in ``targets`` but couldn't be fully checked: those
+          with a digest type that can't be verified, see
+          :meth:`octodns.record.dnskey.DnskeyValue.matches_ds`, and those with
+          the key tag and algorithm of a key without a ``dnskey`` but a digest
+          type it has no DS for. None when ``parent_ds`` is.
 
         The lookup is one resolver's view of the parent and may come from its
         cache, see :meth:`_dnssec_parent_ds`.
@@ -1973,7 +1976,7 @@ class Manager(object):
             except dns.exception.DNSException as e:
                 parent_ds_error = str(e)
             else:
-                parent_ds = [self._dnssec_ds_from_text(ds) for ds in found]
+                parent_ds = [parse_ds(ds) for ds in found]
                 parent_ds_unmatched = []
                 parent_ds_unverified = []
                 keys = [
@@ -1984,16 +1987,36 @@ class Manager(object):
                 for key in keys:
                     key['parent_ds'] = []
                 for ds in parent_ds:
-                    if ds.digest_type not in DnskeyValue.MATCH_DS_DIGEST_TYPES:
-                        parent_ds_unverified.append(ds)
-                        continue
                     matched = False
+                    verifiable = (
+                        ds.digest_type in DnskeyValue.MATCH_DS_DIGEST_TYPES
+                    )
                     for key in keys:
-                        if key['dnskey'].matches_ds(zone_name, ds):
+                        if key['dnskey'] is not None:
+                            match = key['dnskey'].matches_ds(zone_name, ds)
+                        elif ds in key['ds']:
+                            match = True
+                        else:
+                            match = False
+                            # the key's DS records are all there is to go
+                            # on, one for its key of a digest type it has no
+                            # DS for can't be verified
+                            if (
+                                ds.key_tag == key['key_tag']
+                                and ds.algorithm == key['algorithm']
+                                and ds.digest_type
+                                not in {d.digest_type for d in key['ds']}
+                            ):
+                                verifiable = False
+                        if match:
                             key['parent_ds'].append(ds)
                             matched = True
-                    if not matched:
+                    if matched:
+                        continue
+                    if verifiable:
                         parent_ds_unmatched.append(ds)
+                    else:
+                        parent_ds_unverified.append(ds)
 
         return {
             'enabled': dnssec.get('enabled'),
@@ -2003,27 +2026,6 @@ class Manager(object):
             'parent_ds_unmatched': parent_ds_unmatched,
             'parent_ds_unverified': parent_ds_unverified,
         }
-
-    def _dnssec_ds_from_text(self, text):
-        '''
-        Parse a DS record's text as :meth:`_dnssec_parent_ds` returns it.
-
-        dnspython may split a long digest into space separated chunks, they're
-        joined.
-
-        :param text: The DS RDATA text.
-        :type text: str
-        :rtype: octodns.record.ds.DsValue
-        '''
-        key_tag, algorithm, digest_type, digest = text.split(None, 3)
-        return DsValue(
-            {
-                'key_tag': key_tag,
-                'algorithm': algorithm,
-                'digest_type': digest_type,
-                'digest': ''.join(digest.split()),
-            }
-        )
 
     def get_zone(self, zone_name):
         if not zone_name[-1] == '.':
