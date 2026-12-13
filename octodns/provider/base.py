@@ -607,7 +607,7 @@ class BaseProvider(BaseSource):
             # stopping signing while the parent still publishes a DS breaks
             # resolution, hold until the provider no longer sees it
             self.log.warning(
-                'Not stopping DNSSEC signing for %s, the provider still sees a DS for the zone at its parent; signing will stop in a later sync once the DS is gone',
+                'Not stopping DNSSEC signing for %s, the provider still sees a DS for the zone at its parent; signing will stop in a later sync once the provider no longer does, nothing in octoDNS overrides this',
                 zone.decoded_name,
             )
             return []
