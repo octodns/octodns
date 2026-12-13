@@ -2018,6 +2018,74 @@ class TestBaseProvider(TestCase):
         # not signed, nothing to do
         self.assertEqual([], self._dnssec_ops(provider, False, signing=False))
 
+    def test_dnssec_operations_disable_parent_ds_seen(self):
+        provider = DnssecProvider('test')
+        provider.SUPPORTS_DNSSEC_DS_WITHDRAWAL = True
+        hold = [
+            'WARNING:DnssecProvider:Not stopping DNSSEC signing for '
+            'unit.tests., the provider still sees a DS for the zone at its '
+            'parent; signing will stop in a later sync once the DS is gone'
+        ]
+
+        # the DS withdrawal is still planned while the parent has a DS
+        self.assertEqual(
+            [provider.DNSSEC_OP_WITHDRAW_DS],
+            self._dnssec_ops(
+                provider, False, signing=True, parent_ds_seen=True
+            ),
+        )
+        # once requested, stopping signing is held until the DS is gone
+        with self.assertLogs('DnssecProvider', 'WARNING') as lc:
+            self.assertEqual(
+                [],
+                self._dnssec_ops(
+                    provider,
+                    False,
+                    signing=True,
+                    ds_withdrawal_requested=True,
+                    parent_ds_seen=True,
+                ),
+            )
+        self.assertEqual(hold, lc.output)
+        # gone, or unknown, stop signing
+        for parent_ds_seen in (False, None):
+            self.assertEqual(
+                [provider.DNSSEC_OP_STOP_SIGNING],
+                self._dnssec_ops(
+                    provider,
+                    False,
+                    signing=True,
+                    ds_withdrawal_requested=True,
+                    parent_ds_seen=parent_ds_seen,
+                ),
+            )
+
+        # without withdrawal support stopping signing is held too
+        provider.SUPPORTS_DNSSEC_DS_WITHDRAWAL = False
+        for signing in (True, None):
+            with self.assertLogs('DnssecProvider', 'WARNING') as lc:
+                self.assertEqual(
+                    [],
+                    self._dnssec_ops(
+                        provider, False, signing=signing, parent_ds_seen=True
+                    ),
+                )
+            self.assertEqual(hold, lc.output)
+        # not signed, nothing to hold
+        self.assertEqual(
+            [],
+            self._dnssec_ops(
+                provider, False, signing=False, parent_ds_seen=True
+            ),
+        )
+        # enabling isn't affected
+        self.assertEqual(
+            [provider.DNSSEC_OP_ENABLE],
+            self._dnssec_ops(
+                provider, True, signing=False, parent_ds_seen=True
+            ),
+        )
+
     def test_dnssec_operations_cant_stop_signing(self):
         provider = DnssecProvider('test', strict_supports=False)
         provider.SUPPORTS_DNSSEC_DS_WITHDRAWAL = True

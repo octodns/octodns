@@ -209,6 +209,16 @@ class DnssecProvider(PlannableProvider):
                 state.pop('ds_withdrawal_requested', None)
 
 
+class DnssecStopSigningProvider(DnssecProvider):
+    '''
+    Plans its own disable, stopping signing straight away without the
+    default's hold while the parent has a DS.
+    '''
+
+    def _dnssec_operations(self, zone, state, enabled):
+        return [self.DNSSEC_OP_STOP_SIGNING]
+
+
 class TestYamlProvider(YamlProvider):
     pass
 

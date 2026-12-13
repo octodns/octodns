@@ -440,22 +440,41 @@ class BaseProvider(BaseSource):
         ``signing`` are optional and default as noted:
 
         - **signing**: True if the zone is signed, False if it isn't, None if
-          the state is unknown, e.g. a failed provider operation. A zone that
-          doesn't exist yet is False. Required.
+          the provider can't tell, e.g. a failed provider operation. A zone
+          that doesn't exist yet is False. Required. While it's None core
+          plans the configured operation again on every sync, so it suits a
+          transient failure state. It isn't a way to say "leave this zone
+          alone".
         - **ds_withdrawal_requested**: True if the provider has asked the
           parent to withdraw the zone's DS records but is still signing
           (default: False)
         - **parent_ds_seen**: The provider's own view of whether the parent
           publishes DS records for the zone, True, False, or None if it
-          doesn't know (default: None)
+          doesn't know (default: None). While it's True the default
+          :meth:`_dnssec_operations` holds a disable before it stops signing,
+          logging a warning each sync, so only report True from data the
+          provider trusts.
         - **in_progress**: True if a DNSSEC operation is still running at the
-          provider (default: False)
+          provider (default: False). Map the provider's real pending
+          operations onto it. Nothing is planned for the zone while it's set,
+          not even a disable, so make sure it can't stay True forever.
         - **can_stop_signing**: False only when the zone is signed, or will
           be signed when it's created, and the provider can't turn signing
           off. True, or leave it out, for an existing zone that isn't signed
           (default: True).
         - **provider_state**: The provider's raw status string, for display
           (default: None)
+
+        .. important::
+           - A zone the provider can never manage, e.g. an alias or linked
+             zone type or a private zone, should report ``signing`` False
+             rather than raise. Refuse ``enabled: true`` for it in
+             :meth:`_process_desired_zone` with
+             :meth:`supports_warn_or_except` and clear ``desired.dnssec``, so
+             ``enabled: false`` and ``octodns-dnssec`` keep working.
+           - An unrecognized provider status should hold rather than raise:
+             log a warning and report ``signing`` None with ``in_progress``
+             True. Nothing is planned for that zone and other zones carry on.
 
         :param zone: The zone to check.
         :type zone: octodns.zone.Zone
@@ -539,8 +558,19 @@ class BaseProvider(BaseSource):
           supports DS withdrawal and hasn't requested it yet, and
           :attr:`DNSSEC_OP_STOP_SIGNING` after that. The two are never
           planned together.
+        - Nothing, with a warning, in place of
+          :attr:`DNSSEC_OP_STOP_SIGNING` while ``parent_ds_seen`` is True.
+          Signing stops in a later sync, once the provider no longer sees a
+          DS for the zone at its parent. :attr:`DNSSEC_OP_WITHDRAW_DS` is
+          still planned while it's True. ``--force-dnssec-disable`` doesn't
+          override this hold, the provider itself reports the DS.
 
-        Providers may override this to plan their own sequence.
+        Providers may override this to plan their own sequence. A
+        provider-side precondition for enabling, e.g. a server capability or
+        a key reference missing from its config, belongs in an override that
+        calls ``super()._dnssec_operations(...)`` and raises
+        :class:`ProviderException` when :attr:`DNSSEC_OP_ENABLE` is in the
+        result, rather than re-deriving this logic elsewhere.
 
         :param zone: The zone being planned.
         :type zone: octodns.zone.Zone
@@ -587,6 +617,14 @@ class BaseProvider(BaseSource):
             and not state['ds_withdrawal_requested']
         ):
             return [self.DNSSEC_OP_WITHDRAW_DS]
+        if state['parent_ds_seen'] is True:
+            # stopping signing while the parent still publishes a DS breaks
+            # resolution, hold until the provider no longer sees it
+            self.log.warning(
+                'Not stopping DNSSEC signing for %s, the provider still sees a DS for the zone at its parent; signing will stop in a later sync once the DS is gone',
+                zone.decoded_name,
+            )
+            return []
         return [self.DNSSEC_OP_STOP_SIGNING]
 
     def _plan_dnssec_meta(self, desired):
@@ -596,7 +634,12 @@ class BaseProvider(BaseSource):
         DNSSEC signing state is a zone-level setting, not a record, so changes
         to it are reported through :meth:`_plan_meta` rather than as record
         changes. Providers act on ``plan.meta['dnssec']['operations']``, in
-        order, in their :meth:`_apply`.
+        order, in their :meth:`_apply`. Apply the record changes, and any
+        provider side effects that go with them such as notifying
+        secondaries, before the DNSSEC operations, since a failed operation
+        leaves the record changes applied. An operation the provider declines
+        at apply time may be skipped with a warning, the next sync plans it
+        again.
 
         :param desired: The desired zone state.
         :type desired: octodns.zone.Zone
