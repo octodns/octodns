@@ -91,7 +91,11 @@ class BaseProvider(BaseSource):
         'provider_state': None,
     }
 
-    # Allowed _dnssec_keys role and state values, see _dnssec_keys
+    # Allowed _dnssec_keys role and state values, see _dnssec_keys. States:
+    # active is in the zone's DNSKEY RRset and used for signing, published is
+    # in the RRset but not (yet) used for signing, e.g. pre-published or
+    # standby, retired is no longer used for signing and on its way out,
+    # whether or not it's still in the RRset. None means unknown.
     DNSSEC_KEY_ROLES = ('ksk', 'zsk', 'csk')
     DNSSEC_KEY_STATES = ('active', 'published', 'retired')
 
@@ -637,13 +641,28 @@ class BaseProvider(BaseSource):
           ``protocol``, ``algorithm`` and ``public_key``, or DNSKEY RDATA
           presentation text, e.g. ``257 3 13 <base64>``. Required.
         - **role**: One of :attr:`DNSSEC_KEY_ROLES`, ``ksk``, ``zsk`` or
-          ``csk``. Optional, inferred from the key's SEP flag when missing.
-        - **state**: One of :attr:`DNSSEC_KEY_STATES`, ``active``,
-          ``published`` or ``retired``. Optional, None means unknown.
+          ``csk``. Optional, inferred from the key's flags when missing, see
+          :attr:`octodns.record.dnskey.DnskeyValue.ds_eligible`.
+        - **state**: One of :attr:`DNSSEC_KEY_STATES`. Optional, None means
+          the provider can't tell. The states are:
+
+          - ``active``: In the zone's DNSKEY RRset and used for signing.
+          - ``published``: In the DNSKEY RRset but not (yet) used for
+            signing, e.g. pre-published for a rollover or a standby key.
+          - ``retired``: No longer used for signing and on its way out,
+            whether or not it's still in the DNSKEY RRset.
 
         No other keys are allowed. In particular providers don't supply key
         tags or DS records, :meth:`dnssec_keys` computes both from the
         DNSKEY.
+
+        A key whose public key isn't available yet, e.g. one the provider is
+        still generating, must be left out of the list.
+
+        The DS to publish at the parent is that of an ``active``, or
+        unknown-state, DS-eligible key. A ``published`` key's DS is only
+        wanted when deliberately pre-publishing it for a rollover, and a
+        ``retired`` key's DS must not be published.
 
         :param zone: The zone to report keys for.
         :type zone: octodns.zone.Zone
@@ -673,13 +692,14 @@ class BaseProvider(BaseSource):
           :class:`octodns.record.dnskey.DnskeyValue`.
         - **key_tag**: The key's tag, an int, computed from ``dnskey``.
         - **role**: ``ksk``, ``zsk`` or ``csk``, the provider's value, or when
-          it didn't supply one ``ksk`` if the key's SEP flag is set and
-          ``zsk`` otherwise.
+          it didn't supply one ``ksk`` if the key is DS-eligible (see
+          :attr:`octodns.record.dnskey.DnskeyValue.ds_eligible`) and ``zsk``
+          otherwise.
         - **state**: ``active``, ``published``, ``retired``, or None if
-          unknown.
+          unknown, see :meth:`_dnssec_keys`.
         - **ds**: A list of :class:`octodns.record.ds.DsValue`, one SHA-256
-          DS computed from ``dnskey`` for a key with the SEP flag set, empty
-          for one without.
+          DS computed from ``dnskey`` for a DS-eligible key, i.e. a zone key
+          with the SEP flag set that isn't revoked, empty for any other.
 
         KSKs and CSKs come before ZSKs, then keys are ordered by key tag.
 
@@ -721,7 +741,7 @@ class BaseProvider(BaseSource):
                 raise ProviderException(f'{prefix}, invalid dnskey: {e}') from e
             role = key.get('role')
             if role is None:
-                role = 'ksk' if dnskey.sep else 'zsk'
+                role = 'ksk' if dnskey.ds_eligible else 'zsk'
             elif role not in self.DNSSEC_KEY_ROLES:
                 raise ProviderException(f'{prefix}, invalid role "{role}"')
             state = key.get('state')
@@ -733,7 +753,7 @@ class BaseProvider(BaseSource):
                     'key_tag': dnskey.key_tag,
                     'role': role,
                     'state': state,
-                    'ds': [dnskey.ds(zone.name)] if dnskey.sep else [],
+                    'ds': [dnskey.ds(zone.name)] if dnskey.ds_eligible else [],
                 }
             )
         normalized.sort(
@@ -753,9 +773,10 @@ class BaseProvider(BaseSource):
 
         Intended to be called by providers from :meth:`_apply` after carrying
         out :attr:`DNSSEC_OP_ENABLE`. Logs one INFO line per DS record from
-        :meth:`dnssec_keys`, as DS RDATA presentation text. When there are no
-        DS records yet, e.g. the provider is still generating keys, it logs
-        that instead.
+        :meth:`dnssec_keys` of a key that's ``active`` or in an unknown state,
+        as DS RDATA presentation text. ``published`` and ``retired`` keys are
+        skipped, see :meth:`_dnssec_keys`. When there are no such DS records
+        yet, e.g. the provider is still generating keys, it logs that instead.
 
         This is best effort and never raises. If looking up the keys fails a
         warning is logged and nothing else happens, the apply has already
@@ -777,7 +798,12 @@ class BaseProvider(BaseSource):
                 e,
             )
             return []
-        dss = [ds for key in keys for ds in key['ds']]
+        dss = [
+            ds
+            for key in keys
+            if key['state'] in ('active', None)
+            for ds in key['ds']
+        ]
         if not dss:
             self.log.info(
                 'DNSSEC keys for %s are not available yet, its DS records can be retrieved later',
