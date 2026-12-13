@@ -37,13 +37,16 @@ def _parent_marker(key, ds):
     return 'not published at parent'
 
 
-def publish_blocker(state, key):
+def publish_blocker(state, key, ds):
     '''
-    The first reason not to publish the DS records computed for a key at the
-    parent, None when there's none.
+    The first reason not to publish one of a key's DS records at the parent,
+    None when there's none. The target's state comes first, then the key's,
+    then the DS's digest type: SHA-1 must not be used for a DS, see RFC 8624
+    section 3.3.
 
     :param state: The target's normalized DNSSEC state.
     :param key: The key's entry.
+    :param ds: The DS record, one of the key's ``ds``.
     :rtype: str or None
     '''
     if state['signing'] is False:
@@ -56,6 +59,8 @@ def publish_blocker(state, key):
         return 'don\'t publish, DS withdrawal requested'
     if key['state'] == 'retired':
         return 'don\'t publish, the key is retired'
+    if ds.digest_type == 1:
+        return 'don\'t publish, SHA-1 must not be used for a DS'
     if key['state'] == 'published':
         return 'the key isn\'t active, only publish to pre-publish a rollover'
     return None
@@ -156,9 +161,9 @@ def to_text(details, check_parent):
                     lines.append('      DNSKEY not available from the provider')
                 else:
                     lines.append(f'      DNSKEY {dnskey.to_rdata_text()}')
-                blocker = publish_blocker(state, key)
                 for ds in key['ds']:
                     line = f'      {zone_name} IN DS {ds.to_rdata_text()}'
+                    blocker = publish_blocker(state, key, ds)
                     comment = [
                         c for c in (_parent_marker(key, ds), blocker) if c
                     ]
@@ -191,8 +196,9 @@ def to_text(details, check_parent):
 
     lines.append(
         'Publish a DS record at the parent only when its target is signing '
-        'the zone, its key is active, and that target\'s provider serves the '
-        'zone\'s delegation.'
+        'the zone, its key is active, and only that target\'s provider\'s '
+        'nameservers are in the zone\'s delegation, since every nameserver '
+        'there has to serve the signed zone.'
     )
     return '\n'.join(lines) + '\n'
 

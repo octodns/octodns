@@ -70,8 +70,9 @@ class TestCmdDnssec(TestCase):
     def test_publish_blocker(self):
         active = {'state': 'active'}
         # nothing in the way, unknown key state included
-        self.assertIsNone(publish_blocker(_state(), active))
-        self.assertIsNone(publish_blocker(_state(), {'state': None}))
+        self.assertIsNone(publish_blocker(_state(), active, SHA256))
+        self.assertIsNone(publish_blocker(_state(), {'state': None}, SHA256))
+        self.assertIsNone(publish_blocker(_state(), active, SHA384))
 
         for state, key, expected in (
             (
@@ -117,7 +118,26 @@ class TestCmdDnssec(TestCase):
                 'don\'t publish yet, a DNSSEC operation is in progress',
             ),
         ):
-            self.assertEqual(expected, publish_blocker(state, key))
+            self.assertEqual(expected, publish_blocker(state, key, SHA256))
+
+        # a SHA-1 DS, after the target's and key's state
+        sha1 = 'don\'t publish, SHA-1 must not be used for a DS'
+        for state, key, expected in (
+            (_state(), active, sha1),
+            (_state(), {'state': None}, sha1),
+            (_state(), {'state': 'published'}, sha1),
+            (
+                _state(),
+                {'state': 'retired'},
+                'don\'t publish, the key is retired',
+            ),
+            (
+                _state(in_progress=True),
+                active,
+                'don\'t publish yet, a DNSSEC operation is in progress',
+            ),
+        ):
+            self.assertEqual(expected, publish_blocker(state, key, SHA1))
 
     def test_to_text_check_parent(self):
         details = self._details(
@@ -158,7 +178,7 @@ Zone scoped.tests.
     Can stop signing: yes
     No keys reported yet
 
-Publish a DS record at the parent only when its target is signing the zone, its key is active, and that target's provider serves the zone's delegation.
+Publish a DS record at the parent only when its target is signing the zone, its key is active, and only that target's provider's nameservers are in the zone's delegation, since every nameserver there has to serve the signed zone.
 ''',
             to_text(details, True),
         )
@@ -284,7 +304,7 @@ Publish a DS record at the parent only when its target is signing the zone, its 
   Parent DS records that can't be checked against these keys:
     signed.tests. IN DS {SHA1.to_rdata_text()}
 
-Publish a DS record at the parent only when its target is signing the zone, its key is active, and that target's provider serves the zone's delegation.
+Publish a DS record at the parent only when its target is signing the zone, its key is active, and only that target's provider's nameservers are in the zone's delegation, since every nameserver there has to serve the signed zone.
 ''',
             to_text(details, True),
         )
@@ -309,6 +329,27 @@ Publish a DS record at the parent only when its target is signing the zone, its 
         )
         self.assertIsNone(csk['dnskey'])
         self.assertEqual(8, csk['algorithm'])
+
+    def test_ds_only_sha1(self):
+        # a key the provider only reports a SHA-1 DS for alongside others,
+        # its SHA-1 DS is annotated whether or not it's at the parent
+        keys = [{'ds': [SHA256, SHA1]}]
+        details = self._details([SHA1], keys=keys)
+        text = to_text(details, True)
+        self.assertIn(
+            f'      signed.tests. IN DS {SHA1.to_rdata_text()} ; published at '
+            'parent; don\'t publish, SHA-1 must not be used for a DS\n'
+            f'      signed.tests. IN DS {SHA256.to_rdata_text()} ; not '
+            'published at parent\n',
+            text,
+        )
+        details = self._details([], keys=keys, check_parent=False)
+        self.assertIn(
+            f'      signed.tests. IN DS {SHA1.to_rdata_text()} ; don\'t '
+            'publish, SHA-1 must not be used for a DS\n'
+            f'      signed.tests. IN DS {SHA256.to_rdata_text()}\n',
+            to_text(details, False),
+        )
 
     def _main(self, *args):
         out = StringIO()
@@ -338,7 +379,7 @@ Publish a DS record at the parent only when its target is signing the zone, its 
         )
         self.assertEqual(1, code)
         self.assertIn('Parent DS lookup failed', out)
-        self.assertTrue(out.endswith('serves the zone\'s delegation.\n'))
+        self.assertTrue(out.endswith('has to serve the signed zone.\n'))
 
         code, out = self._main(
             '--check-parent', '--output-format', 'json', 'scoped.tests.'
