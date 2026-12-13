@@ -902,17 +902,49 @@ class BaseProvider(BaseSource):
         )
         return normalized
 
+    @staticmethod
+    def dnssec_ds_blocker(state):
+        '''
+        Why a zone's DS records can't be published at its parent, judged from
+        the zone's DNSSEC state at the provider alone: the zone has to be
+        signing, with no DNSSEC operation in progress and no DS withdrawal
+        requested.
+
+        :param state: The zone's normalized state, see
+                      :meth:`_dnssec_normalize_state`.
+        :type state: dict
+
+        :return: The reason, None when the state doesn't stand in the way.
+        :rtype: str or None
+        '''
+        if state['signing'] is False:
+            return 'the target isn\'t signing'
+        if state['signing'] is None:
+            return 'the target\'s signing state is unknown'
+        if state['in_progress']:
+            return 'a DNSSEC operation is in progress'
+        if state['ds_withdrawal_requested']:
+            return 'DS withdrawal requested'
+        return None
+
     def _dnssec_log_ds(self, zone):
         '''
         Log the DS records for a zone's DNSSEC keys, for publishing at the
         parent.
 
         Intended to be called by providers from :meth:`_apply` after carrying
-        out :attr:`DNSSEC_OP_ENABLE`. Logs one INFO line per DS record from
-        :meth:`dnssec_keys` of a key that's ``active`` or in an unknown state,
-        as DS RDATA presentation text. ``published``, ``retired`` and
-        ``unpublished`` keys are skipped, see :meth:`_dnssec_keys`. DS
-        records whose digest type isn't in
+        out :attr:`DNSSEC_OP_ENABLE`. It first gets the zone's state from
+        :meth:`_dnssec_state`. Unless the zone is signing, with no DNSSEC
+        operation in progress and no DS withdrawal requested, see
+        :meth:`dnssec_ds_blocker`, no DS records are logged, just one INFO
+        line saying why they aren't ready to publish and to run
+        ``octodns-dnssec`` later to get them.
+
+        Otherwise it logs one INFO line per DS record from :meth:`dnssec_keys`
+        of a key that's ``active`` or in an unknown state, as DS RDATA
+        presentation text. ``published``, ``retired`` and ``unpublished``
+        keys are skipped, see :meth:`_dnssec_keys`. DS records whose digest
+        type isn't in
         :attr:`octodns.record.dnskey.DnskeyValue.DS_DIGEST_TYPES`, SHA-256
         and SHA-384, only possible for keys reported only by their DS, are
         skipped too, e.g. RFC 8624 section 3.3 says SHA-1 and GOST must not be
@@ -925,9 +957,9 @@ class BaseProvider(BaseSource):
         nameservers are the only ones in the zone's delegation, since every
         nameserver there has to serve the signed zone.
 
-        This is best effort and never raises. If looking up the keys fails a
-        warning is logged and nothing else happens, the apply has already
-        succeeded.
+        This is best effort and never raises. If looking up the state or keys
+        fails a warning is logged and nothing else happens, the apply has
+        already succeeded.
 
         :param zone: The zone DNSSEC was enabled for.
         :type zone: octodns.zone.Zone
@@ -937,10 +969,19 @@ class BaseProvider(BaseSource):
         :rtype: list[octodns.record.ds.DsValue]
         '''
         try:
+            state = self._dnssec_normalize_state(zone, self._dnssec_state(zone))
+            blocker = self.dnssec_ds_blocker(state)
+            if blocker:
+                self.log.info(
+                    'DS records for %s are not ready to publish at the parent, %s; run octodns-dnssec later to get them',
+                    zone.decoded_name,
+                    blocker,
+                )
+                return []
             keys = self.dnssec_keys(zone)
         except Exception as e:
             self.log.warning(
-                'unable to get DNSSEC keys for %s, DS records not logged: %s',
+                'unable to get DNSSEC state or keys for %s, DS records not logged: %s',
                 zone.decoded_name,
                 e,
             )

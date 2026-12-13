@@ -1750,6 +1750,7 @@ class TestBaseProvider(TestCase):
                     {'dnskey': self._dnssec_key(257)},
                 ]
             },
+            dnssec_state={'example.net.': {'signing': True}},
         )
         with self.assertLogs('DnssecProvider', level='INFO') as logs:
             self.assertEqual([ds], provider._dnssec_log_ds(zone))
@@ -1878,7 +1879,9 @@ class TestBaseProvider(TestCase):
             )
 
         # no keys yet
-        provider = DnssecProvider('test')
+        provider = DnssecProvider(
+            'test', dnssec_state={'example.net.': {'signing': True}}
+        )
         with self.assertLogs('DnssecProvider', level='INFO') as logs:
             self.assertEqual([], provider._dnssec_log_ds(zone))
         self.assertEqual(
@@ -1895,9 +1898,21 @@ class TestBaseProvider(TestCase):
             self.assertEqual([], provider._dnssec_log_ds(zone))
         self.assertEqual(
             [
-                'WARNING:DnssecProvider:unable to get DNSSEC keys for '
+                'WARNING:DnssecProvider:unable to get DNSSEC state or keys for '
                 'example.net., DS records not logged: test: invalid DNSSEC '
                 'key for example.net., unknown keys: nope'
+            ],
+            logs.output,
+        )
+        # as are state lookup failures
+        provider.dnssec_state['example.net.'] = {'enabled': True}
+        with self.assertLogs('DnssecProvider', level='INFO') as logs:
+            self.assertEqual([], provider._dnssec_log_ds(zone))
+        self.assertEqual(
+            [
+                'WARNING:DnssecProvider:unable to get DNSSEC state or keys for '
+                'example.net., DS records not logged: test: invalid DNSSEC '
+                'state for example.net., unknown keys: enabled'
             ],
             logs.output,
         )
@@ -1905,9 +1920,94 @@ class TestBaseProvider(TestCase):
             self.assertEqual([], HelperProvider()._dnssec_log_ds(zone))
         self.assertEqual(
             [
-                'WARNING:HelperProvider:unable to get DNSSEC keys for '
+                'WARNING:HelperProvider:unable to get DNSSEC state or keys for '
                 'example.net., DS records not logged: Abstract base class, '
-                '_dnssec_keys method missing'
+                '_dnssec_state method missing'
+            ],
+            logs.output,
+        )
+
+    def test_dnssec_ds_blocker(self):
+        zone = Zone('example.net.', [])
+
+        def blocker(**state):
+            return BaseProvider.dnssec_ds_blocker(
+                DnssecProvider('test')._dnssec_normalize_state(zone, state)
+            )
+
+        self.assertIsNone(blocker(signing=True))
+        # a parent DS doesn't matter, nor does whether signing can stop
+        self.assertIsNone(
+            blocker(signing=True, parent_ds_seen=True, can_stop_signing=False)
+        )
+        self.assertEqual("the target isn't signing", blocker(signing=False))
+        self.assertEqual(
+            "the target's signing state is unknown", blocker(signing=None)
+        )
+        self.assertEqual(
+            'a DNSSEC operation is in progress',
+            blocker(signing=True, in_progress=True),
+        )
+        self.assertEqual(
+            'DS withdrawal requested',
+            blocker(signing=True, ds_withdrawal_requested=True),
+        )
+        # the signing state comes first, then an operation in progress
+        self.assertEqual(
+            "the target isn't signing", blocker(signing=False, in_progress=True)
+        )
+        self.assertEqual(
+            'a DNSSEC operation is in progress',
+            blocker(
+                signing=True, in_progress=True, ds_withdrawal_requested=True
+            ),
+        )
+
+    def test_dnssec_log_ds_not_ready(self):
+        zone = Zone('example.net.', [])
+        keys = [{'dnskey': self._dnssec_key(257), 'state': 'active'}]
+
+        for state, why in (
+            ({'signing': False}, "the target isn't signing"),
+            ({'signing': None}, "the target's signing state is unknown"),
+            (
+                {'signing': True, 'in_progress': True},
+                'a DNSSEC operation is in progress',
+            ),
+            (
+                {'signing': True, 'ds_withdrawal_requested': True},
+                'DS withdrawal requested',
+            ),
+        ):
+            # with keys, e.g. a provider that reports its KSK as active
+            # regardless, or none, nothing is logged for publishing
+            for dnssec_keys in ({'example.net.': keys}, None):
+                provider = DnssecProvider(
+                    'test',
+                    dnssec_keys=dnssec_keys,
+                    dnssec_state={'example.net.': state},
+                )
+                with self.assertLogs('DnssecProvider', level='INFO') as logs:
+                    self.assertEqual([], provider._dnssec_log_ds(zone))
+                self.assertEqual(
+                    [
+                        'INFO:DnssecProvider:DS records for example.net. are '
+                        f'not ready to publish at the parent, {why}; run '
+                        'octodns-dnssec later to get them'
+                    ],
+                    logs.output,
+                )
+
+        # the keys aren't looked up, a provider without them doesn't warn
+        provider = HelperProvider()
+        provider._dnssec_state = lambda zone: {'signing': False}
+        with self.assertLogs('HelperProvider', level='INFO') as logs:
+            self.assertEqual([], provider._dnssec_log_ds(zone))
+        self.assertEqual(
+            [
+                'INFO:HelperProvider:DS records for example.net. are not '
+                "ready to publish at the parent, the target isn't signing; run "
+                'octodns-dnssec later to get them'
             ],
             logs.output,
         )
