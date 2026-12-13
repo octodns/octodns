@@ -487,7 +487,7 @@ Disabling DNSSEC
    plan nothing for the zone and log a warning like this, and the rest of
    each sync is applied as usual::
 
-     Not stopping DNSSEC signing for example.com., the provider still sees a DS for the zone at its parent; signing will stop in a later sync once the DS is gone
+     Not stopping DNSSEC signing for example.com., the provider still sees a DS for the zone at its parent; signing will stop in a later sync once the provider no longer does, nothing in octoDNS overrides this
 
    Keep running the sync. Once the provider no longer sees the DS, a sync
    plans ``stop_signing``. A provider without DS withdrawal that reports a DS
