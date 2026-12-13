@@ -12,6 +12,7 @@ import dns.exception
 import dns.resolver
 from dns.rdata import from_text as Rdata_from_text
 from helpers import (
+    DnssecStopSigningProvider,
     DummySecrets,
     DynamicProvider,
     GeoProvider,
@@ -2977,8 +2978,16 @@ zones:
 
     @patch('dns.resolver.resolve')
     def test_sync_dnssec_disable_parent_ds_seen(self, resolve_mock):
-        manager, signer, signer2 = self._dnssec_disable_manager()
-        signer2.dnssec_state['disable.tests.']['parent_ds_seen'] = True
+        manager, signer, _ = self._dnssec_disable_manager()
+        # the default operations hold stop_signing while the parent has a
+        # DS, a provider that plans its own disable is still refused
+        signer2 = DnssecStopSigningProvider(
+            'signer2',
+            dnssec_state={
+                'disable.tests.': {'signing': True, 'parent_ds_seen': True}
+            },
+        )
+        manager.providers['signer2'] = signer2
         with self.assertRaises(DnssecDisableUnsafe) as ctx:
             manager.sync(['disable.tests.'], dry_run=False)
         self.assertIn(
