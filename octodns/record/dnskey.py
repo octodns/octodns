@@ -54,9 +54,9 @@ class DnskeyValue(EqualityTupleMixin, dict):
     # see RFC 8624 section 3.3
     DS_DIGEST_TYPES = {2: 'SHA-256', 4: 'SHA-384'}
 
-    # DS digest types matches_ds() can verify, SHA-1 included since a parent
-    # may still publish one
-    _DS_DIGESTS = {1: sha1, 2: sha256, 4: sha384}
+    # DS digest types matches_ds() can verify, to their hash, SHA-1 included
+    # since a parent may still publish one
+    MATCH_DS_DIGEST_TYPES = {1: sha1, 2: sha256, 4: sha384}
 
     _int_fields = (('flags', 65535), ('protocol', 255), ('algorithm', 255))
 
@@ -231,8 +231,9 @@ class DnskeyValue(EqualityTupleMixin, dict):
         Check whether a DS record refers to this key.
 
         Compares the key tag and algorithm and verifies the digest, see RFC
-        4034 section 5.1.4. Digest types 1 (SHA-1), 2 (SHA-256) and 4
-        (SHA-384) can be verified.
+        4034 section 5.1.4. The digest types in
+        :attr:`MATCH_DS_DIGEST_TYPES`, 1 (SHA-1), 2 (SHA-256) and 4
+        (SHA-384), can be verified.
 
         :param zone_name: The key's owner name, the zone's name, e.g.
                           ``example.com.``. A name without a trailing dot is
@@ -245,7 +246,7 @@ class DnskeyValue(EqualityTupleMixin, dict):
                  its digest type can't be verified.
         :rtype: bool or None
         '''
-        digest = self._DS_DIGESTS.get(ds.digest_type)
+        digest = self.MATCH_DS_DIGEST_TYPES.get(ds.digest_type)
         if digest is None:
             return None
         if ds.key_tag != self.key_tag or ds.algorithm != self.algorithm:
