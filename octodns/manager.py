@@ -1754,6 +1754,13 @@ class Manager(object):
         target is active. DNSSEC guardrail logic must go through this rather
         than assuming configured targets are active.
 
+        A target left out of `dnssec.targets` is excluded from the guardrail
+        checks and isn't checked at all, whether it signs or not. It must not
+        serve the zone's delegation, i.e. be one of the nameservers the
+        parent's NS records point at, while a DS is published for the zone,
+        or validating resolvers that reach it will treat the zone as bogus.
+        octoDNS can't verify this, it's up to the operator.
+
         :param zone_name: The zone's name.
         :param targets: The zone's configured target provider objects.
         :param dnssec: The zone's validated `dnssec` mapping.
@@ -1774,7 +1781,9 @@ class Manager(object):
         must sign. Two targets signing with unrelated keys fail validation as
         well, and multi-signer configuration isn't supported yet, so at most
         one active target may sign. See :meth:`_dnssec_active_targets` for
-        which targets are active.
+        which targets are active. Targets left out of `dnssec.targets` aren't
+        checked at all, they must not serve the zone's delegation while a DS
+        is published, which octoDNS can't verify.
 
         Whenever the zone's resolved `dnssec.enabled` is set, True or False,
         every configured target, active or not, must be a known provider. An
