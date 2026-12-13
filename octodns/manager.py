@@ -1583,7 +1583,11 @@ class Manager(object):
           signing disabled in a later sync.
         - A plan whose observed state reports ``parent_ds_seen`` True, the
           provider's own view that the parent publishes a DS for the zone,
-          is refused, without a DNS query.
+          is refused, without a DNS query. The default
+          :meth:`BaseProvider._dnssec_operations` doesn't plan
+          :attr:`BaseProvider.DNSSEC_OP_STOP_SIGNING` while it's True, it
+          holds the disable with a warning instead, so this only refuses a
+          provider whose own override plans it.
         - Otherwise one live DS lookup is made, shared across the zone's
           targets. A failed lookup, or one that finds DS records, is refused.
 
