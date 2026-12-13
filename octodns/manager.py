@@ -1467,26 +1467,34 @@ class Manager(object):
             # Per-zone DNSSEC config. Alias zones follow their source zone's
             # setting; a missing source is treated as unset here since sync
             # and validate_configs raise their own errors for bad aliases.
+            # Errors name the zone the config came from, the alias's source
+            # zone when it's an alias.
             dnssec_config = zone
+            dnssec_zone_name = zone_name
             alias = zone.get('alias')
             if alias:
+                if 'dnssec' in zone:
+                    raise ManagerException(
+                        f'Invalid dnssec config for zone {zone_name}, alias zones follow their source zone and cannot set dnssec'
+                    )
                 dnssec_config = self.config['zones'].get(alias) or {}
+                dnssec_zone_name = alias
             dnssec = dnssec_config.get('dnssec')
             if dnssec is not None:
                 if not isinstance(dnssec, dict):
                     raise ManagerException(
-                        f'Invalid dnssec config for zone {zone_name}, must be a mapping'
+                        f'Invalid dnssec config for zone {dnssec_zone_name}, must be a mapping'
                     )
                 unknown = sorted(set(dnssec) - {'enabled'})
                 if unknown:
                     raise ManagerException(
-                        f'Invalid dnssec config for zone {zone_name}, unknown keys: {", ".join(unknown)}'
+                        f'Invalid dnssec config for zone {dnssec_zone_name}, unknown keys: {", ".join(unknown)}'
                     )
                 if 'enabled' in dnssec and not isinstance(
                     dnssec['enabled'], bool
                 ):
                     raise ManagerException(
-                        f'Invalid dnssec config for zone {zone_name}, enabled must be a boolean'
+                        f'Invalid dnssec config for zone {dnssec_zone_name}, enabled must be a boolean'
                     )
 
             return Zone(
