@@ -456,12 +456,17 @@ class BaseProvider(BaseSource):
           publishes DS records for the zone, True, False, or None if it
           doesn't know (default: None). While it's True the default
           :meth:`_dnssec_operations` holds a disable before it stops signing,
-          logging a warning each sync, so only report True from data the
-          provider trusts.
+          logging a warning each sync. The hold ends only when the provider
+          stops reporting True here, or reports ``signing`` False, which
+          takes the DS being removed at the parent. Nothing in octoDNS
+          overrides it, so only report True from data the provider trusts,
+          a stale True holds the disable for as long as it's reported.
         - **in_progress**: True if a DNSSEC operation is still running at the
           provider (default: False). Map the provider's real pending
           operations onto it. Nothing is planned for the zone while it's set,
-          not even a disable, so make sure it can't stay True forever.
+          not even a disable, so make sure a real operation can't leave it
+          True forever. An unrecognized status, see below, is the one
+          deliberate exception.
         - **can_stop_signing**: False only when the zone is signed, or will
           be signed when it's created, and the provider can't turn signing
           off. True, or leave it out, for an existing zone that isn't signed
@@ -477,8 +482,10 @@ class BaseProvider(BaseSource):
              :meth:`supports_warn_or_except` and clear ``desired.dnssec``, so
              ``enabled: false`` and ``octodns-dnssec`` keep working.
            - An unrecognized provider status should hold rather than raise:
-             log a warning and report ``signing`` None with ``in_progress``
-             True. Nothing is planned for that zone and other zones carry on.
+             log a warning that names the status and report ``signing`` None
+             with ``in_progress`` True. Nothing is planned for that zone,
+             until the status changes or the provider learns it, and other
+             zones carry on.
 
         :param zone: The zone to check.
         :type zone: octodns.zone.Zone
@@ -625,7 +632,7 @@ class BaseProvider(BaseSource):
             # stopping signing while the parent still publishes a DS breaks
             # resolution, hold until the provider no longer sees it
             self.log.warning(
-                'Not stopping DNSSEC signing for %s, the provider still sees a DS for the zone at its parent; signing will stop in a later sync once the provider no longer does, nothing in octoDNS overrides this',
+                'Not stopping DNSSEC signing for %s, the provider still sees a DS for the zone at its parent; signing will stop in a later sync once the DS is removed there and the provider no longer sees it, nothing in octoDNS overrides this',
                 zone.decoded_name,
             )
             return []
