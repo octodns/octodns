@@ -325,6 +325,17 @@ or CSK. ZSKs have no DS. Text after ``;`` on a DS line explains it:
 The published and not-published annotations only appear with
 ``--check-parent`` and a lookup that succeeded.
 
+Some providers report only a key's DS records, not its DNSKEY. For those keys
+the report shows ``DNSKEY not available from the provider`` and lists the
+provider's DS records instead of computed ones, with the same annotations.
+The key tag and algorithm come from the DS records:
+
+.. code-block:: text
+
+   Key ksk, key tag 55648, algorithm 13, state active
+     DNSKEY not available from the provider
+     signed.tests. IN DS 55648 13 2 939f3308fb288dfbb03dc47f03b7848bb7884acc6edb53d5a6ebbea168564fb9
+
 With ``--check-parent``, two more sections can follow a zone's targets:
 
 Parent DS records matching none of these keys
@@ -333,18 +344,43 @@ Parent DS records matching none of these keys
 
 Parent DS records that can't be checked against these keys
   DS records with a digest type that octoDNS can't verify. It can verify
-  SHA-1 (1), SHA-256 (2), and SHA-384 (4).
+  SHA-1 (1), SHA-256 (2), and SHA-384 (4). For a key without a DNSKEY, a
+  parent DS that matches the key's tag and algorithm but uses a digest type
+  the provider reported no DS for also lands here.
 
 JSON output
 ...........
 
 ``--output-format json`` writes the same data as one JSON object keyed by
 zone name. Each DNSKEY and DS value includes its fields and an ``rdata``
-string. Each key's ``parent_ds`` lists the parent's DS records that match the
-key, and each zone has ``parent_ds``, ``parent_ds_error``,
-``parent_ds_unmatched``, and ``parent_ds_unverified``. These are ``null``
-without ``--check-parent``. See
-:meth:`octodns.manager.Manager.dnssec_details` for the full structure.
+string. Each key has ``algorithm`` and ``key_tag``, and its ``dnskey`` is
+``null`` when the provider reported only DS records. Each key's ``parent_ds``
+lists the parent's DS records that match the key, and each zone has
+``parent_ds``, ``parent_ds_error``, ``parent_ds_unmatched``, and
+``parent_ds_unverified``. These are ``null`` without ``--check-parent``. Here's
+the DS-only key from above:
+
+.. code-block:: json
+
+   {
+     "dnskey": null,
+     "key_tag": 55648,
+     "algorithm": 13,
+     "role": "ksk",
+     "state": "active",
+     "ds": [
+       {
+         "key_tag": 55648,
+         "algorithm": 13,
+         "digest_type": 2,
+         "digest": "939f3308fb288dfbb03dc47f03b7848bb7884acc6edb53d5a6ebbea168564fb9",
+         "rdata": "55648 13 2 939f3308fb288dfbb03dc47f03b7848bb7884acc6edb53d5a6ebbea168564fb9"
+       }
+     ],
+     "parent_ds": null
+   }
+
+See :meth:`octodns.manager.Manager.dnssec_details` for the full structure.
 
 Exit status
 ...........
@@ -549,16 +585,32 @@ Hooks
 
   - ``dnskey``: a :class:`~octodns.record.dnskey.DnskeyValue`, a dict with
     ``flags``, ``protocol``, ``algorithm``, and ``public_key``, or DNSKEY
-    presentation text such as ``257 3 13 <base64>``. Required.
+    presentation text such as ``257 3 13 <base64>``.
+  - ``ds``: a non-empty list of the key's DS records, each a
+    :class:`~octodns.record.ds.DsValue`, a dict with ``key_tag``,
+    ``algorithm``, ``digest_type``, and ``digest``, or DS presentation text
+    such as ``55648 13 2 <hex>``.
   - ``role``: ``ksk``, ``zsk``, or ``csk``. Optional; inferred from the flags
-    when missing.
+    when missing, ``ksk`` for a key without a ``dnskey``.
   - ``state``: ``active``, ``published``, or ``retired``. Optional; leave it
     out when the provider can't tell.
 
-  Leave out key tags and DS records, octoDNS computes both. Leave out a key
-  whose public key isn't available yet, and DNSKEYs imported from other
-  signers. Any other dict key raises a ``ProviderException``, so private key
-  material never passes through. Callers use
+  Each key needs a ``dnskey``, a ``ds``, or both. Supply the ``dnskey``
+  whenever your API has it: octoDNS computes the key tag and DS from it. If
+  your API has only DS records for a key, supply ``ds`` alone; its records
+  must all share one key tag and algorithm. You can also supply ``ds``
+  alongside a ``dnskey`` so octoDNS checks its computation against yours:
+  each DS with a digest type octoDNS can verify must match the DNSKEY, or
+  ``dnssec_keys`` raises a ``ProviderException``. Others are ignored.
+
+  octoDNS can't check a DS-only key's flags, so it treats the key's DS as one
+  to publish. Leave out DS-only keys that a DS at the parent shouldn't refer
+  to, such as a revoked key.
+
+  Leave out key tags, octoDNS works them out. Leave out a key whose public key
+  or DS isn't available yet, and DNSKEYs imported from other signers. Any
+  other dict key raises a ``ProviderException``, so private key material never
+  passes through. Callers use
   :meth:`~octodns.provider.base.BaseProvider.dnssec_keys`, which validates
   and normalizes the result.
 
