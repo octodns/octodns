@@ -475,9 +475,14 @@ class BaseProvider(BaseSource):
         :return: A new dict with every supported key set.
         :rtype: dict
 
-        :raises ProviderException: If ``signing`` is missing or there are
-                                   unknown keys.
+        :raises ProviderException: If the state isn't a dict, ``signing`` is
+                                   missing, there are unknown keys, or a
+                                   value has the wrong type.
         '''
+        if not isinstance(state, dict):
+            raise ProviderException(
+                f'{self.id}: invalid DNSSEC state for {zone.decoded_name}, must be a dict'
+            )
         unknown = sorted(
             set(state) - set(self.DNSSEC_STATE_DEFAULTS) - {'signing'}
         )
@@ -492,6 +497,19 @@ class BaseProvider(BaseSource):
         normalized = {'signing': state['signing']}
         for key, default in self.DNSSEC_STATE_DEFAULTS.items():
             normalized[key] = state.get(key, default)
+        for key, value in normalized.items():
+            if key == 'provider_state':
+                # free-form, for display
+                continue
+            # signing and parent_ds_seen may be unknown, the rest are flags
+            tri_state = key in ('signing', 'parent_ds_seen')
+            if not (isinstance(value, bool) or (tri_state and value is None)):
+                allowed = (
+                    'True, False or None' if tri_state else 'True or False'
+                )
+                raise ProviderException(
+                    f'{self.id}: invalid DNSSEC state for {zone.decoded_name}, {key} must be {allowed}'
+                )
         return normalized
 
     def _dnssec_operations(self, zone, state, enabled):

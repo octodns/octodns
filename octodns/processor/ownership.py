@@ -144,9 +144,11 @@ class OwnershipProcessor(BaseProcessor):
             # change is we should do
             filtered_changes.append(change)
 
-        if not filtered_changes:
+        if not filtered_changes and not plan.meta:
             return None
         elif plan.changes != filtered_changes:
+            # keep the plan's meta, e.g. DNSSEC operations, even when no
+            # record changes remain
             return Plan(
                 plan.existing,
                 plan.desired,
@@ -154,6 +156,7 @@ class OwnershipProcessor(BaseProcessor):
                 plan.exists,
                 plan.update_pcent_threshold,
                 plan.delete_pcent_threshold,
+                meta=plan.meta,
             )
 
         return plan
