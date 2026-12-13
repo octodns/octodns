@@ -91,6 +91,13 @@ state, doesn't change it, and doesn't warn about it.
    signing. It doesn't mean octoDNS has verified that the target is unsigned.
    Removing a target from the list doesn't stop signing there.
 
+   octoDNS doesn't check a target left out of the list at all, so the
+   guardrails below don't cover it. While a DS is published at the parent, a
+   target left out of the list must not be in the zone's delegation, in the
+   parent's NS records for the zone or the zone's apex NS records. Resolvers
+   that reach its nameservers get unsigned answers and treat the zone as bogus.
+   octoDNS doesn't check this.
+
 The ``targets`` list must follow these rules, or octoDNS raises an error:
 
 - It's a non-empty list of target names, with no duplicates.
@@ -118,6 +125,9 @@ targets, the ones that ``dnssec.enabled`` applies to:
   bogus.
 - At most one active target can sign the zone, because multi-signer DNSSEC
   isn't supported.
+
+Targets left out of ``dnssec.targets`` aren't checked, see the warning under
+`dnssec.targets`_.
 
 These checks run for each zone that takes part in an ``octodns-sync``, against
 all of the zone's configured targets, not only the ones selected for the run.
@@ -202,29 +212,42 @@ Enabling DNSSEC on a zone
 #. Set ``dnssec.enabled: true`` on the zone. If the zone has targets that
    shouldn't sign it, list the signing target in ``dnssec.targets``.
 
-#. Run ``octodns-validate`` to check the guardrails, then run
-   ``octodns-sync`` and review the plan. It shows ``'operations': ['enable']``
-   for the signing target.
+#. Check the guardrails, then run a sync and review the plan. It shows
+   ``'operations': ['enable']`` for the signing target::
 
-#. Apply the plan with ``octodns-sync --doit``. After enabling, the provider
-   logs the DS records to publish, for example::
+     octodns-validate --config-file=./config/production.yaml
+     octodns-sync --config-file=./config/production.yaml
+
+#. Apply the plan::
+
+     octodns-sync --config-file=./config/production.yaml --doit
+
+   After enabling, the provider logs the DS records to publish, for example::
 
      DnssecProvider DS for dnssec.tests., publish at the parent only once signer serves the delegation for the zone: 55648 13 2 7803ae5d237c5397e151b0c362b8dbf49867673bc090764faeaab86f23f379b4
 
    If the provider hasn't generated the keys yet, it logs that they aren't
    available yet instead.
 
-#. Wait for the provider to finish. Run ``octodns-dnssec example.com.`` until
-   the target shows ``Signing: yes`` and ``In progress: no``, and lists a KSK
-   or CSK with a DS record that has no "don't publish" or "isn't active"
-   annotation. See `The octodns-dnssec command`_.
+#. Wait for the provider to finish. Run this until the target shows
+   ``Signing: yes`` and ``In progress: no``, and lists a DS record for one of
+   its keys that has no "don't publish" or "isn't active" annotation. See
+   `The octodns-dnssec command`_::
 
-#. Make sure the signing provider's nameservers serve the zone's delegation.
+     octodns-dnssec --config-file=./config/production.yaml example.com.
+
+#. Make sure only the signing target's provider's nameservers are in the
+   zone's delegation, in the parent's NS records for the zone and in the
+   zone's apex NS records. Every nameserver in the delegation has to serve the
+   signed zone. If a target left out of ``dnssec.targets`` is in either NS
+   set, take it out and wait at least the old NS TTL before you go on.
 
 #. Publish the DS record at the parent, usually through your registrar.
 
-#. Verify with ``octodns-dnssec --check-parent example.com.``. The DS line
-   shows ``; published at parent`` once the lookup finds it.
+#. Verify it. The DS line shows ``; published at parent`` once the lookup
+   finds it::
+
+     octodns-dnssec --config-file=./config/production.yaml --check-parent example.com.
 
 ``--check-parent`` makes one live DNS query through the system's recursive
 resolver. The answer is that resolver's view of the parent and may come from
@@ -299,10 +322,13 @@ Here's a trimmed report with ``--check-parent``:
        Can stop signing: yes
        No keys reported yet
 
-   Publish a DS record at the parent only when its target is signing the zone, its key is active, and that target's provider serves the zone's delegation.
+   Publish a DS record at the parent only when its target is signing the zone, its key is active, and only that target's provider's nameservers are in the zone's delegation, since every nameserver there has to serve the signed zone.
 
-For each key, octoDNS computes one SHA-256 DS record (digest type 2) for a KSK
-or CSK. ZSKs have no DS. Text after ``;`` on a DS line explains it:
+octoDNS computes one SHA-256 DS record (digest type 2) for each key whose
+DNSKEY has the Zone Key and SEP flags set and isn't revoked, usually the KSK or
+CSK. Other keys have no DS. For a key reported only by its DS records, the
+report lists the provider's DS records instead, see below. Text after ``;`` on
+a DS line explains it:
 
 ``published at parent``
   The parent lookup found this DS.
@@ -314,16 +340,25 @@ or CSK. ZSKs have no DS. Text after ``;`` on a DS line explains it:
   A DS that the parent publishes for this key, but that octoDNS didn't
   compute, for example one with a different digest type.
 
-``don't publish, the target isn't signing``, ``don't publish, the target's signing state is unknown``, ``don't publish yet, a DNSSEC operation is in progress``, ``don't publish, DS withdrawal requested``, ``don't publish, the key is retired``
+``don't publish, the target isn't signing``, ``don't publish, the target's signing state is unknown``, ``don't publish yet, a DNSSEC operation is in progress``, ``don't publish, DS withdrawal requested``, ``don't publish, the key is retired``, ``don't publish, SHA-1 must not be used for a DS``
   Don't publish this DS at the parent now. Only the first reason that applies
-  is shown.
+  is shown, the target's state first, then the key's, then the DS's digest
+  type. RFC 8624 says SHA-1 (digest type 1) must not be used for a DS, and
+  only a provider's DS for a key reported only by its DS records can be one.
 
 ``the key isn't active, only publish to pre-publish a rollover``
   The key is in the zone's DNSKEY set but the provider isn't signing with it
   yet.
 
 The published and not-published annotations only appear with
-``--check-parent`` and a lookup that succeeded.
+``--check-parent`` and a lookup that succeeded. An ``at parent`` line is what
+the parent publishes, so it never gets a reason not to publish.
+
+octoDNS takes the parent's DS records as they are, even one with a digest that
+doesn't suit its digest type. A DS in the parent's answer that it can't parse
+at all fails that zone's lookup, for example::
+
+  Parent DS lookup failed: unparseable DS at the parent: invalid DS "1 13 99 ", expected key_tag algorithm digest_type digest
 
 Some providers report only a key's DS records, not its DNSKEY. For those keys
 the report shows ``DNSKEY not available from the provider`` and lists the
@@ -387,9 +422,10 @@ Exit status
 
 ``octodns-dnssec`` exits with ``0`` when it prints the report. With
 ``--check-parent``, it prints the report and then exits with ``1`` if any
-zone's parent DS lookup failed. A config error, or a provider error while
-reading state or keys, stops the command with a non-zero status. DS records
-that don't match, or aren't published, don't change the exit status.
+zone's parent DS lookup failed, including one with a DS it can't parse. A
+config error, or a provider error while reading state or keys, stops the
+command with a non-zero status. DS records that don't match, or aren't
+published, don't change the exit status.
 
 Disabling DNSSEC
 ----------------
@@ -406,16 +442,21 @@ Disabling DNSSEC
 
 #. Confirm they're gone at the parent and wait at least the DS record's TTL.
 
-#. Optional: run ``octodns-dnssec --check-parent example.com.``. It reports
+#. Optional: check the parent. The report shows
    ``Parent DS lookup found 0 DS record(s)`` once the resolver no longer sees
-   them.
+   them::
+
+     octodns-dnssec --config-file=./config/production.yaml --check-parent example.com.
 
 #. Set ``dnssec.enabled: false`` on the zone.
 
-#. Run ``octodns-sync`` and review the plan, then apply it with
-   ``octodns-sync --doit``. On a provider that supports DS withdrawal, the
-   first sync plans ``withdraw_ds`` and you run the sync again later to plan
-   ``stop_signing``.
+#. Run a sync and review the plan, then apply it::
+
+     octodns-sync --config-file=./config/production.yaml
+     octodns-sync --config-file=./config/production.yaml --doit
+
+   On a provider that supports DS withdrawal, the first sync plans
+   ``withdraw_ds`` and you run the sync again later to plan ``stop_signing``.
 
 Safety checks before stopping signing
 .....................................
@@ -432,7 +473,7 @@ true:
 These checks also run without ``--doit``, so a dry run shows the refusal. The
 error looks like this::
 
-  DnssecDisableUnsafe [example.tests.] Stopping DNSSEC signing is unsafe, a DS lookup still finds DS records for it at its parent: 55648 13 2 939f3308fb288dfbb03dc47f03b7848bb7884acc6edb53d5a6ebbea168564fb9. Signing must stay enabled while a DS record exists at the parent or validating resolvers will treat the zone as bogus. The DS lookup is one resolver's view, an empty answer doesn't prove removal: remove the DS records at the registrar/parent, confirm they are gone there, and wait for their TTL to expire before signing stops. Pass --force-dnssec-disable (force_dnssec_disable=True) to skip these checks
+  octodns.provider.plan.DnssecDisableUnsafe: [example.tests.] Stopping DNSSEC signing is unsafe, a DS lookup still finds DS records for it at its parent: 55648 13 2 939f3308fb288dfbb03dc47f03b7848bb7884acc6edb53d5a6ebbea168564fb9. Signing must stay enabled while a DS record exists at the parent or validating resolvers will treat the zone as bogus. The DS lookup is one resolver's view, an empty answer doesn't prove removal: remove the DS records at the registrar/parent, confirm they are gone there, and wait for their TTL to expire before signing stops. Pass --force-dnssec-disable (force_dnssec_disable=True) to skip these checks
 
 The checks have limits. The DNS query uses the system's recursive resolver,
 so an empty answer is one resolver's view and may come from its cache. It
@@ -455,9 +496,11 @@ Re-enabling later
 .................
 
 Disabling signing and enabling it again generates new keys at most providers,
-but this depends on the provider. Before you publish a DS after
-re-enabling, run ``octodns-dnssec`` and publish the DS it reports, replacing
-any DS you saved earlier.
+but this depends on the provider. Before you publish a DS after re-enabling,
+run ``octodns-dnssec`` and publish the DS it reports, replacing any DS you
+saved earlier::
+
+  octodns-dnssec --config-file=./config/production.yaml example.com.
 
 Moving a signed zone to another provider
 ----------------------------------------
@@ -467,7 +510,8 @@ migration isn't supported yet. The supported path goes through a window where
 the zone is unsigned (insecure):
 
 #. Add the new provider to the zone's ``targets`` and scope ``dnssec`` to the
-   old one, so the new provider gets the zone's records only:
+   old one, so the new provider gets the zone's records only. Don't add its
+   nameservers to the delegation yet:
 
    .. code-block:: yaml
 
@@ -494,10 +538,19 @@ the zone is unsigned (insecure):
         targets:
           - old
 
-   Sync. The safety checks in `Disabling DNSSEC`_ apply.
+   Sync. The safety checks in `Disabling DNSSEC`_ apply. Stopping can take
+   more than one sync: an operation still in progress at the provider defers
+   the next step, and DS withdrawal is a separate step from stopping signing.
+   Repeat the sync until this shows ``Signing: no`` for ``old`` before you go
+   on::
 
-#. Move the zone's NS delegation to the new provider and wait at least the old
-   NS TTL.
+     octodns-dnssec --config-file=./config/production.yaml example.com.
+
+#. Move the zone's delegation to the new provider: replace the old provider's
+   nameservers with the new provider's in the parent's NS records for the
+   zone, usually through your registrar, and in the zone's apex NS records.
+   If octoDNS manages the zone's root NS record, update it in your config and
+   sync. Wait at least the old NS TTL.
 
 #. Start signing at the new provider:
 
@@ -510,13 +563,19 @@ the zone is unsigned (insecure):
 
    Sync.
 
-#. Get the new DS with ``octodns-dnssec`` and publish it at the parent, as in
-   `Enabling DNSSEC on a zone`_.
+#. Before you publish the new DS, make sure the old provider's nameservers
+   are out of the delegation, at the parent and in the zone's apex NS
+   records, and that the old NS TTL has passed. Then get the new DS and
+   publish it at the parent, as in `Enabling DNSSEC on a zone`_::
 
-The last step's config no longer lists ``old``, so octoDNS stops managing its
-signing. It doesn't stop signing there. That's why step 3 turns signing off
-at ``old`` explicitly first. Without a ``dnssec.targets`` list, both providers
-would be active signers and the guardrails would refuse the config.
+     octodns-dnssec --config-file=./config/production.yaml example.com.
+
+The config from step 5 on no longer lists ``old`` in ``dnssec.targets``, so
+octoDNS stops managing its signing. It doesn't stop signing there. That's why
+step 3 turns signing off at ``old`` explicitly first. Without a
+``dnssec.targets`` list, both providers would be active signers and the
+guardrails would refuse the config. Once ``old`` no longer needs the zone,
+remove it from the zone's ``targets``.
 
 Processors
 ----------
@@ -591,7 +650,8 @@ Hooks
     ``algorithm``, ``digest_type``, and ``digest``, or DS presentation text
     such as ``55648 13 2 <hex>``.
   - ``role``: ``ksk``, ``zsk``, or ``csk``. Optional; inferred from the flags
-    when missing, ``ksk`` for a key without a ``dnskey``.
+    when missing, ``ksk`` for a key without a ``dnskey``. A key without a
+    ``dnskey`` can't be ``zsk``.
   - ``state``: ``active``, ``published``, or ``retired``. Optional; leave it
     out when the provider can't tell.
 
@@ -603,9 +663,18 @@ Hooks
   each DS with a digest type octoDNS can verify must match the DNSKEY, or
   ``dnssec_keys`` raises a ``ProviderException``. Others are ignored.
 
+  Each DS's digest must suit its digest type: 40 hex characters for SHA-1
+  (1), 64 for SHA-256 (2), 96 for SHA-384 (4), and an even number for any
+  other. Digest type 0 is reserved. An invalid DS raises a
+  ``ProviderException``.
+
   octoDNS can't check a DS-only key's flags, so it treats the key's DS as one
   to publish. Leave out DS-only keys that a DS at the parent shouldn't refer
-  to, such as a revoked key.
+  to, such as a revoked key. ``role`` is the only other signal octoDNS has, so
+  a DS-only key with ``role: zsk`` raises a ``ProviderException``: a DS doesn't
+  refer to a ZSK. octoDNS reports a DS-only key's SHA-1 DS records, but
+  doesn't log them for publishing, and ``octodns-dnssec`` marks them
+  ``don't publish, SHA-1 must not be used for a DS``.
 
   Leave out key tags, octoDNS works them out. Leave out a key whose public key
   or DS isn't available yet, and DNSKEYs imported from other signers. Any
@@ -625,7 +694,8 @@ operation in order. ``plan.meta`` may be ``None``, and a plan may carry
 operations with no record changes. If ``plan.exists`` is ``False``, create
 the zone before you enable signing. After ``enable``, call
 :meth:`~octodns.provider.base.BaseProvider._dnssec_log_ds` to log the DS
-records for the operator. It never raises.
+records for the operator. It never raises. It skips SHA-1 DS records, and
+logs a warning instead for a key that has only SHA-1 ones.
 
 Provider-specific constraints while signing, such as a TTL cap, belong in
 ``_process_desired_zone``. By the time it runs, ``desired.dnssec`` is already
@@ -668,13 +738,24 @@ Skeleton
                'provider_state': status['status'],
            }
 
+       # the API's key statuses, state is left out for any other
+       KEY_STATES = {
+           'ACTIVE': 'active',
+           'STANDBY': 'published',
+           'RETIRING': 'retired',
+       }
+
        def _dnssec_keys(self, zone):
-           return [
-               {'dnskey': key['dnskey'], 'state': 'active'}
-               for key in self._client.dnssec_keys(zone.name)
+           keys = []
+           for key in self._client.dnssec_keys(zone.name):
                # keys still being generated have no public key yet
-               if key.get('dnskey')
-           ]
+               if not key.get('dnskey'):
+                   continue
+               entry = {'dnskey': key['dnskey']}
+               if key['status'] in self.KEY_STATES:
+                   entry['state'] = self.KEY_STATES[key['status']]
+               keys.append(entry)
+           return keys
 
        def _apply(self, plan):
            desired = plan.desired
