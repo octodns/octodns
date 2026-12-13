@@ -1258,7 +1258,14 @@ class TestBaseProvider(TestCase):
     def test_dnssec_operations_cant_stop_signing(self):
         provider = DnssecProvider('test', strict_supports=False)
         provider.SUPPORTS_DNSSEC_DS_WITHDRAWAL = True
-        for signing in (True, None):
+        # signed, and unknown or not signed, e.g. a zone that doesn't exist
+        # yet at a provider that always signs, it'll be signed once it's
+        # created, still a problem, but don't claim it's signed
+        for signing, fallback in (
+            (True, 'leaving it signed'),
+            (None, 'leaving signing as is'),
+            (False, 'leaving signing as is'),
+        ):
             with self.assertLogs('DnssecProvider', 'WARNING') as lc:
                 self.assertEqual(
                     [],
@@ -1269,26 +1276,10 @@ class TestBaseProvider(TestCase):
             self.assertEqual(
                 [
                     'WARNING:DnssecProvider:DNSSEC can not be disabled for '
-                    'unit.tests.; leaving it signed'
+                    f'unit.tests.; {fallback}'
                 ],
                 lc.output,
             )
-        # not signed, e.g. a zone that doesn't exist yet at a provider that
-        # always signs, it'll be signed once it's created, still a problem
-        with self.assertLogs('DnssecProvider', 'WARNING') as lc:
-            self.assertEqual(
-                [],
-                self._dnssec_ops(
-                    provider, False, signing=False, can_stop_signing=False
-                ),
-            )
-        self.assertEqual(
-            [
-                'WARNING:DnssecProvider:DNSSEC can not be disabled for '
-                'unit.tests.; leaving it signed'
-            ],
-            lc.output,
-        )
 
         provider = DnssecProvider('test', strict_supports=True)
         for signing in (True, False, None):

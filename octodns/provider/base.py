@@ -442,9 +442,10 @@ class BaseProvider(BaseSource):
           doesn't know (default: None)
         - **in_progress**: True if a DNSSEC operation is still running at the
           provider (default: False)
-        - **can_stop_signing**: False when the provider can't turn signing
-          off for the zone, including for a zone that doesn't exist yet if it
-          would be signed on creation (default: True).
+        - **can_stop_signing**: False only when the zone is signed, or will
+          be signed when it's created, and the provider can't turn signing
+          off. True, or leave it out, for an existing zone that isn't signed
+          (default: True).
         - **provider_state**: The provider's raw status string, for display
           (default: None)
 
@@ -561,9 +562,14 @@ class BaseProvider(BaseSource):
         # Checked before the signing state, a provider that always signs will
         # sign a zone that doesn't exist yet as soon as it's created
         if not state['can_stop_signing']:
+            # only claim it's signed when the provider says it is
+            fallback = (
+                'leaving it signed'
+                if state['signing'] is True
+                else 'leaving signing as is'
+            )
             self.supports_warn_or_except(
-                f'DNSSEC can not be disabled for {zone.decoded_name}',
-                'leaving it signed',
+                f'DNSSEC can not be disabled for {zone.decoded_name}', fallback
             )
             return []
         if state['signing'] is False:
