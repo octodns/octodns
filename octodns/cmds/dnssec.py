@@ -5,7 +5,7 @@ Octo-DNS DNSSEC Reporter
 
 from json import dumps
 from logging import WARNING
-from sys import stdout
+from sys import exit, stdout
 
 from octodns.cmds.args import ArgumentParser
 from octodns.idna import idna_decode
@@ -28,22 +28,37 @@ def _ds_list(values):
     return [_ds(ds) for ds in values]
 
 
-def _at_parent(zone, ds):
-    if ds in zone['parent_ds']:
+def _parent_marker(key, ds):
+    if key['parent_ds'] is None:
+        # the parent wasn't checked, or the lookup failed
+        return None
+    if ds in key['parent_ds']:
         return 'published at parent'
-    # The parent may publish the key with a digest type other than the one
-    # shown, those records matched a key so aren't in parent_ds_unmatched
-    others = sorted(
-        parent.digest_type
-        for parent in zone['parent_ds']
-        if parent not in zone['parent_ds_unmatched']
-        and parent.key_tag == ds.key_tag
-        and parent.algorithm == ds.algorithm
-    )
-    if others:
-        others = ', '.join(str(o) for o in others)
-        return f'published at parent with digest type {others}'
     return 'not published at parent'
+
+
+def publish_blocker(state, key):
+    '''
+    The first reason not to publish the DS records computed for a key at the
+    parent, None when there's none.
+
+    :param state: The target's normalized DNSSEC state.
+    :param key: The key's entry.
+    :rtype: str or None
+    '''
+    if state['signing'] is False:
+        return 'don\'t publish, the target isn\'t signing'
+    if state['signing'] is None:
+        return 'don\'t publish, the target\'s signing state is unknown'
+    if state['in_progress']:
+        return 'don\'t publish yet, a DNSSEC operation is in progress'
+    if state['ds_withdrawal_requested']:
+        return 'don\'t publish, DS withdrawal requested'
+    if key['state'] == 'retired':
+        return 'don\'t publish, the key is retired'
+    if key['state'] == 'published':
+        return 'the key isn\'t active, only publish to pre-publish a rollover'
+    return None
 
 
 def to_json(details):
@@ -63,6 +78,7 @@ def to_json(details):
                         **key,
                         'dnskey': {**dnskey, 'rdata': dnskey.to_rdata_text()},
                         'ds': _ds_list(key['ds']),
+                        'parent_ds': _ds_list(key['parent_ds']),
                     }
                 )
             targets[target_id] = {'state': target['state'], 'keys': keys}
@@ -71,6 +87,7 @@ def to_json(details):
             'targets': targets,
             'parent_ds': _ds_list(zone['parent_ds']),
             'parent_ds_unmatched': _ds_list(zone['parent_ds_unmatched']),
+            'parent_ds_unverified': _ds_list(zone['parent_ds_unverified']),
         }
     return ret
 
@@ -109,6 +126,17 @@ def to_text(details, check_parent):
             lines.append(f'  Target {target_id}')
             lines.append(f'    Signing: {_yes_no(state["signing"])}')
             lines.append(f'    In progress: {_yes_no(state["in_progress"])}')
+            lines.append(
+                '    DS withdrawal requested: '
+                f'{_yes_no(state["ds_withdrawal_requested"])}'
+            )
+            lines.append(
+                '    Parent DS seen by the provider: '
+                f'{_yes_no(state["parent_ds_seen"])}'
+            )
+            lines.append(
+                f'    Can stop signing: {_yes_no(state["can_stop_signing"])}'
+            )
             if state['provider_state'] is not None:
                 lines.append(f'    Provider state: {state["provider_state"]}')
             if not target['keys']:
@@ -121,22 +149,43 @@ def to_text(details, check_parent):
                     f'state {key["state"] or "unknown"}'
                 )
                 lines.append(f'      DNSKEY {dnskey.to_rdata_text()}')
+                blocker = publish_blocker(state, key)
                 for ds in key['ds']:
                     line = f'      {zone_name} IN DS {ds.to_rdata_text()}'
-                    if parent_ds is not None:
-                        line += f' ; {_at_parent(zone, ds)}'
+                    comment = [
+                        c for c in (_parent_marker(key, ds), blocker) if c
+                    ]
+                    if comment:
+                        line += f' ; {"; ".join(comment)}'
                     lines.append(line)
+                # the parent's DS records for the key that aren't shown
+                # above, other digest types or a key without computed DS
+                for ds in key['parent_ds'] or []:
+                    if ds not in key['ds']:
+                        lines.append(
+                            f'      {zone_name} IN DS {ds.to_rdata_text()} '
+                            '; at parent'
+                        )
 
         unmatched = zone['parent_ds_unmatched']
         if unmatched:
             lines.append('  Parent DS records matching none of these keys:')
             for ds in unmatched:
                 lines.append(f'    {zone_name} IN DS {ds.to_rdata_text()}')
+        unverified = zone['parent_ds_unverified']
+        if unverified:
+            lines.append(
+                '  Parent DS records that can\'t be checked against these '
+                'keys:'
+            )
+            for ds in unverified:
+                lines.append(f'    {zone_name} IN DS {ds.to_rdata_text()}')
         lines.append('')
 
     lines.append(
-        'Publish a target\'s DS records at the parent only once that '
-        'target\'s provider serves the zone\'s delegation.'
+        'Publish a DS record at the parent only when its target is signing '
+        'the zone, its key is active, and that target\'s provider serves the '
+        'zone\'s delegation.'
     )
     return '\n'.join(lines) + '\n'
 
@@ -159,7 +208,9 @@ def main():
         '--check-parent',
         action='store_true',
         default=False,
-        help='Look up each zone\'s DS records at its parent with a live DNS query',
+        help='Look up each zone\'s DS records at its parent with a live DNS '
+        'query, exits with status 1 after printing the report if any zone\'s '
+        'lookup failed',
     )
     parser.add_argument(
         'zone',
@@ -180,6 +231,11 @@ def main():
         stdout.write('\n')
     else:
         stdout.write(to_text(details, args.check_parent))
+
+    if args.check_parent and any(
+        zone['parent_ds_error'] for zone in details.values()
+    ):
+        exit(1)
 
 
 if __name__ == '__main__':

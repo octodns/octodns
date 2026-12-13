@@ -1,0 +1,294 @@
+#
+#
+#
+
+from io import StringIO
+from json import dumps, loads
+from os.path import dirname, join
+from unittest import TestCase
+from unittest.mock import patch
+
+import dns.resolver
+from dns.rdata import from_text as Rdata_from_text
+
+from octodns.cmds.dnssec import main, publish_blocker, to_json, to_text
+from octodns.manager import Manager
+from octodns.provider.base import BaseProvider
+from octodns.record.dnskey import DnskeyValue
+from octodns.record.ds import DsValue
+
+CONFIG = join(dirname(__file__), 'config', 'dnssec-details.yaml')
+
+KEY = (
+    'GojIhhXUN/u4v54ZQqGSnyhWJwaubCvTmeexv7bR6edb'
+    'krSqQpF64cYbcB7wNcP+e+MAnLr+Wi9xMWyQLc8NAA=='
+)
+KSK = DnskeyValue(DnskeyValue.from_rdata_text(f'257 3 13 {KEY}'))
+SHA256 = KSK.ds('signed.tests.')
+SHA384 = KSK.ds('signed.tests.', 4)
+# the KSK's real SHA-1 DS
+SHA1 = DsValue(
+    DsValue.from_rdata_text(
+        '55648 13 1 77d0cfbf10b3b7846430fbb05e452efe36249589'
+    )
+)
+FOREIGN = DsValue(DsValue.from_rdata_text(f'12345 13 2 {"cd" * 32}'))
+UNVERIFIED = DsValue(DsValue.from_rdata_text(f'55648 13 3 {"ef" * 32}'))
+
+
+def _state(**kwargs):
+    state = {'signing': True, **BaseProvider.DNSSEC_STATE_DEFAULTS}
+    state.update(kwargs)
+    return state
+
+
+def _resolve(parent):
+    def resolve(zone_name, _type):
+        if zone_name == 'signed.tests.':
+            return [
+                Rdata_from_text('IN', 'DS', ds.to_rdata_text()) for ds in parent
+            ]
+        elif zone_name == 'scoped.tests.':
+            raise dns.resolver.NoNameservers()
+        raise dns.resolver.NoAnswer()
+
+    return resolve
+
+
+class TestCmdDnssec(TestCase):
+    def _details(self, parent, zones=('signed.tests.',), check_parent=True):
+        manager = Manager(CONFIG)
+        with patch('dns.resolver.resolve', side_effect=_resolve(parent)):
+            return manager.dnssec_details(
+                list(zones), check_parent=check_parent
+            )
+
+    def test_publish_blocker(self):
+        active = {'state': 'active'}
+        # nothing in the way, unknown key state included
+        self.assertIsNone(publish_blocker(_state(), active))
+        self.assertIsNone(publish_blocker(_state(), {'state': None}))
+
+        for state, key, expected in (
+            (
+                _state(signing=False),
+                active,
+                'don\'t publish, the target isn\'t signing',
+            ),
+            (
+                _state(signing=None),
+                active,
+                'don\'t publish, the target\'s signing state is unknown',
+            ),
+            (
+                _state(in_progress=True),
+                active,
+                'don\'t publish yet, a DNSSEC operation is in progress',
+            ),
+            (
+                _state(ds_withdrawal_requested=True),
+                active,
+                'don\'t publish, DS withdrawal requested',
+            ),
+            (
+                _state(),
+                {'state': 'retired'},
+                'don\'t publish, the key is retired',
+            ),
+            (
+                _state(),
+                {'state': 'published'},
+                'the key isn\'t active, only publish to pre-publish a '
+                'rollover',
+            ),
+            # the first reason wins
+            (
+                _state(signing=False, in_progress=True),
+                {'state': 'retired'},
+                'don\'t publish, the target isn\'t signing',
+            ),
+            (
+                _state(in_progress=True, ds_withdrawal_requested=True),
+                {'state': 'retired'},
+                'don\'t publish yet, a DNSSEC operation is in progress',
+            ),
+        ):
+            self.assertEqual(expected, publish_blocker(state, key))
+
+    def test_to_text_check_parent(self):
+        details = self._details(
+            [SHA384, SHA1, FOREIGN, UNVERIFIED],
+            zones=('signed.tests.', 'scoped.tests.'),
+        )
+        self.assertEqual(
+            f'''Zone signed.tests.
+  dnssec.enabled: true
+  Parent DS lookup found 4 DS record(s), one resolver's view, it may be cached
+  Target signer
+    Signing: yes
+    In progress: no
+    DS withdrawal requested: no
+    Parent DS seen by the provider: unknown
+    Can stop signing: yes
+    Provider state: ACTIVE
+    Key ksk, key tag 55648, algorithm 13, state active
+      DNSKEY 257 3 13 {KEY}
+      signed.tests. IN DS {SHA256.to_rdata_text()} ; not published at parent
+      signed.tests. IN DS {SHA384.to_rdata_text()} ; at parent
+      signed.tests. IN DS {SHA1.to_rdata_text()} ; at parent
+    Key zsk, key tag 55647, algorithm 13, state active
+      DNSKEY 256 3 13 {KEY}
+  Parent DS records matching none of these keys:
+    signed.tests. IN DS {FOREIGN.to_rdata_text()}
+  Parent DS records that can't be checked against these keys:
+    signed.tests. IN DS {UNVERIFIED.to_rdata_text()}
+
+Zone scoped.tests.
+  dnssec.enabled: true
+  Parent DS lookup failed: All nameservers failed to answer the query.
+  Target signer2
+    Signing: unknown
+    In progress: yes
+    DS withdrawal requested: no
+    Parent DS seen by the provider: unknown
+    Can stop signing: yes
+    No keys reported yet
+
+Publish a DS record at the parent only when its target is signing the zone, its key is active, and that target's provider serves the zone's delegation.
+''',
+            to_text(details, True),
+        )
+
+        # the computed DS is published
+        details = self._details([SHA256])
+        text = to_text(details, True)
+        self.assertIn(
+            f'signed.tests. IN DS {SHA256.to_rdata_text()} ; published at '
+            'parent\n',
+            text,
+        )
+        self.assertNotIn('; at parent', text)
+        self.assertNotIn('matching none', text)
+        self.assertNotIn('can\'t be checked', text)
+
+    def test_to_text_not_ready(self):
+        # without check_parent there's no parent marker, only the reason not
+        # to publish
+        details = self._details([], check_parent=False)
+        target = details['signed.tests.']['targets']['signer']
+        target['state']['signing'] = False
+        target['state']['ds_withdrawal_requested'] = True
+        target['state']['parent_ds_seen'] = True
+        target['state']['can_stop_signing'] = False
+        text = to_text(details, False)
+        self.assertNotIn('Parent DS lookup', text)
+        self.assertIn('    Signing: no\n', text)
+        self.assertIn('    DS withdrawal requested: yes\n', text)
+        self.assertIn('    Parent DS seen by the provider: yes\n', text)
+        self.assertIn('    Can stop signing: no\n', text)
+        self.assertIn(
+            f'signed.tests. IN DS {SHA256.to_rdata_text()} ; don\'t publish, '
+            'the target isn\'t signing\n',
+            text,
+        )
+
+        # combined with the parent marker, a ZSK's DS at the parent is shown
+        # under it
+        details = self._details([SHA256])
+        keys = details['signed.tests.']['targets']['signer']['keys']
+        keys[0]['state'] = 'published'
+        zsk_ds = keys[1]['dnskey'].ds('signed.tests.')
+        keys[1]['parent_ds'] = [zsk_ds]
+        text = to_text(details, True)
+        self.assertIn(
+            f'signed.tests. IN DS {SHA256.to_rdata_text()} ; published at '
+            'parent; the key isn\'t active, only publish to pre-publish a '
+            'rollover\n',
+            text,
+        )
+        self.assertIn(
+            f'      DNSKEY 256 3 13 {KEY}\n'
+            f'      signed.tests. IN DS {zsk_ds.to_rdata_text()} ; at parent\n',
+            text,
+        )
+
+    def test_to_json(self):
+        details = self._details([SHA384, SHA1, FOREIGN, UNVERIFIED])
+        data = to_json(details)
+        # plain types all the way down
+        self.assertEqual(data, loads(dumps(data)))
+
+        zone = data['signed.tests.']
+
+        def ds(value):
+            return {**value, 'rdata': value.to_rdata_text()}
+
+        self.assertEqual(
+            [ds(SHA384), ds(SHA1), ds(FOREIGN), ds(UNVERIFIED)],
+            zone['parent_ds'],
+        )
+        self.assertEqual([ds(FOREIGN)], zone['parent_ds_unmatched'])
+        self.assertEqual([ds(UNVERIFIED)], zone['parent_ds_unverified'])
+        self.assertIsNone(zone['parent_ds_error'])
+        ksk, zsk = zone['targets']['signer']['keys']
+        self.assertEqual(
+            {**KSK, 'rdata': KSK.to_rdata_text()}, dict(ksk['dnskey'])
+        )
+        self.assertEqual([ds(SHA256)], ksk['ds'])
+        self.assertEqual([ds(SHA384), ds(SHA1)], ksk['parent_ds'])
+        self.assertEqual([], zsk['parent_ds'])
+        self.assertEqual(
+            _state(provider_state='ACTIVE'), zone['targets']['signer']['state']
+        )
+
+        # not checked
+        data = to_json(self._details([], check_parent=False))
+        zone = data['signed.tests.']
+        self.assertIsNone(zone['parent_ds'])
+        self.assertIsNone(zone['parent_ds_unmatched'])
+        self.assertIsNone(zone['parent_ds_unverified'])
+        for key in zone['targets']['signer']['keys']:
+            self.assertIsNone(key['parent_ds'])
+
+    def _main(self, *args):
+        out = StringIO()
+        with (
+            patch(
+                'sys.argv', ['octodns-dnssec', '--config-file', CONFIG, *args]
+            ),
+            patch('sys.stdout', out),
+            patch('octodns.cmds.dnssec.stdout', out),
+            patch('dns.resolver.resolve', side_effect=_resolve([SHA256])),
+        ):
+            try:
+                main()
+            except SystemExit as e:
+                return e.code, out.getvalue()
+        return 0, out.getvalue()
+
+    def test_main_exit_status(self):
+        # a lookup that worked
+        code, out = self._main('--check-parent', 'signed.tests.')
+        self.assertEqual(0, code)
+        self.assertIn('; published at parent', out)
+
+        # a failed lookup exits 1, after the full report
+        code, out = self._main(
+            '--check-parent', 'signed.tests.', 'scoped.tests.'
+        )
+        self.assertEqual(1, code)
+        self.assertIn('Parent DS lookup failed', out)
+        self.assertTrue(out.endswith('serves the zone\'s delegation.\n'))
+
+        code, out = self._main(
+            '--check-parent', '--output-format', 'json', 'scoped.tests.'
+        )
+        self.assertEqual(1, code)
+        self.assertEqual(
+            'All nameservers failed to answer the query.',
+            loads(out)['scoped.tests.']['parent_ds_error'],
+        )
+
+        # without --check-parent there's no lookup to fail
+        code, out = self._main('scoped.tests.')
+        self.assertEqual(0, code)
