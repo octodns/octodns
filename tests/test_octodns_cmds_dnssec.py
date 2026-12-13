@@ -336,9 +336,10 @@ Publish a DS record at the parent only when its target is signing the zone, its 
             text,
         )
         self.assertNotIn('Signing:', text)
-        # nothing to match the parent's DS against
+        # the failed target may hold the key the parent's DS refers to
+        self.assertNotIn('matching none of these keys', text)
         self.assertIn(
-            '''  Parent DS records matching none of these keys:
+            '''  Parent DS records that can't be checked against these keys:
     signed.tests. IN DS ''',
             text,
         )

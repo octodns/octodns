@@ -4077,8 +4077,13 @@ zones:
         signer2.dnssec_state['signed.tests.'] = {'signing': True}
         ksk = self._dnssec_ksk('signed.tests.')['dnskey']
         published = ksk.ds('signed.tests.')
+        # one the parent has that's none of signer's, it may be signer2's
+        other = f'2000 13 2 {"ab" * 32}'
         resolve_mock.side_effect = lambda zone_name, _: (
-            [Rdata_from_text('IN', 'DS', published.to_rdata_text())]
+            [
+                Rdata_from_text('IN', 'DS', published.to_rdata_text()),
+                Rdata_from_text('IN', 'DS', other),
+            ]
             if zone_name == 'signed.tests.'
             else []
         )
@@ -4115,8 +4120,17 @@ zones:
         self.assertEqual(
             [[published], []], [k['parent_ds'] for k in target['keys']]
         )
-        self.assertEqual([published], signed['parent_ds'])
+        self.assertEqual(
+            [published.to_rdata_text(), other],
+            [ds.to_rdata_text() for ds in signed['parent_ds']],
+        )
+        # signer2's keys aren't known, so the other DS can't be said to
+        # match none of the keys
         self.assertEqual([], signed['parent_ds_unmatched'])
+        self.assertEqual(
+            [other],
+            [ds.to_rdata_text() for ds in signed['parent_ds_unverified']],
+        )
         # as is the next zone, signer2 included
         self.assertIsNone(
             details['scoped.tests.']['targets']['signer2']['error']

@@ -1915,9 +1915,10 @@ class Manager(object):
         - **parent_ds_unverified**: The entries of ``parent_ds`` that refer to
           none of the keys in ``targets`` but couldn't be fully checked: those
           with a digest type that can't be verified, see
-          :meth:`octodns.record.dnskey.DnskeyValue.matches_ds`, and those with
+          :meth:`octodns.record.dnskey.DnskeyValue.matches_ds`, those with
           the key tag and algorithm of a key without a ``dnskey`` but a digest
-          type it has no DS for. None when ``parent_ds`` is.
+          type it has no DS for, and all of them when a target has an
+          ``error``, since its keys aren't known. None when ``parent_ds`` is.
 
         The lookup is one resolver's view of the parent and may come from its
         cache, see :meth:`_dnssec_parent_ds`.
@@ -2087,10 +2088,16 @@ class Manager(object):
                 ]
                 for key in keys:
                     key['parent_ds'] = []
+                # a target whose keys couldn't be had may hold the key a DS
+                # refers to, nothing is known to match none of the keys then
+                complete = not any(
+                    target['error'] for target in target_details.values()
+                )
                 for ds in parent_ds:
                     matched = False
                     verifiable = (
-                        ds.digest_type in DnskeyValue.MATCH_DS_DIGEST_TYPES
+                        complete
+                        and ds.digest_type in DnskeyValue.MATCH_DS_DIGEST_TYPES
                     )
                     for key in keys:
                         if key['dnskey'] is not None:
