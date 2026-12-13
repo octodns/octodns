@@ -1754,11 +1754,13 @@ class Manager(object):
         target is active. DNSSEC guardrail logic must go through this rather
         than assuming configured targets are active.
 
-        A target left out of `dnssec.targets` is excluded from the guardrail
-        checks and isn't checked at all, whether it signs or not. It must not
-        serve the zone's delegation, i.e. be one of the nameservers the
-        parent's NS records point at, while a DS is published for the zone,
-        or validating resolvers that reach it will treat the zone as bogus.
+        A target left out of `dnssec.targets` is left out of the signing
+        checks, that every active target must sign and that at most one may,
+        and is never asked for its DNSSEC state, whether it signs or not.
+        It's still covered by the unknown-target check. It must not serve the
+        zone's delegation, i.e. be one of the nameservers the parent's NS
+        records point at, while a DS is published for the zone, or
+        validating resolvers that reach it will treat the zone as bogus.
         octoDNS can't verify this, it's up to the operator.
 
         :param zone_name: The zone's name.
@@ -1781,9 +1783,10 @@ class Manager(object):
         must sign. Two targets signing with unrelated keys fail validation as
         well, and multi-signer configuration isn't supported yet, so at most
         one active target may sign. See :meth:`_dnssec_active_targets` for
-        which targets are active. Targets left out of `dnssec.targets` aren't
-        checked at all, they must not serve the zone's delegation while a DS
-        is published, which octoDNS can't verify.
+        which targets are active. Targets left out of `dnssec.targets` are
+        left out of the signing checks and never asked for their DNSSEC
+        state. They must not serve the zone's delegation while a DS is
+        published, which octoDNS can't verify.
 
         Whenever the zone's resolved `dnssec.enabled` is set, True or False,
         every configured target, active or not, must be a known provider. An
