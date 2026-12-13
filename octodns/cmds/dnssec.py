@@ -93,7 +93,11 @@ def to_json(details):
                         'parent_ds': _ds_list(key['parent_ds']),
                     }
                 )
-            targets[target_id] = {'state': target['state'], 'keys': keys}
+            targets[target_id] = {
+                'state': target['state'],
+                'keys': keys,
+                'error': target['error'],
+            }
         ret[zone_name] = {
             **zone,
             'targets': targets,
@@ -136,6 +140,11 @@ def to_text(details, check_parent):
         for target_id, target in zone['targets'].items():
             state = target['state']
             lines.append(f'  Target {target_id}')
+            if target['error'] is not None:
+                lines.append(
+                    f'    Unable to get its DNSSEC details: {target["error"]}'
+                )
+                continue
             lines.append(f'    Signing: {_yes_no(state["signing"])}')
             lines.append(f'    In progress: {_yes_no(state["in_progress"])}')
             lines.append(
@@ -226,7 +235,8 @@ def main():
         default=False,
         help='Look up each zone\'s DS records at its parent with a live DNS '
         'query, exits with status 1 after printing the report if any zone\'s '
-        'lookup failed',
+        'lookup failed. The status is also 1 if getting any target\'s DNSSEC '
+        'details failed, with or without this flag',
     )
     parser.add_argument(
         'zone',
@@ -250,6 +260,12 @@ def main():
 
     if args.check_parent and any(
         zone['parent_ds_error'] for zone in details.values()
+    ):
+        exit(1)
+    if any(
+        target['error']
+        for zone in details.values()
+        for target in zone['targets'].values()
     ):
         exit(1)
 

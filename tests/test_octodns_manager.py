@@ -42,7 +42,6 @@ from octodns.merge import CaaMerger, TxtMerger
 from octodns.processor.base import BaseProcessor
 from octodns.processor.meta import MetaProcessor
 from octodns.processor.ownership import OwnershipProcessor
-from octodns.provider import ProviderException
 from octodns.provider.plan import (
     DnssecDisableUnsafe,
     Plan,
@@ -3842,6 +3841,7 @@ zones:
                                 'parent_ds': None,
                             },
                         ],
+                        'error': None,
                     }
                 },
             ),
@@ -3856,6 +3856,7 @@ zones:
                     'signer': {
                         'state': self._dnssec_state(signing=True),
                         'keys': [self._dnssec_ksk('signed-alias.tests.')],
+                        'error': None,
                     }
                 },
             ),
@@ -3871,6 +3872,7 @@ zones:
                             signing=None, in_progress=True
                         ),
                         'keys': [],
+                        'error': None,
                     }
                 },
             ),
@@ -3883,7 +3885,14 @@ zones:
         # dynamic zone
         self.assertEqual(
             self._dnssec_details_entry(
-                True, {'signer': {'state': self._dnssec_state(), 'keys': []}}
+                True,
+                {
+                    'signer': {
+                        'state': self._dnssec_state(),
+                        'keys': [],
+                        'error': None,
+                    }
+                },
             ),
             details['dynamic.tests.'],
         )
@@ -3904,7 +3913,6 @@ zones:
         self.assertIn('*dynamic', before)
         self.assertEqual('dynamic.tests.', before['*dynamic']['glob'])
         source = manager.providers['in']
-        signer = manager.providers['signer']
 
         with patch.object(source, 'list_zones') as list_zones_mock:
             list_zones_mock.return_value = ['dynamic.tests.', 'other.tests.']
@@ -3928,7 +3936,7 @@ zones:
             # sub-zone cache
             sub_zones = manager._configured_sub_zones
             with patch.object(
-                signer, '_dnssec_state', side_effect=Exception('boom')
+                manager, 'get_zone', side_effect=Exception('boom')
             ):
                 with self.assertRaises(Exception) as ctx:
                     manager.dnssec_details()
@@ -3939,7 +3947,9 @@ zones:
     def test_dnssec_details_named(self):
         manager = Manager(get_config_filename('dnssec-details.yaml'))
 
-        unsigned = {'signer': {'state': self._dnssec_state(), 'keys': []}}
+        unsigned = {
+            'signer': {'state': self._dnssec_state(), 'keys': [], 'error': None}
+        }
         # named zones are reported in the order given whatever their dnssec
         # config, names are normalized
         details = manager.dnssec_details(
@@ -4014,20 +4024,103 @@ zones:
             str(ctx.exception),
         )
 
-        # provider errors propagate
+        # provider errors are reported in the target's entry, not raised
         manager = Manager(get_config_filename('dnssec-details.yaml'))
         signer = manager.providers['signer']
+
+        def failed(error):
+            return self._dnssec_details_entry(
+                True, {'signer': {'state': None, 'keys': [], 'error': error}}
+            )
+
         signer.dnssec_state['signed.tests.']['bogus'] = True
-        with self.assertRaises(ProviderException) as ctx:
-            manager.dnssec_details(['signed.tests.'])
+        error = (
+            'signer: invalid DNSSEC state for signed.tests., unknown keys: '
+            'bogus'
+        )
+        with self.assertLogs('Manager', level='WARNING') as logs:
+            details = manager.dnssec_details(['signed.tests.'])
+        self.assertEqual({'signed.tests.': failed(error)}, details)
         self.assertEqual(
-            'signer: invalid DNSSEC state for signed.tests., unknown keys: bogus',
-            str(ctx.exception),
+            [
+                'WARNING:Manager:dnssec_details: zone=signed.tests., '
+                f'target=signer, unable to get DNSSEC details: {error}'
+            ],
+            logs.output,
         )
         del signer.dnssec_state['signed.tests.']['bogus']
         signer.dnssec_keys_data['signed.tests.'] = [{'dnskey': 'nope'}]
-        with self.assertRaises(ProviderException):
-            manager.dnssec_details(['signed.tests.'])
+        with self.assertLogs('Manager', level='WARNING'):
+            details = manager.dnssec_details(['signed.tests.'])
+        self.assertTrue(
+            details['signed.tests.']['targets']['signer']['error'].startswith(
+                'signer: invalid DNSSEC key for signed.tests., invalid dnskey'
+            )
+        )
+        # an exception without a message is reported by its type
+        with patch.object(
+            signer, '_dnssec_state', side_effect=NotImplementedError()
+        ):
+            with self.assertLogs('Manager', level='WARNING'):
+                details = manager.dnssec_details(['signed.tests.'])
+        self.assertEqual(
+            {'signed.tests.': failed('NotImplementedError')}, details
+        )
+
+    @patch('dns.resolver.resolve')
+    def test_dnssec_details_target_error(self, resolve_mock):
+        manager = Manager(get_config_filename('dnssec-details.yaml'))
+        signer2 = manager.providers['signer2']
+        # signed.tests. is signed by both, signer2's keys can't be had, e.g.
+        # a permissions error on an extra endpoint
+        manager.config['zones']['signed.tests.']['targets'].append('signer2')
+        signer2.dnssec_state['signed.tests.'] = {'signing': True}
+        ksk = self._dnssec_ksk('signed.tests.')['dnskey']
+        published = ksk.ds('signed.tests.')
+        resolve_mock.side_effect = lambda zone_name, _: (
+            [Rdata_from_text('IN', 'DS', published.to_rdata_text())]
+            if zone_name == 'signed.tests.'
+            else []
+        )
+
+        dnssec_keys = signer2.dnssec_keys
+
+        def keys(zone):
+            if zone.name == 'signed.tests.':
+                raise Exception('forbidden')
+            return dnssec_keys(zone)
+
+        with patch.object(signer2, 'dnssec_keys', side_effect=keys):
+            with self.assertLogs('Manager', level='WARNING') as logs:
+                details = manager.dnssec_details(
+                    ['signed.tests.', 'scoped.tests.'], check_parent=True
+                )
+        self.assertEqual(
+            [
+                'WARNING:Manager:dnssec_details: zone=signed.tests., '
+                'target=signer2, unable to get DNSSEC details: forbidden'
+            ],
+            logs.output,
+        )
+        signed = details['signed.tests.']
+        self.assertEqual(
+            {'state': None, 'keys': [], 'error': 'forbidden'},
+            signed['targets']['signer2'],
+        )
+        # the other target is reported, and the parent's DS is still
+        # compared against its keys
+        target = signed['targets']['signer']
+        self.assertIsNone(target['error'])
+        self.assertTrue(target['state']['signing'])
+        self.assertEqual(
+            [[published], []], [k['parent_ds'] for k in target['keys']]
+        )
+        self.assertEqual([published], signed['parent_ds'])
+        self.assertEqual([], signed['parent_ds_unmatched'])
+        # as is the next zone, signer2 included
+        self.assertIsNone(
+            details['scoped.tests.']['targets']['signer2']['error']
+        )
 
     @patch('dns.resolver.resolve')
     def test_dnssec_details_check_parent(self, resolve_mock):

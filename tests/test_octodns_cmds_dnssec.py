@@ -308,6 +308,7 @@ Publish a DS record at the parent only when its target is signing the zone, its 
         self.assertEqual(
             _state(provider_state='ACTIVE'), zone['targets']['signer']['state']
         )
+        self.assertIsNone(zone['targets']['signer']['error'])
 
         # not checked
         data = to_json(self._details([], check_parent=False))
@@ -317,6 +318,37 @@ Publish a DS record at the parent only when its target is signing the zone, its 
         self.assertIsNone(zone['parent_ds_unverified'])
         for key in zone['targets']['signer']['keys']:
             self.assertIsNone(key['parent_ds'])
+
+    def test_target_error(self):
+        details = self._details([SHA256], keys=[{'dnskey': 'nope'}])
+        error = details['signed.tests.']['targets']['signer']['error']
+        self.assertTrue(
+            error.startswith(
+                'signer: invalid DNSSEC key for signed.tests., invalid dnskey'
+            ),
+            error,
+        )
+        text = to_text(details, True)
+        self.assertIn(
+            '''  Parent DS lookup found 1 DS record(s), one resolver's view, it may be cached
+  Target signer
+    Unable to get its DNSSEC details: signer: invalid DNSSEC key for signed.tests., invalid dnskey''',
+            text,
+        )
+        self.assertNotIn('Signing:', text)
+        # nothing to match the parent's DS against
+        self.assertIn(
+            '''  Parent DS records matching none of these keys:
+    signed.tests. IN DS ''',
+            text,
+        )
+
+        data = to_json(details)
+        self.assertEqual(data, loads(dumps(data)))
+        self.assertEqual(
+            {'state': None, 'keys': [], 'error': error},
+            data['signed.tests.']['targets']['signer'],
+        )
 
     def test_ds_only(self):
         # keys the provider only reports DS records for
@@ -436,3 +468,25 @@ Publish a DS record at the parent only when its target is signing the zone, its 
         # without --check-parent there's no lookup to fail
         code, out = self._main('scoped.tests.')
         self.assertEqual(0, code)
+
+        # a target that fails exits 1, with or without --check-parent, after
+        # the full report, which includes the other targets
+        with patch(
+            'helpers.DnssecProvider._dnssec_keys',
+            side_effect=Exception('forbidden'),
+        ):
+            for args in ((), ('--check-parent',)):
+                code, out = self._main(*args, 'signed.tests.')
+                self.assertEqual(1, code)
+                self.assertIn(
+                    '  Target signer\n'
+                    '    Unable to get its DNSSEC details: forbidden\n',
+                    out,
+                )
+                self.assertTrue(out.endswith('has to serve the signed zone.\n'))
+            code, out = self._main('--output-format', 'json', 'signed.tests.')
+            self.assertEqual(1, code)
+            self.assertEqual(
+                'forbidden',
+                loads(out)['signed.tests.']['targets']['signer']['error'],
+            )
