@@ -280,16 +280,10 @@ class BaseProvider(BaseSource):
                     self.log.warning('%s; %s', msg, fallback)
                 desired.remove_record(record)
 
-        dnssec_targets = desired.dnssec.get('targets')
-        if dnssec_targets is not None and self.id not in dnssec_targets:
-            # The zone's dnssec setting is scoped to other targets, this one
-            # is left alone, records only, whatever it supports or is doing
-            # desired is this target's own copy (see plan), clearing it here
-            # doesn't affect the source zone or other targets
-            desired.dnssec = {}
         # enabled: False (or unset) on a provider without DNSSEC support is a
-        # no-op, there's nothing to turn off
-        elif desired.dnssec.get('enabled') is True and not self.SUPPORTS_DNSSEC:
+        # no-op, there's nothing to turn off. dnssec.targets scoping already
+        # happened in plan.
+        if desired.dnssec.get('enabled') is True and not self.SUPPORTS_DNSSEC:
             msg = f'DNSSEC not supported for {desired.decoded_name}'
             fallback = 'ignoring dnssec config'
             self.supports_warn_or_except(msg, fallback)
@@ -650,7 +644,9 @@ class BaseProvider(BaseSource):
         The planning workflow:
 
         1. Populate existing state from the provider via :meth:`populate`
-        2. Process desired zone via :meth:`_process_desired_zone`
+        2. Process desired zone via :meth:`_process_desired_zone`, after
+           clearing its ``dnssec`` config when the zone's ``dnssec.targets``
+           doesn't list this provider
         3. Process existing zone via :meth:`_process_existing_zone`
         4. Run target zone processors
         5. Run source and target zone processors
@@ -695,6 +691,14 @@ class BaseProvider(BaseSource):
         # now on (in this target) can modify it as they see fit without
         # worrying about impacting other targets.
         desired = desired.copy()
+
+        # The zone's dnssec setting may be scoped to other targets, this one
+        # is then left alone, records only, whatever it supports or is doing.
+        # Done before _process_desired_zone so that subclasses only ever see
+        # this target's setting.
+        dnssec_targets = desired.dnssec.get('targets')
+        if dnssec_targets is not None and self.id not in dnssec_targets:
+            desired.dnssec = {}
 
         desired = self._process_desired_zone(desired)
 

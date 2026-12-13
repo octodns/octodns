@@ -1044,16 +1044,46 @@ class TestBaseProvider(TestCase):
         for enabled in (True, False):
             dnssec = {'enabled': enabled, 'targets': ['other']}
             zone = Zone('unit.tests.', [], dnssec=dnssec)
+            # a record change so there's a plan to look at
+            zone.add_record(
+                Record.new(
+                    zone, 'a', {'ttl': 30, 'type': 'A', 'value': '1.2.3.4'}
+                )
+            )
             for signing in (True, False, None):
                 provider = DnssecProvider(
                     'test',
                     strict_supports=True,
                     dnssec_state={'unit.tests.': {'signing': signing}},
                 )
+                # the zone exists, avoids the missing exists warning
+                provider.populate = lambda *args, **kwargs: True
                 with self.assertNoLogs('DnssecProvider', level='WARNING'):
-                    desired = provider._process_desired_zone(zone.copy())
-                self.assertEqual({}, desired.dnssec)
+                    plan = provider.plan(zone)
+                self.assertEqual({}, plan.desired.dnssec)
+                self.assertIsNone(plan.meta)
                 self.assertEqual([], provider.dnssec_state_calls)
+
+    def test_plan_dnssec_targets_scoped_before_process_desired_zone(self):
+        seen = []
+
+        class ReadsDnssecProvider(DnssecProvider):
+            def _process_desired_zone(self, desired):
+                # reads the setting before calling super
+                seen.append(dict(desired.dnssec))
+                return super()._process_desired_zone(desired)
+
+        zone = Zone(
+            'unit.tests.', [], dnssec={'enabled': True, 'targets': ['other']}
+        )
+        ReadsDnssecProvider('test').plan(zone)
+        # unlisted, it only ever sees the scoped (cleared) setting
+        self.assertEqual([{}], seen)
+
+        seen.clear()
+        ReadsDnssecProvider('other').plan(zone)
+        # listed, it sees the zone's setting
+        self.assertEqual([{'enabled': True, 'targets': ['other']}], seen)
 
     def test_dnssec_state_base(self):
         with self.assertRaises(NotImplementedError) as ctx:
