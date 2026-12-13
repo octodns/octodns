@@ -679,10 +679,12 @@ class BaseProvider(BaseSource):
         refer to a ZSK.
 
         Each provider DS's digest must suit its digest type, see
-        :func:`octodns.record.dnskey.parse_ds`. SHA-1 (digest type 1) DS
-        records are accepted, but :meth:`_dnssec_log_ds` doesn't log them for
-        publishing, RFC 8624 section 3.3 says they must not be used for
-        delegation.
+        :func:`octodns.record.dnskey.parse_ds`. DS records with a digest type
+        other than SHA-256 or SHA-384, see
+        :attr:`octodns.record.dnskey.DnskeyValue.DS_DIGEST_TYPES`, are
+        accepted, but :meth:`_dnssec_log_ds` doesn't log them for publishing,
+        RFC 8624 section 3.3 says SHA-1 and GOST must not be used for
+        delegation. A key with only such DS records gets a warning instead.
 
         No other keys are allowed. In particular providers don't supply key
         tags, :meth:`dnssec_keys` takes them from the DNSKEY or DS.
@@ -866,12 +868,19 @@ class BaseProvider(BaseSource):
         out :attr:`DNSSEC_OP_ENABLE`. Logs one INFO line per DS record from
         :meth:`dnssec_keys` of a key that's ``active`` or in an unknown state,
         as DS RDATA presentation text. ``published``, ``retired`` and
-        ``unpublished`` keys are skipped, see :meth:`_dnssec_keys`. SHA-1 (digest type 1) DS records,
-        only possible for keys reported only by their DS, are skipped too,
-        RFC 8624 section 3.3 says they must not be used for delegation. A key
-        with nothing but SHA-1 DS records gets a warning instead. When there
-        are no DS records to publish and no such warning, e.g. the provider
-        is still generating keys, it logs that instead.
+        ``unpublished`` keys are skipped, see :meth:`_dnssec_keys`. DS
+        records whose digest type isn't in
+        :attr:`octodns.record.dnskey.DnskeyValue.DS_DIGEST_TYPES`, SHA-256
+        and SHA-384, only possible for keys reported only by their DS, are
+        skipped too, e.g. RFC 8624 section 3.3 says SHA-1 and GOST must not be
+        used for delegation. A key with no DS records of those digest types
+        gets a warning naming the ones it has instead. When there are no DS
+        records to publish and no such warning, e.g. the provider is still
+        generating keys, it logs that instead.
+
+        Each INFO line says to publish the DS only once the provider's
+        nameservers are the only ones in the zone's delegation, since every
+        nameserver there has to serve the signed zone.
 
         This is best effort and never raises. If looking up the keys fails a
         warning is logged and nothing else happens, the apply has already
@@ -894,21 +903,29 @@ class BaseProvider(BaseSource):
             )
             return []
         dss = []
-        sha1_only = False
+        warned = False
         for key in keys:
             if key['state'] not in ('active', None) or not key['ds']:
                 continue
-            key_dss = [ds for ds in key['ds'] if ds.digest_type != 1]
+            key_dss = [
+                ds
+                for ds in key['ds']
+                if ds.digest_type in DnskeyValue.DS_DIGEST_TYPES
+            ]
             if not key_dss:
-                sha1_only = True
+                warned = True
                 self.log.warning(
-                    "%s only reports a SHA-1 DS for %s key %d, which shouldn't be published",
+                    "%s only reports DS records with digest types that shouldn't be published for %s key %d: %s",
                     self.id,
                     zone.decoded_name,
                     key['key_tag'],
+                    ', '.join(
+                        str(t)
+                        for t in sorted({ds.digest_type for ds in key['ds']})
+                    ),
                 )
             dss.extend(key_dss)
-        if not dss and not sha1_only:
+        if not dss and not warned:
             self.log.info(
                 'DNSSEC keys for %s are not available yet, its DS records can be retrieved later',
                 zone.decoded_name,
@@ -916,7 +933,7 @@ class BaseProvider(BaseSource):
             return []
         for ds in dss:
             self.log.info(
-                'DS for %s, publish at the parent only once %s serves the delegation for the zone: %s',
+                "DS for %s, publish at the parent only once %s's nameservers are the only ones in the zone's delegation: %s",
                 zone.decoded_name,
                 self.id,
                 ds.to_rdata_text(),
