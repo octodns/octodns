@@ -363,11 +363,17 @@ def _zone_dnssec_def():
     # Per-zone DNSSEC config. A mapping so more fields can be added later.
     # `enabled` is tri-state: absent leaves the provider's current setting
     # alone, true/false ensure signing is on/off. `targets` scopes `enabled`
-    # to the listed targets, the zone's other targets are left alone.
+    # to the listed targets, the zone's other targets are left alone, so it
+    # requires `enabled` and can't list a target twice.
     return {
         'type': 'object',
         'additionalProperties': False,
-        'properties': {'enabled': {'type': 'boolean'}, 'targets': _STRING_LIST},
+        'properties': {
+            'enabled': {'type': 'boolean'},
+            'targets': {**_STRING_LIST, 'uniqueItems': True},
+        },
+        'if': {'required': ['targets']},
+        'then': {'required': ['enabled']},
     }
 
 
