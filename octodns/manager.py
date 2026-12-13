@@ -1635,16 +1635,23 @@ class Manager(object):
         '''
         Resolve and validate a zone's `dnssec` config.
 
-        Alias zones follow their source zone's setting; a missing source is
-        treated as unset here since sync and validate_configs raise their own
-        errors for bad aliases.
+        Alias zones follow their source zone's setting and can't set their
+        own; a missing source is treated as unset here since sync and
+        validate_configs raise their own errors for bad aliases. Errors name
+        the zone the config came from, the alias's source zone when it's an
+        alias.
 
         :return: The validated `dnssec` mapping or None if it isn't set.
         '''
         dnssec_config = zone_config
         alias = zone_config.get('alias')
         if alias:
+            if 'dnssec' in zone_config:
+                raise ManagerException(
+                    f'Invalid dnssec config for zone {zone_name}, alias zones follow their source zone and cannot set dnssec'
+                )
             dnssec_config = self.config['zones'].get(alias) or {}
+            zone_name = alias
         dnssec = dnssec_config.get('dnssec')
         if dnssec is not None:
             if not isinstance(dnssec, dict):

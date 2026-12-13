@@ -35,6 +35,8 @@ from octodns.manager import (
 )
 from octodns.merge import CaaMerger, TxtMerger
 from octodns.processor.base import BaseProcessor
+from octodns.processor.meta import MetaProcessor
+from octodns.processor.ownership import OwnershipProcessor
 from octodns.provider.plan import (
     DnssecDisableUnsafe,
     Plan,
@@ -2391,10 +2393,41 @@ zones:
                 str(ctx.exception),
             )
 
-            # alias zones get their source's validation
+            # alias zones get their source's validation, the error names the
+            # source zone the config came from
             with self.assertRaises(ManagerException) as ctx:
                 manager.get_zone('unset-alias.tests.')
-            self.assertIn('enabled must be a boolean', str(ctx.exception))
+            self.assertEqual(
+                'Invalid dnssec config for zone unset.tests., enabled must be a boolean',
+                str(ctx.exception),
+            )
+
+    def test_zone_dnssec_alias_set(self):
+        with TemporaryDirectory() as tmpdir:
+            environ['YAML_TMP_DIR'] = tmpdir.dirname
+
+            manager = Manager(get_config_filename('zone-dnssec.yaml'))
+            # validate_configs populates every zone, keep the ones that have
+            # zone files
+            zones = manager.config['zones']
+            for name in ('empty.tests.', 'unset.tests.', 'unset-alias.tests.'):
+                del zones[name]
+            alias_config = zones['alias.tests.']
+            # dump can't sign unit.tests., only warn about it so that
+            # validate_configs gets to the alias
+            manager.dnssec_strict = False
+            msg = 'Invalid dnssec config for zone alias.tests., alias zones follow their source zone and cannot set dnssec'
+
+            # any value, valid or not, even one matching the source's
+            for value in ({'enabled': True}, {}, None, 'nope'):
+                alias_config['dnssec'] = value
+                with self.assertRaises(ManagerException) as ctx:
+                    manager.get_zone('alias.tests.')
+                self.assertEqual(msg, str(ctx.exception))
+
+                with self.assertRaises(ManagerException) as ctx:
+                    manager.validate_configs()
+                self.assertEqual(msg, str(ctx.exception))
 
     def test_sync_dnssec(self):
         manager = Manager(get_config_filename('zone-dnssec-sync.yaml'))
@@ -3197,6 +3230,53 @@ zones:
                 'mixed.tests.', manager.config['zones']['mixed.tests.']
             )
         mock.assert_called_once_with('mixed.tests.', targets)
+
+    def _dnssec_sync_with_processor(self, processor, existing_records):
+        manager = Manager(get_config_filename('zone-dnssec-sync.yaml'))
+        manager.processors[processor.id] = processor
+        manager.config['zones']['dnssec.tests.']['processors'] = [processor.id]
+        signer = manager.providers['signer']
+
+        # the target already has these records
+        def populate(zone, source=False, target=False, lenient=False):
+            for name, data in existing_records.items():
+                zone.add_record(
+                    Record.new(zone, name, data, lenient=True), lenient=True
+                )
+            return True
+
+        signer.populate = populate
+
+        manager.sync(dry_run=False)
+        return signer
+
+    def test_sync_dnssec_meta_processor(self):
+        # zone-level MetaProcessor at its defaults, the meta record is
+        # already there with the same keys so its update isn't meaningful,
+        # the signing change must still be applied
+        signer = self._dnssec_sync_with_processor(
+            MetaProcessor('meta'),
+            {'meta': {'type': 'TXT', 'ttl': 60, 'value': 'time=earlier'}},
+        )
+        self.assertEqual([('dnssec.tests.', 'enable')], signer.dnssec_applied)
+        self.assertEqual(
+            {'dnssec.tests.': {'signing': True}}, signer.dnssec_state
+        )
+
+    def test_sync_dnssec_ownership_processor(self):
+        # nothing but the signing change
+        signer = self._dnssec_sync_with_processor(
+            OwnershipProcessor('ownership'), {}
+        )
+        self.assertEqual([('dnssec.tests.', 'enable')], signer.dnssec_applied)
+
+        # an unowned record that'd be deleted is filtered out of the plan,
+        # the signing change must survive the rebuilt plan
+        signer = self._dnssec_sync_with_processor(
+            OwnershipProcessor('ownership'),
+            {'unowned': {'type': 'A', 'ttl': 30, 'value': '1.2.3.4'}},
+        )
+        self.assertEqual([('dnssec.tests.', 'enable')], signer.dnssec_applied)
 
     def test_plan_keyer(self):
         parent = Zone('unit.tests.', [])

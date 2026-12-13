@@ -179,6 +179,55 @@ class TestOwnershipProcessor(TestCase):
         plan = ownership.process_plan(plan, None, None)
         self.assertFalse(plan)
 
+    def test_process_plan_meta(self):
+        ownership = OwnershipProcessor('ownership')
+        meta = {'dnssec': {'operations': ['enable']}}
+
+        record = Record.new(
+            zone, 'a', {'ttl': 30, 'type': 'A', 'value': '4.4.4.4'}
+        )
+        existing = Zone('unit.tests.', [])
+        existing.add_record(record)
+        desired = Zone('unit.tests.', [])
+
+        # the only change is filtered out, but the plan has meta, e.g. DNSSEC
+        # operations, so it's kept without record changes
+        plan = Plan(
+            existing,
+            desired,
+            [Delete(record)],
+            True,
+            update_pcent_threshold=0.5,
+            delete_pcent_threshold=0.6,
+            meta=meta,
+        )
+        got = ownership.process_plan(plan, None, None)
+        self.assertTrue(got)
+        self.assertEqual([], got.changes)
+        self.assertEqual(meta, got.meta)
+        self.assertIs(existing, got.existing)
+        self.assertIs(desired, got.desired)
+        self.assertTrue(got.exists)
+        self.assertEqual(0.5, got.update_pcent_threshold)
+        self.assertEqual(0.6, got.delete_pcent_threshold)
+
+        # no record changes at all, meta only
+        plan = Plan(existing, desired, [], True, meta=meta)
+        got = ownership.process_plan(plan, None, None)
+        self.assertTrue(got)
+        self.assertEqual([], got.changes)
+        self.assertEqual(meta, got.meta)
+
+        # some changes filtered out, the rebuilt plan keeps the meta
+        owned = ownership.process_source_zone(zone.copy(), None)
+        plan = PlannableProvider('helper').plan(owned)
+        plan.changes.append(Delete(record))
+        plan.meta = meta
+        got = ownership.process_plan(plan, None, None)
+        self.assertIsNot(plan, got)
+        self.assertEqual(len(records) * 2, len(got.changes))
+        self.assertEqual(meta, got.meta)
+
     def test_should_replace(self):
         ownership = OwnershipProcessor('ownership')
         self.assertFalse(ownership.should_replace)
