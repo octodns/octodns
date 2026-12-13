@@ -3,6 +3,7 @@
 #
 
 import warnings
+from copy import deepcopy
 from os import environ, listdir, remove
 from os.path import dirname, isfile, join
 from unittest import TestCase
@@ -3500,6 +3501,25 @@ zones:
                 'mixed.tests.', manager.config['zones']['mixed.tests.']
             )
         mock.assert_called_once_with('mixed.tests.', targets, {'enabled': True})
+
+    def test_dnssec_targets_not_shared(self):
+        manager = Manager(get_config_filename('dnssec-targets.yaml'))
+        before = deepcopy(manager.config['zones']['scoped.tests.']['dnssec'])
+        self.assertEqual({'enabled': True, 'targets': ['signer']}, before)
+
+        zone = manager.get_zone('scoped.tests.')
+        self.assertEqual(before, zone.dnssec)
+        copy = zone.copy()
+        # changing a copy's targets leaves the source zone and the config
+        # alone
+        copy.dnssec['targets'].append('signer2')
+        self.assertEqual(before, zone.dnssec)
+        # as does changing the zone get_zone returned
+        zone.dnssec['targets'].append('plain')
+        self.assertEqual(
+            before, manager.config['zones']['scoped.tests.']['dnssec']
+        )
+        self.assertEqual(before, manager.get_zone('scoped.tests.').dnssec)
 
     def test_sync_dnssec_targets(self):
         manager = self._dnssec_targets_manager()
