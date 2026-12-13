@@ -1529,28 +1529,37 @@ class Manager(object):
         )
         return ds
 
-    def _dnssec_ds_publisher(self, plans, zone_name):
+    def _dnssec_ds_change(self, plans, zone_name):
         '''
-        Find a plan in the batch that creates or updates DS records for a
-        zone, i.e. publishes them in its parent.
+        Find a plan in the batch that changes a zone's DS records in its
+        parent, either publishing them (a create or update) or removing them
+        (a delete).
+
+        A plan that publishes DS records is preferred over one that removes
+        them.
 
         :param plans: The (target, plan) pairs being synced.
         :type plans: list[tuple]
         :param zone_name: The child zone's (IDNA encoded) name.
         :type zone_name: str
 
-        :return: The (target, plan) pair of the first plan that publishes DS
-                 records for the zone, None if there isn't one.
+        :return: The (target, plan, publishes) of the first plan that
+                 publishes DS records for the zone, ``publishes`` True, or
+                 failing that of the first plan that removes them,
+                 ``publishes`` False, None if there isn't one.
         :rtype: tuple or None
         '''
+        remover = None
         for target, plan in plans:
             for change in plan.changes:
-                if not isinstance(change, (Create, Update)):
+                record = change.record
+                if record._type != 'DS' or record.fqdn != zone_name:
                     continue
-                record = change.new
-                if record._type == 'DS' and record.fqdn == zone_name:
-                    return target, plan
-        return None
+                if isinstance(change, (Create, Update)):
+                    return target, plan, True
+                if remover is None:
+                    remover = (target, plan, False)
+        return remover
 
     def _dnssec_check_disables(self, plans, force_dnssec_disable=False):
         '''
@@ -1561,12 +1570,21 @@ class Manager(object):
         zone bogus to validating resolvers. Only plans whose
         ``meta['dnssec']['operations']`` include
         :attr:`BaseProvider.DNSSEC_OP_STOP_SIGNING` are checked, enabling and
-        DS withdrawal requests never are. For each zone that stops signing:
+        DS withdrawal requests never are. For each zone that stops signing,
+        before any plan applies:
 
         - Any plan in the batch that creates or updates the zone's DS records
-          is refused, before any plan applies.
-        - One live DS lookup is made, shared across the zone's targets. A
-          failed lookup, or one that finds DS records, is refused.
+          is refused.
+        - Any plan in the batch that deletes the zone's DS records is
+          refused. Child zones' plans apply before their parents', so
+          signing would stop before the DS is removed, and without waiting
+          for its TTL to expire. The DS removal has to be synced first and
+          signing disabled in a later sync.
+        - A plan whose observed state reports ``parent_ds_seen`` True, the
+          provider's own view that the parent publishes a DS for the zone,
+          is refused, without a DNS query.
+        - Otherwise one live DS lookup is made, shared across the zone's
+          targets. A failed lookup, or one that finds DS records, is refused.
 
         These are safety checks with a limited view. A negative lookup is one
         resolver's view of the parent, it doesn't prove the DS records have
@@ -1575,18 +1593,19 @@ class Manager(object):
 
         :param plans: The (target, plan) pairs being synced.
         :type plans: list[tuple]
-        :param force_dnssec_disable: Skip these checks, both the same-sync DS
-                                     check and the DS lookup, logging a
+        :param force_dnssec_disable: Skip all of these checks, logging a
                                      warning for each plan that stops
                                      signing.
         :type force_dnssec_disable: bool
 
         :raises DnssecDisableUnsafe: When a zone that stops signing has its
-                                     DS records published in the same sync,
-                                     or the lookup finds, or fails to rule
-                                     out, DS records at its parent.
+                                     DS records published or removed in the
+                                     same sync, a provider reports DS
+                                     records at its parent, or the lookup
+                                     finds, or fails to rule out, DS records
+                                     there.
         '''
-        checked = set()
+        stopping = []
         for target, plan in plans:
             meta = plan.meta
             if not isinstance(meta, dict):
@@ -1601,29 +1620,46 @@ class Manager(object):
             ):
                 continue
 
-            zone_name = plan.desired.name
-            decoded_zone_name = idna_decode(zone_name)
             if force_dnssec_disable:
                 self.log.warning(
                     '_dnssec_check_disables: zone=%s, target=%s, stopping DNSSEC signing without the DS safety checks, force_dnssec_disable is set',
-                    decoded_zone_name,
+                    plan.desired.decoded_name,
                     target.id,
                 )
                 continue
+            state = dnssec.get('state')
+            parent_ds_seen = (
+                isinstance(state, dict) and state.get('parent_ds_seen') is True
+            )
+            stopping.append((target, plan, parent_ds_seen))
 
+        checked = set()
+        for _, plan, _ in stopping:
+            zone_name = plan.desired.name
             if zone_name in checked:
                 # already checked and found safe, an unsafe result would
                 # have raised
                 continue
             checked.add(zone_name)
+            decoded_zone_name = idna_decode(zone_name)
 
-            publisher = self._dnssec_ds_publisher(plans, zone_name)
-            if publisher:
-                ds_target, ds_plan = publisher
-                raise DnssecDisableUnsafe(
-                    decoded_zone_name,
-                    publisher=(ds_target.id, ds_plan.desired.decoded_name),
-                )
+            ds_change = self._dnssec_ds_change(plans, zone_name)
+            if ds_change:
+                ds_target, ds_plan, publishes = ds_change
+                changer = (ds_target.id, ds_plan.desired.decoded_name)
+                if publishes:
+                    raise DnssecDisableUnsafe(
+                        decoded_zone_name, publisher=changer
+                    )
+                raise DnssecDisableUnsafe(decoded_zone_name, remover=changer)
+
+            # the providers' own view, checked across all of the zone's
+            # targets before making the live query
+            for target, other, parent_ds_seen in stopping:
+                if other.desired.name == zone_name and parent_ds_seen:
+                    raise DnssecDisableUnsafe(
+                        decoded_zone_name, reporter=target.id
+                    )
 
             try:
                 ds = self._dnssec_parent_ds(zone_name)
@@ -1719,6 +1755,13 @@ class Manager(object):
         target is active. DNSSEC guardrail logic must go through this rather
         than assuming configured targets are active.
 
+        A target left out of `dnssec.targets` is excluded from the guardrail
+        checks and isn't checked at all, whether it signs or not. It must not
+        serve the zone's delegation, i.e. be one of the nameservers the
+        parent's NS records point at, while a DS is published for the zone,
+        or validating resolvers that reach it will treat the zone as bogus.
+        octoDNS can't verify this, it's up to the operator.
+
         :param zone_name: The zone's name.
         :param targets: The zone's configured target provider objects.
         :param dnssec: The zone's validated `dnssec` mapping.
@@ -1739,7 +1782,9 @@ class Manager(object):
         must sign. Two targets signing with unrelated keys fail validation as
         well, and multi-signer configuration isn't supported yet, so at most
         one active target may sign. See :meth:`_dnssec_active_targets` for
-        which targets are active.
+        which targets are active. Targets left out of `dnssec.targets` aren't
+        checked at all, they must not serve the zone's delegation while a DS
+        is published, which octoDNS can't verify.
 
         Whenever the zone's resolved `dnssec.enabled` is set, True or False,
         every configured target, active or not, must be a known provider. An
