@@ -59,6 +59,8 @@ def publish_blocker(state, key, ds):
         return 'don\'t publish, DS withdrawal requested'
     if key['state'] == 'retired':
         return 'don\'t publish, the key is retired'
+    if key['state'] == 'unpublished':
+        return 'don\'t publish, the key isn\'t in the zone\'s DNSKEY set'
     if ds.digest_type == 1:
         return 'don\'t publish, SHA-1 must not be used for a DS'
     if key['state'] == 'published':
