@@ -102,11 +102,21 @@ class TestCmdDnssec(TestCase):
             ),
             (
                 _state(),
+                {'state': 'unpublished'},
+                'don\'t publish, the key isn\'t in the zone\'s DNSKEY set',
+            ),
+            (
+                _state(),
                 {'state': 'published'},
                 'the key isn\'t active, only publish to pre-publish a '
                 'rollover',
             ),
             # the first reason wins
+            (
+                _state(ds_withdrawal_requested=True),
+                {'state': 'unpublished'},
+                'don\'t publish, DS withdrawal requested',
+            ),
             (
                 _state(signing=False, in_progress=True),
                 {'state': 'retired'},
@@ -130,6 +140,11 @@ class TestCmdDnssec(TestCase):
                 _state(),
                 {'state': 'retired'},
                 'don\'t publish, the key is retired',
+            ),
+            (
+                _state(),
+                {'state': 'unpublished'},
+                'don\'t publish, the key isn\'t in the zone\'s DNSKEY set',
             ),
             (
                 _state(in_progress=True),
@@ -233,6 +248,20 @@ Publish a DS record at the parent only when its target is signing the zone, its 
         self.assertIn(
             f'      DNSKEY 256 3 13 {KEY}\n'
             f'      signed.tests. IN DS {zsk_ds.to_rdata_text()} ; at parent\n',
+            text,
+        )
+
+        # a key that isn't in the zone's DNSKEY set
+        details = self._details([])
+        keys = details['signed.tests.']['targets']['signer']['keys']
+        keys[0]['state'] = 'unpublished'
+        text = to_text(details, True)
+        self.assertIn(
+            'Key ksk, key tag 55648, algorithm 13, state unpublished\n', text
+        )
+        self.assertIn(
+            f'signed.tests. IN DS {SHA256.to_rdata_text()} ; not published at '
+            'parent; don\'t publish, the key isn\'t in the zone\'s DNSKEY set\n',
             text,
         )
 

@@ -95,9 +95,11 @@ class BaseProvider(BaseSource):
     # active is in the zone's DNSKEY RRset and used for signing, published is
     # in the RRset but not (yet) used for signing, e.g. pre-published or
     # standby, retired is no longer used for signing and on its way out,
-    # whether or not it's still in the RRset. None means unknown.
+    # whether or not it's still in the RRset, unpublished is held by the
+    # provider but not in the RRset, whether or not it's used for signing.
+    # None means the provider can't tell.
     DNSSEC_KEY_ROLES = ('ksk', 'zsk', 'csk')
-    DNSSEC_KEY_STATES = ('active', 'published', 'retired')
+    DNSSEC_KEY_STATES = ('active', 'published', 'retired', 'unpublished')
 
     def __init__(
         self,
@@ -657,6 +659,12 @@ class BaseProvider(BaseSource):
             signing, e.g. pre-published for a rollover or a standby key.
           - ``retired``: No longer used for signing and on its way out,
             whether or not it's still in the DNSKEY RRset.
+          - ``unpublished``: Held by the provider but not in the zone's
+            DNSKEY RRset, whether or not it's used for signing.
+
+          None is only for a key whose state the provider can't tell. A key
+          the provider knows isn't in the zone's DNSKEY RRset must be
+          ``unpublished``, not None, or its DS will be logged for publishing.
 
         At least one of ``dnskey`` and ``ds`` is required. Supply ``dnskey``
         whenever the provider's API has it, :meth:`dnssec_keys` computes the
@@ -688,7 +696,8 @@ class BaseProvider(BaseSource):
         The DS to publish at the parent is that of an ``active``, or
         unknown-state, DS-eligible key. A ``published`` key's DS is only
         wanted when deliberately pre-publishing it for a rollover, and a
-        ``retired`` key's DS must not be published.
+        ``retired`` or ``unpublished`` key's DS must not be published: a DS
+        that refers to no key in the DNSKEY RRset can't validate it.
 
         :param zone: The zone to report keys for.
         :type zone: octodns.zone.Zone
@@ -725,8 +734,8 @@ class BaseProvider(BaseSource):
           it didn't supply one: ``ksk`` if the key is DS-eligible (see
           :attr:`octodns.record.dnskey.DnskeyValue.ds_eligible`) and ``zsk``
           otherwise, ``ksk`` for a key without a ``dnskey``.
-        - **state**: ``active``, ``published``, ``retired``, or None if
-          unknown, see :meth:`_dnssec_keys`.
+        - **state**: ``active``, ``published``, ``retired``, ``unpublished``,
+          or None if the provider can't tell, see :meth:`_dnssec_keys`.
         - **ds**: A list of :class:`octodns.record.ds.DsValue`. With a
           ``dnskey``, one SHA-256 DS computed from it for a DS-eligible key,
           i.e. a zone key with the SEP flag set that isn't revoked, empty for
@@ -859,8 +868,8 @@ class BaseProvider(BaseSource):
         Intended to be called by providers from :meth:`_apply` after carrying
         out :attr:`DNSSEC_OP_ENABLE`. Logs one INFO line per DS record from
         :meth:`dnssec_keys` of a key that's ``active`` or in an unknown state,
-        as DS RDATA presentation text. ``published`` and ``retired`` keys are
-        skipped, see :meth:`_dnssec_keys`. SHA-1 (digest type 1) DS records,
+        as DS RDATA presentation text. ``published``, ``retired`` and
+        ``unpublished`` keys are skipped, see :meth:`_dnssec_keys`. SHA-1 (digest type 1) DS records,
         only possible for keys reported only by their DS, are skipped too,
         RFC 8624 section 3.3 says they must not be used for delegation. A key
         with nothing but SHA-1 DS records gets a warning instead. When there

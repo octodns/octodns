@@ -1230,7 +1230,8 @@ class TestBaseProvider(TestCase):
     def test_dnssec_key_constants(self):
         self.assertEqual(('ksk', 'zsk', 'csk'), BaseProvider.DNSSEC_KEY_ROLES)
         self.assertEqual(
-            ('active', 'published', 'retired'), BaseProvider.DNSSEC_KEY_STATES
+            ('active', 'published', 'retired', 'unpublished'),
+            BaseProvider.DNSSEC_KEY_STATES,
         )
 
     def test_dnssec_keys(self):
@@ -1754,16 +1755,20 @@ class TestBaseProvider(TestCase):
             logs.output,
         )
 
-        # only active and unknown-state keys' DS are logged, published and
-        # retired keys' aren't
+        # only active and unknown-state keys' DS are logged, published,
+        # retired and unpublished keys' aren't
         other = self._dnssec_key(
             257, 'AQOeiiR0GOMYkDshWoSKz9XzfwJr1AYtsmx3TGkJaNXVbfi/2pHm822a'
+        )
+        unpublished = self._dnssec_key(
+            257, 'AQOeiiR0GOMYkDshWoSKz9XzfwJr1AYtsmx3TGkJaNXVbfi/2pHm822b'
         )
         for state in ('active', None):
             provider.dnssec_keys_data['example.net.'] = [
                 {'dnskey': self._dnssec_key(257), 'state': state},
                 {'dnskey': other, 'state': 'published'},
                 {'dnskey': self._dnssec_key(385), 'state': 'retired'},
+                {'dnskey': unpublished, 'state': 'unpublished'},
             ]
             with self.assertLogs('DnssecProvider', level='INFO') as logs:
                 self.assertEqual([ds], provider._dnssec_log_ds(zone))
@@ -1782,6 +1787,7 @@ class TestBaseProvider(TestCase):
                 {'ds': [self.DNSSEC_KSK_DS], 'state': state},
                 {'ds': [f'1 13 2 {"ab" * 32}'], 'state': 'published'},
                 {'ds': [f'2 13 2 {"ab" * 32}'], 'state': 'retired'},
+                {'ds': [f'3 13 2 {"ab" * 32}'], 'state': 'unpublished'},
             ]
             with self.assertLogs('DnssecProvider', level='INFO') as logs:
                 self.assertEqual([ds], provider._dnssec_log_ds(zone))
@@ -1837,7 +1843,7 @@ class TestBaseProvider(TestCase):
         )
 
         # nothing left after skipping them is the same as no keys yet
-        for state in ('published', 'retired'):
+        for state in ('published', 'retired', 'unpublished'):
             provider.dnssec_keys_data['example.net.'] = [
                 {'dnskey': self._dnssec_key(257), 'state': state}
             ]
