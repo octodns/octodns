@@ -666,7 +666,15 @@ class BaseProvider(BaseSource):
         A key reported with only ``ds`` can't be checked for the zone key,
         SEP and revoke flags, so its DS is taken as one to publish. Leave out
         such keys when they shouldn't be referenced by a DS at the parent,
-        e.g. a ZSK or a revoked key.
+        e.g. a revoked key. ``role`` is the only other signal core has for
+        such a key, so one with ``role`` ``zsk`` is rejected, a DS doesn't
+        refer to a ZSK.
+
+        Each provider DS's digest must suit its digest type, see
+        :func:`octodns.record.dnskey.parse_ds`. SHA-1 (digest type 1) DS
+        records are accepted, but :meth:`_dnssec_log_ds` doesn't log them for
+        publishing, RFC 8624 section 3.3 says they must not be used for
+        delegation.
 
         No other keys are allowed. In particular providers don't supply key
         tags, :meth:`dnssec_keys` takes them from the DNSKEY or DS.
@@ -784,6 +792,10 @@ class BaseProvider(BaseSource):
             if state is not None and state not in self.DNSSEC_KEY_STATES:
                 raise ProviderException(f'{prefix}, invalid state "{state}"')
             if dnskey is None:
+                if role == 'zsk':
+                    raise ProviderException(
+                        f"{prefix}, a key reported only by its ds can't have role zsk, a DS doesn't refer to a ZSK"
+                    )
                 # DS only, all we know about the key comes from its DS
                 # records, which must agree on what they refer to
                 if len({(ds.key_tag, ds.algorithm) for ds in provider_ds}) != 1:
@@ -845,8 +857,12 @@ class BaseProvider(BaseSource):
         out :attr:`DNSSEC_OP_ENABLE`. Logs one INFO line per DS record from
         :meth:`dnssec_keys` of a key that's ``active`` or in an unknown state,
         as DS RDATA presentation text. ``published`` and ``retired`` keys are
-        skipped, see :meth:`_dnssec_keys`. When there are no such DS records
-        yet, e.g. the provider is still generating keys, it logs that instead.
+        skipped, see :meth:`_dnssec_keys`. SHA-1 (digest type 1) DS records,
+        only possible for keys reported only by their DS, are skipped too,
+        RFC 8624 section 3.3 says they must not be used for delegation. A key
+        with nothing but SHA-1 DS records gets a warning instead. When there
+        are no DS records to publish and no such warning, e.g. the provider
+        is still generating keys, it logs that instead.
 
         This is best effort and never raises. If looking up the keys fails a
         warning is logged and nothing else happens, the apply has already
@@ -868,13 +884,22 @@ class BaseProvider(BaseSource):
                 e,
             )
             return []
-        dss = [
-            ds
-            for key in keys
-            if key['state'] in ('active', None)
-            for ds in key['ds']
-        ]
-        if not dss:
+        dss = []
+        sha1_only = False
+        for key in keys:
+            if key['state'] not in ('active', None) or not key['ds']:
+                continue
+            key_dss = [ds for ds in key['ds'] if ds.digest_type != 1]
+            if not key_dss:
+                sha1_only = True
+                self.log.warning(
+                    "%s only reports a SHA-1 DS for %s key %d, which shouldn't be published",
+                    self.id,
+                    zone.decoded_name,
+                    key['key_tag'],
+                )
+            dss.extend(key_dss)
+        if not dss and not sha1_only:
             self.log.info(
                 'DNSSEC keys for %s are not available yet, its DS records can be retrieved later',
                 zone.decoded_name,
