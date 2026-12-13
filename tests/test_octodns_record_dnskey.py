@@ -377,6 +377,8 @@ class TestDnskeyValue(TestCase):
             ),
         )
 
+        self.assertEqual([1, 2, 4], sorted(DnskeyValue.MATCH_DS_DIGEST_TYPES))
+
         # digest types that can't be computed can't be verified, whatever the
         # rest says
         for digest_type in (0, 3, 5, 6, 255):
