@@ -340,7 +340,7 @@ a DS line explains it:
   A DS that the parent publishes for this key, but that octoDNS didn't
   compute, for example one with a different digest type.
 
-``don't publish, the target isn't signing``, ``don't publish, the target's signing state is unknown``, ``don't publish yet, a DNSSEC operation is in progress``, ``don't publish, DS withdrawal requested``, ``don't publish, the key is retired``, ``don't publish, SHA-1 must not be used for a DS``
+``don't publish, the target isn't signing``, ``don't publish, the target's signing state is unknown``, ``don't publish yet, a DNSSEC operation is in progress``, ``don't publish, DS withdrawal requested``, ``don't publish, the key is retired``, ``don't publish, the key isn't in the zone's DNSKEY set``, ``don't publish, SHA-1 must not be used for a DS``
   Don't publish this DS at the parent now. Only the first reason that applies
   is shown, the target's state first, then the key's, then the DS's digest
   type. RFC 8624 says SHA-1 (digest type 1) must not be used for a DS, and
@@ -438,7 +438,8 @@ Disabling DNSSEC
    your zone stops resolving for its users.
 
 #. Remove the zone's DS records at the parent, usually through your
-   registrar.
+   registrar. If octoDNS manages the parent zone, remove the DS there and sync
+   that change on its own, before you disable signing in a later sync.
 
 #. Confirm they're gone at the parent and wait at least the DS record's TTL.
 
@@ -462,11 +463,18 @@ Safety checks before stopping signing
 .....................................
 
 Before any plan applies, octoDNS checks each zone that has a planned
-``stop_signing`` operation. It refuses the whole sync if either of these is
+``stop_signing`` operation. It refuses the whole sync if any of these is
 true:
 
 - Another plan in the same sync creates or updates the zone's DS record, for
   example in a parent zone that octoDNS also manages.
+- Another plan in the same sync deletes the zone's DS record. Child zones'
+  plans apply before their parents', so signing would stop before the DS is
+  removed, without waiting for its TTL to expire. Sync the DS removal first,
+  wait at least the DS record's TTL, then disable signing in a later sync.
+- The provider of a target that stops signing reports a DS at the parent,
+  ``parent_ds_seen`` in the plan's state. octoDNS refuses without making a
+  DNS query.
 - A live DNS query for the zone's DS records finds one, or fails. A failed
   lookup is refused because it can't rule out a DS at the parent.
 
@@ -484,7 +492,7 @@ parent and wait out the TTL. ``enable`` and ``withdraw_ds`` aren't checked.
 ``--force-dnssec-disable``
 ..........................
 
-``octodns-sync --force-dnssec-disable`` skips both checks and logs a warning
+``octodns-sync --force-dnssec-disable`` skips all of these checks and logs a warning
 for each target that stops signing. ``--force`` doesn't skip them.
 
 Use it only when you've confirmed that no DS exists at the parent and the
@@ -619,7 +627,8 @@ Hooks
     zone that doesn't exist yet is ``False``.
   - ``ds_withdrawal_requested``: ``True`` or ``False``. Default ``False``.
   - ``parent_ds_seen``: the provider's own view of whether the parent has a
-    DS, ``True``, ``False``, or ``None``. Default ``None``.
+    DS, ``True``, ``False``, or ``None``. Default ``None``. ``True`` refuses a
+    ``stop_signing``, see `Safety checks before stopping signing`_.
   - ``in_progress``: ``True`` while a DNSSEC operation is running at the
     provider. Default ``False``.
   - ``can_stop_signing``: ``False`` only when the zone is signed, or will be
@@ -652,8 +661,22 @@ Hooks
   - ``role``: ``ksk``, ``zsk``, or ``csk``. Optional; inferred from the flags
     when missing, ``ksk`` for a key without a ``dnskey``. A key without a
     ``dnskey`` can't be ``zsk``.
-  - ``state``: ``active``, ``published``, or ``retired``. Optional; leave it
-    out when the provider can't tell.
+  - ``state``: one of these. Optional; leave it out only when the provider
+    can't tell.
+
+    - ``active``: in the zone's DNSKEY set and used for signing.
+    - ``published``: in the DNSKEY set but not used for signing yet, for
+      example pre-published for a rollover or a standby key.
+    - ``retired``: no longer used for signing and on its way out, whether or
+      not it's still in the DNSKEY set.
+    - ``unpublished``: held by the provider but not in the zone's DNSKEY set,
+      whether or not the provider signs with it. Use this, not a missing
+      state, for a key your API says isn't published.
+
+  The DS to publish at the parent is that of an ``active`` key, or one without
+  a state. A ``published`` key's DS is only for pre-publishing a rollover. A
+  ``retired`` or ``unpublished`` key's DS must not be published, and octoDNS
+  doesn't log it for publishing.
 
   Each key needs a ``dnskey``, a ``ds``, or both. Supply the ``dnskey``
   whenever your API has it: octoDNS computes the key tag and DS from it. If
