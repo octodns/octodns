@@ -331,7 +331,7 @@ class DsValue(EqualityTupleMixin, dict):
         :raises octodns.record.rr.RdataParseError: if ``value`` is invalid
         '''
         try:
-            key_tag, algorithm, digest_type, digest = value.split(' ')
+            key_tag, algorithm, digest_type, digest = value.split(None, 3)
         except ValueError:
             raise RdataParseError()
         try:
@@ -346,6 +346,8 @@ class DsValue(EqualityTupleMixin, dict):
             digest_type = int(digest_type)
         except ValueError:
             pass
+        # whitespace is allowed within the digest, RFC 4034 section 5.3
+        digest = ''.join(digest.split())
         return {
             'key_tag': key_tag,
             'algorithm': algorithm,

@@ -120,9 +120,38 @@ class TestRecordDs(TestCase):
         with self.assertRaises(RdataParseError):
             DsValue.parse_rdata_text('0 1 2')
 
-        # 5th word won't parse
-        with self.assertRaises(RdataParseError):
-            DsValue.parse_rdata_text('0 1 2 key blah')
+        # a 5th word is part of the digest
+        self.assertEqual(
+            {
+                'key_tag': 0,
+                'algorithm': 1,
+                'digest_type': 2,
+                'digest': 'keyblah',
+            },
+            DsValue.parse_rdata_text('0 1 2 key blah'),
+        )
+
+        # whitespace is allowed within the digest, RFC 4034 section 5.3
+        self.assertEqual(
+            {
+                'key_tag': 0,
+                'algorithm': 1,
+                'digest_type': 2,
+                'digest': '99148c81bcdef0',
+            },
+            DsValue.parse_rdata_text('0 1 2 99148c81 bcdef0'),
+        )
+
+        # any run of spaces and tabs separates the fields, RFC 1035 section 5.1
+        self.assertEqual(
+            {
+                'key_tag': 0,
+                'algorithm': 1,
+                'digest_type': 2,
+                'digest': '99148c81bcdef0',
+            },
+            DsValue.parse_rdata_text(' 0  1\t2  99148c81\tbcdef0 '),
+        )
 
         # things ints, will parse
         self.assertEqual(
