@@ -28,6 +28,24 @@ def _ds_list(values):
     return [_ds(ds) for ds in values]
 
 
+def _at_parent(zone, ds):
+    if ds in zone['parent_ds']:
+        return 'published at parent'
+    # The parent may publish the key with a digest type other than the one
+    # shown, those records matched a key so aren't in parent_ds_unmatched
+    others = sorted(
+        parent.digest_type
+        for parent in zone['parent_ds']
+        if parent not in zone['parent_ds_unmatched']
+        and parent.key_tag == ds.key_tag
+        and parent.algorithm == ds.algorithm
+    )
+    if others:
+        others = ', '.join(str(o) for o in others)
+        return f'published at parent with digest type {others}'
+    return 'not published at parent'
+
+
 def to_json(details):
     '''
     Convert :meth:`octodns.manager.Manager.dnssec_details` output to plain
@@ -106,12 +124,7 @@ def to_text(details, check_parent):
                 for ds in key['ds']:
                     line = f'      {zone_name} IN DS {ds.to_rdata_text()}'
                     if parent_ds is not None:
-                        published = ds in parent_ds
-                        line += (
-                            ' ; published at parent'
-                            if published
-                            else ' ; not published at parent'
-                        )
+                        line += f' ; {_at_parent(zone, ds)}'
                     lines.append(line)
 
         unmatched = zone['parent_ds_unmatched']

@@ -1503,7 +1503,7 @@ class Manager(object):
         '''
         decoded_zone_name = idna_decode(zone_name)
         self.log.info(
-            '_dnssec_parent_ds: zone=%s, making a live DNS query for its DS records as a safety check before DNSSEC signing stops',
+            '_dnssec_parent_ds: zone=%s, making a live DNS query for its DS records',
             decoded_zone_name,
         )
         try:

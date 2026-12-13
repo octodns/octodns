@@ -2576,8 +2576,7 @@ zones:
             output = '\n'.join(logs.output)
             self.assertIn(
                 'INFO:Manager:_dnssec_parent_ds: zone=disable.tests., making a '
-                'live DNS query for its DS records as a safety check before '
-                'DNSSEC signing stops',
+                'live DNS query for its DS records',
                 output,
             )
             self.assertIn(
