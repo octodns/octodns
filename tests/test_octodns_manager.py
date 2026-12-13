@@ -9,6 +9,9 @@ from unittest import TestCase
 from unittest.mock import MagicMock, call, patch
 
 import dns.exception
+import dns.rdataclass
+import dns.rdatatype
+import dns.rdtypes.ANY.DS
 import dns.resolver
 from dns.rdata import from_text as Rdata_from_text
 from helpers import (
@@ -3952,6 +3955,59 @@ zones:
             ],
             dynamic['targets']['signer']['keys'],
         )
+
+    @patch('dns.resolver.resolve')
+    def test_dnssec_details_check_parent_unparseable(self, resolve_mock):
+        manager = Manager(get_config_filename('dnssec-details.yaml'))
+        # a digest that doesn't suit its digest type is taken as it is, newer
+        # dnspython versions won't create it, older ones will
+        truncated = DsValue(
+            {
+                'key_tag': 55648,
+                'algorithm': 13,
+                'digest_type': 2,
+                'digest': 'b4c8',
+            }
+        )
+        # an unassigned digest type with an empty digest, dnspython renders
+        # it as "1 13 99 "
+        empty = dns.rdtypes.ANY.DS.DS(
+            dns.rdataclass.IN, dns.rdatatype.DS, 1, 13, 99, b''
+        )
+        self.assertEqual('1 13 99 ', empty.to_text())
+
+        truncated_rdata = MagicMock()
+        truncated_rdata.to_text.return_value = '55648 13 2 b4c8'
+
+        def resolve(zone_name, _type):
+            if zone_name == 'signed.tests.':
+                return [truncated_rdata, empty]
+            elif zone_name == 'dynamic.tests.':
+                return [truncated_rdata]
+            raise dns.resolver.NoAnswer()
+
+        resolve_mock.side_effect = resolve
+
+        # one zone's unparseable DS doesn't lose the others' reports
+        details = manager.dnssec_details(check_parent=True)
+        signed = details['signed.tests.']
+        self.assertEqual(
+            'unparseable DS at the parent: invalid DS "1 13 99 ", expected '
+            'key_tag algorithm digest_type digest',
+            signed['parent_ds_error'],
+        )
+        # as for a failed lookup
+        self.assertIsNone(signed['parent_ds'])
+        self.assertIsNone(signed['parent_ds_unmatched'])
+        self.assertIsNone(signed['parent_ds_unverified'])
+        for key in signed['targets']['signer']['keys']:
+            self.assertIsNone(key['parent_ds'])
+
+        dynamic = details['dynamic.tests.']
+        self.assertIsNone(dynamic['parent_ds_error'])
+        self.assertEqual([truncated], dynamic['parent_ds'])
+        self.assertEqual([truncated], dynamic['parent_ds_unmatched'])
+        self.assertEqual([], details['signed-alias.tests.']['parent_ds'])
 
     @patch('dns.resolver.resolve')
     def test_dnssec_details_check_parent_no_keys(self, resolve_mock):

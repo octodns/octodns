@@ -1847,8 +1847,11 @@ class Manager(object):
         - **parent_ds**: The DS records a live lookup found for the zone at
           its parent, a list of :class:`octodns.record.ds.DsValue`, empty if
           none were found. None when ``check_parent`` is False or the lookup
-          failed.
+          failed. The records are parsed leniently, see
+          :func:`octodns.record.dnskey.parse_ds`.
         - **parent_ds_error**: Why the lookup failed, a str, otherwise None.
+          A DS record in the answer that can't be parsed at all fails the
+          lookup, the message names the record.
         - **parent_ds_unmatched**: The entries of ``parent_ds`` that verifiably
           refer to none of the keys in ``targets``, None when ``parent_ds``
           is.
@@ -1976,7 +1979,13 @@ class Manager(object):
             except dns.exception.DNSException as e:
                 parent_ds_error = str(e)
             else:
-                parent_ds = [parse_ds(ds) for ds in found]
+                # lenient, the parent's records are what they are, only one
+                # that can't be parsed at all fails the lookup
+                try:
+                    parent_ds = [parse_ds(ds, strict=False) for ds in found]
+                except ValueError as e:
+                    parent_ds_error = f'unparseable DS at the parent: {e}'
+            if parent_ds is not None:
                 parent_ds_unmatched = []
                 parent_ds_unverified = []
                 keys = [
