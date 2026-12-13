@@ -1836,7 +1836,11 @@ class Manager(object):
             :meth:`octodns.provider.base.BaseProvider._dnssec_state`, with
             defaults filled in.
           - **keys**: The target's keys, see
-            :meth:`octodns.provider.base.BaseProvider.dnssec_keys`.
+            :meth:`octodns.provider.base.BaseProvider.dnssec_keys`, each with
+            an added **parent_ds**: the entries of the zone's ``parent_ds``
+            that refer to the key, of any digest type
+            :meth:`octodns.record.dnskey.DnskeyValue.matches_ds` can verify,
+            None when the zone's ``parent_ds`` is.
 
           Empty when the zone has no signing targets.
         - **parent_ds**: The DS records a live lookup found for the zone at
@@ -1844,8 +1848,13 @@ class Manager(object):
           none were found. None when ``check_parent`` is False or the lookup
           failed.
         - **parent_ds_error**: Why the lookup failed, a str, otherwise None.
-        - **parent_ds_unmatched**: The entries of ``parent_ds`` that refer to
-          none of the keys in ``targets``, None when ``parent_ds`` is.
+        - **parent_ds_unmatched**: The entries of ``parent_ds`` that verifiably
+          refer to none of the keys in ``targets``, None when ``parent_ds``
+          is.
+        - **parent_ds_unverified**: The entries of ``parent_ds`` with a digest
+          type that can't be verified, see
+          :meth:`octodns.record.dnskey.DnskeyValue.matches_ds`, so they
+          couldn't be checked against any key. None when ``parent_ds`` is.
 
         The lookup is one resolver's view of the parent and may come from its
         cache, see :meth:`_dnssec_parent_ds`.
@@ -1946,12 +1955,18 @@ class Manager(object):
             state = target._dnssec_state(zone)
             target_details[target.id] = {
                 'state': target._dnssec_normalize_state(zone, state),
-                'keys': target.dnssec_keys(zone),
+                # copies, with the parent's DS records that refer to each key
+                # added below
+                'keys': [
+                    {**key, 'parent_ds': None}
+                    for key in target.dnssec_keys(zone)
+                ],
             }
 
         parent_ds = None
         parent_ds_error = None
         parent_ds_unmatched = None
+        parent_ds_unverified = None
         if check_parent:
             try:
                 found = self._dnssec_parent_ds(zone_name)
@@ -1959,19 +1974,26 @@ class Manager(object):
                 parent_ds_error = str(e)
             else:
                 parent_ds = [self._dnssec_ds_from_text(ds) for ds in found]
-                dnskeys = [
-                    key['dnskey']
+                parent_ds_unmatched = []
+                parent_ds_unverified = []
+                keys = [
+                    key
                     for target in target_details.values()
                     for key in target['keys']
                 ]
-                parent_ds_unmatched = [
-                    ds
-                    for ds in parent_ds
-                    if not any(
-                        self._dnssec_ds_matches(zone_name, dnskey, ds)
-                        for dnskey in dnskeys
-                    )
-                ]
+                for key in keys:
+                    key['parent_ds'] = []
+                for ds in parent_ds:
+                    if ds.digest_type not in DnskeyValue.MATCH_DS_DIGEST_TYPES:
+                        parent_ds_unverified.append(ds)
+                        continue
+                    matched = False
+                    for key in keys:
+                        if key['dnskey'].matches_ds(zone_name, ds):
+                            key['parent_ds'].append(ds)
+                            matched = True
+                    if not matched:
+                        parent_ds_unmatched.append(ds)
 
         return {
             'enabled': dnssec.get('enabled'),
@@ -1979,6 +2001,7 @@ class Manager(object):
             'parent_ds': parent_ds,
             'parent_ds_error': parent_ds_error,
             'parent_ds_unmatched': parent_ds_unmatched,
+            'parent_ds_unverified': parent_ds_unverified,
         }
 
     def _dnssec_ds_from_text(self, text):
@@ -2000,23 +2023,6 @@ class Manager(object):
                 'digest_type': digest_type,
                 'digest': ''.join(digest.split()),
             }
-        )
-
-    def _dnssec_ds_matches(self, zone_name, dnskey, ds):
-        '''
-        Check whether a DS record refers to a key, for any digest type
-        :meth:`octodns.record.dnskey.DnskeyValue.ds` can compute.
-
-        :param zone_name: The zone's (IDNA encoded) name.
-        :param dnskey: The key.
-        :type dnskey: octodns.record.dnskey.DnskeyValue
-        :param ds: The DS record.
-        :type ds: octodns.record.ds.DsValue
-        :rtype: bool
-        '''
-        return (
-            ds.digest_type in DnskeyValue.DS_DIGEST_TYPES
-            and dnskey.ds(zone_name, ds.digest_type) == ds
         )
 
     def get_zone(self, zone_name):
