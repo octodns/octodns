@@ -2,6 +2,8 @@
 #
 #
 
+import sys
+from subprocess import run
 from unittest import TestCase
 
 from octodns.record import Record
@@ -252,6 +254,26 @@ class TestDnskeyValue(TestCase):
             key = _key(flags, 13, RFC6605_P256)
             self.assertEqual(sep, key.sep, flags)
             self.assertEqual(eligible, key.ds_eligible, flags)
+
+    def test_no_dnssec_import(self):
+        # dns.dnssec loads the optional cryptography package when it's
+        # installed, and its deprecation warnings fail anything that treats
+        # warnings as errors. The provider base class imports this module, so
+        # it has to stay out of everything loaded with it. Checked in a
+        # fresh interpreter since other tests may have loaded it already.
+        code = (
+            'import sys; import octodns.provider.base; '
+            'loaded = [m for m in ("dns.dnssec", "cryptography") '
+            'if m in sys.modules]; '
+            'sys.exit(", ".join(loaded) or 0)'
+        )
+        got = run(
+            [sys.executable, '-W', 'error', '-c', code],
+            capture_output=True,
+            text=True,
+        )
+        self.assertEqual('', got.stderr)
+        self.assertEqual(0, got.returncode)
 
     def test_key_tag(self):
         self.assertEqual(20326, _key(257, 8, ROOT_KSK_2017).key_tag)
