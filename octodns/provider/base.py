@@ -431,7 +431,10 @@ class BaseProvider(BaseSource):
           (default: False)
         - **parent_ds_seen**: The provider's own view of whether the parent
           publishes DS records for the zone, True, False, or None if it
-          doesn't know (default: None)
+          doesn't know (default: None). While it's True the default
+          :meth:`_dnssec_operations` holds a disable before it stops signing,
+          logging a warning each sync, so only report True from data the
+          provider trusts.
         - **in_progress**: True if a DNSSEC operation is still running at the
           provider (default: False)
         - **can_stop_signing**: False for providers that always sign the zone
@@ -519,6 +522,11 @@ class BaseProvider(BaseSource):
           supports DS withdrawal and hasn't requested it yet, and
           :attr:`DNSSEC_OP_STOP_SIGNING` after that. The two are never
           planned together.
+        - Nothing, with a warning, in place of
+          :attr:`DNSSEC_OP_STOP_SIGNING` while ``parent_ds_seen`` is True.
+          Signing stops in a later sync, once the provider no longer sees a
+          DS for the zone at its parent. :attr:`DNSSEC_OP_WITHDRAW_DS` is
+          still planned while it's True.
 
         Providers may override this to plan their own sequence.
 
@@ -560,6 +568,14 @@ class BaseProvider(BaseSource):
             and not state['ds_withdrawal_requested']
         ):
             return [self.DNSSEC_OP_WITHDRAW_DS]
+        if state['parent_ds_seen'] is True:
+            # stopping signing while the parent still publishes a DS breaks
+            # resolution, hold until the provider no longer sees it
+            self.log.warning(
+                'Not stopping DNSSEC signing for %s, the provider still sees a DS for the zone at its parent; signing will stop in a later sync once the DS is gone',
+                zone.decoded_name,
+            )
+            return []
         return [self.DNSSEC_OP_STOP_SIGNING]
 
     def _plan_dnssec_meta(self, desired):
