@@ -388,8 +388,8 @@ Exit status
 ``octodns-dnssec`` exits with ``0`` when it prints the report. With
 ``--check-parent``, it prints the report and then exits with ``1`` if any
 zone's parent DS lookup failed. A config error, or a provider error while
-reading state or keys, stops the command with a non-zero status. DS records that don't match, or aren't
-published, don't change the exit status.
+reading state or keys, stops the command with a non-zero status. DS records
+that don't match, or aren't published, don't change the exit status.
 
 Disabling DNSSEC
 ----------------
