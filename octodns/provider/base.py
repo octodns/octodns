@@ -430,10 +430,12 @@ class BaseProvider(BaseSource):
         '''
         Report the observed DNSSEC state of a zone at the provider.
 
-        Only called during planning when the provider has ``SUPPORTS_DNSSEC``
-        set and the zone's ``dnssec.enabled`` is configured, so it costs one
-        extra lookup per zone per plan only when DNSSEC is configured. It
-        isn't called for providers left out of the zone's ``dnssec.targets``.
+        During planning it's only called when the provider has
+        ``SUPPORTS_DNSSEC`` set and the zone's ``dnssec.enabled`` is
+        configured, so it costs one extra lookup per zone per plan only when
+        DNSSEC is configured. It isn't called for providers left out of the
+        zone's ``dnssec.targets``. :meth:`_dnssec_log_ds` also calls it after
+        :attr:`DNSSEC_OP_ENABLE` is applied.
 
         The returned dict holds observed facts only, it must never depend on
         the zone's desired ``dnssec`` config. Supported keys, all but
