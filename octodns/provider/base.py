@@ -675,8 +675,10 @@ class BaseProvider(BaseSource):
         '''
         Report the DNSSEC signing keys the provider holds for a zone.
 
-        Only the provider's own keys are reported, not DNSKEYs imported from
-        other signers. Use :meth:`dnssec_keys` to get the validated result
+        Only the provider's own keys that it signs with or publishes are
+        reported, not DNSKEYs imported from other signers and not DS records
+        that merely exist at the registry. A zone that isn't signing has no
+        keys to report. Use :meth:`dnssec_keys` to get the validated result
         with key tags and DS records.
 
         Each entry in the returned list is a dict with:
@@ -702,9 +704,13 @@ class BaseProvider(BaseSource):
           - ``unpublished``: Held by the provider but not in the zone's
             DNSKEY RRset, whether or not it's used for signing.
 
-          None is only for a key whose state the provider can't tell. A key
-          the provider knows isn't in the zone's DNSKEY RRset must be
+          Set it whenever the provider's API can tell. None is only for a
+          key whose state the provider can't tell, and leave it out only
+          when every key reported is in the zone's DNSKEY RRset. A key the
+          provider knows isn't in the zone's DNSKEY RRset must be
           ``unpublished``, not None, or its DS will be logged for publishing.
+          When the API only says a key is inactive and can't tell a
+          pre-published key from a leftover one, use ``retired``.
 
         At least one of ``dnskey`` and ``ds`` is required. Supply ``dnskey``
         whenever the provider's API has it, :meth:`dnssec_keys` computes the
@@ -745,7 +751,7 @@ class BaseProvider(BaseSource):
         :type zone: octodns.zone.Zone
 
         :return: One entry per key, empty if the zone has no keys, e.g.
-                 because it isn't signed or signing hasn't finished setting
+                 because it isn't signing or signing hasn't finished setting
                  up.
         :rtype: list[dict]
 
