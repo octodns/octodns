@@ -2,6 +2,7 @@
 #
 #
 
+import re
 from base64 import b64decode, b64encode
 from binascii import Error as BinasciiError
 from hashlib import sha1, sha256, sha384
@@ -15,6 +16,65 @@ from dns.rdtypes.ANY.DNSKEY import DNSKEY
 from ..equality import EqualityTupleMixin
 from .ds import DsValue
 from .rr import RdataParseError
+
+_DS_INT_FIELDS = (('key_tag', 65535), ('algorithm', 255), ('digest_type', 255))
+_HEX_RE = re.compile(r'[0-9a-fA-F]+')
+
+
+def parse_ds(value):
+    '''
+    Parse and validate a DS value describing a DNSSEC key.
+
+    Used for DS records reported by providers, see
+    :meth:`octodns.provider.base.BaseProvider.dnssec_keys`, and found at a
+    zone's parent.
+
+    :param value: A :class:`octodns.record.ds.DsValue`, a dict with
+                  ``key_tag``, ``algorithm``, ``digest_type`` and ``digest``,
+                  or DS RDATA presentation text, e.g. ``2371 13 2 <hex>``.
+                  The digest in text may be split on whitespace, as dnspython
+                  does with long digests, the parts are joined.
+    :type value: octodns.record.ds.DsValue or dict or str
+
+    :return: The DS value, with a lower-case hex digest.
+    :rtype: octodns.record.ds.DsValue
+
+    :raises ValueError: If ``value`` is missing a field or a field is
+                        invalid.
+    '''
+    if isinstance(value, str):
+        parts = value.split(None, 3)
+        if len(parts) != 4:
+            raise ValueError(
+                f'invalid DS "{value}", expected key_tag algorithm digest_type digest'
+            )
+        value = {
+            'key_tag': parts[0],
+            'algorithm': parts[1],
+            'digest_type': parts[2],
+            'digest': ''.join(parts[3].split()),
+        }
+    elif not isinstance(value, dict):
+        raise ValueError('invalid DS, expected a dict or RDATA text')
+    init = {}
+    for field, maximum in _DS_INT_FIELDS:
+        if field not in value:
+            raise ValueError(f'invalid DS, missing {field}')
+        try:
+            init[field] = int(value[field])
+        except (TypeError, ValueError):
+            raise ValueError(f'invalid DS {field} "{value[field]}"') from None
+        if not 0 <= init[field] <= maximum:
+            raise ValueError(
+                f'invalid DS {field} "{init[field]}", must be 0-{maximum}'
+            )
+    if 'digest' not in value:
+        raise ValueError('invalid DS, missing digest')
+    digest = value['digest']
+    if not isinstance(digest, str) or not _HEX_RE.fullmatch(digest):
+        raise ValueError(f'invalid DS digest "{digest}", must be hex')
+    init['digest'] = digest
+    return DsValue(init)
 
 
 class DnskeyValue(EqualityTupleMixin, dict):
