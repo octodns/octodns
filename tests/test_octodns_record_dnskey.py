@@ -191,17 +191,6 @@ class TestDnskeyValue(TestCase):
             value, DnskeyValue(DnskeyValue.from_rdata_text(repr(value)))
         )
 
-        # deprecated aliases
-        with self.assertWarns(DeprecationWarning):
-            self.assertEqual(
-                value,
-                DnskeyValue(
-                    DnskeyValue.parse_rdata_text(f'257 3 13 {RFC6605_P256}')
-                ),
-            )
-        with self.assertWarns(DeprecationWarning):
-            self.assertEqual(f'257 3 13 {RFC6605_P256}', value.rdata_text)
-
     def test_equality(self):
         a = _key(257, 13, RFC6605_P256)
         self.assertEqual(a, _key(257, 13, RFC6605_P256))

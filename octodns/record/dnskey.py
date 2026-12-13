@@ -12,7 +12,6 @@ import dns.rdatatype
 from dns.rdtypes.ANY.DNSKEY import DNSKEY
 
 from ..equality import EqualityTupleMixin
-from .base import _deprecated_parse_rdata_text, _deprecated_rdata_text
 from .ds import DsValue
 from .rr import RdataParseError
 
@@ -197,16 +196,6 @@ class DnskeyValue(EqualityTupleMixin, dict):
                 'digest': ds.digest.hex(),
             }
         )
-
-    @classmethod
-    def parse_rdata_text(cls, value):
-        _deprecated_parse_rdata_text(cls)
-        return cls.from_rdata_text(value)
-
-    @property
-    def rdata_text(self):
-        _deprecated_rdata_text(self)
-        return self.to_rdata_text()
 
     def to_rdata_text(self):
         '''Render this DNSKEY value as one RDATA presentation string.
