@@ -3835,6 +3835,44 @@ zones:
             signer2.dnssec_state['scoped.tests.'],
         )
 
+    def test_dnssec_details_leaves_config(self):
+        manager = Manager(get_config_filename('dnssec-details.yaml'))
+        before = deepcopy(manager.config['zones'])
+        self.assertIn('*dynamic', before)
+        self.assertEqual('dynamic.tests.', before['*dynamic']['glob'])
+        source = manager.providers['in']
+        signer = manager.providers['signer']
+
+        with patch.object(source, 'list_zones') as list_zones_mock:
+            list_zones_mock.return_value = ['dynamic.tests.', 'other.tests.']
+            self.assertIn('dynamic.tests.', manager.dnssec_details())
+            self.assertEqual(before, manager.config['zones'])
+            # the source no longer has the zone, the next report reflects it
+            list_zones_mock.return_value = ['other.tests.']
+            self.assertNotIn('dynamic.tests.', manager.dnssec_details())
+            self.assertEqual(before, manager.config['zones'])
+            with self.assertRaises(ManagerException):
+                manager.dnssec_details(['dynamic.tests.'])
+            self.assertEqual(before, manager.config['zones'])
+            # and when it's back so is the zone
+            list_zones_mock.return_value = ['dynamic.tests.']
+            self.assertIn(
+                'dynamic.tests.', manager.dnssec_details(['dynamic.tests.'])
+            )
+            self.assertEqual(before, manager.config['zones'])
+
+            # an error inside the report leaves it as well, along with the
+            # sub-zone cache
+            sub_zones = manager._configured_sub_zones
+            with patch.object(
+                signer, '_dnssec_state', side_effect=Exception('boom')
+            ):
+                with self.assertRaises(Exception) as ctx:
+                    manager.dnssec_details()
+            self.assertEqual('boom', str(ctx.exception))
+            self.assertEqual(before, manager.config['zones'])
+            self.assertIs(sub_zones, manager._configured_sub_zones)
+
     def test_dnssec_details_named(self):
         manager = Manager(get_config_filename('dnssec-details.yaml'))
 

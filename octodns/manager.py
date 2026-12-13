@@ -4,6 +4,7 @@
 
 from collections import deque
 from concurrent.futures import ThreadPoolExecutor
+from copy import deepcopy
 from fnmatch import filter as fnmatch_filter
 from hashlib import sha256
 from importlib import import_module
@@ -1859,7 +1860,8 @@ class Manager(object):
         This is a read-only reporting call: nothing is planned or applied and
         no source is populated.
 
-        Zones are selected after dynamic zone expansion. With
+        Zones are selected after dynamic zone expansion, done afresh for each
+        call on a copy of the zones config, which is left unchanged. With
         ``eligible_zones`` each named zone is reported, whether or not it
         configures ``dnssec``. Without it every zone whose resolved
         ``dnssec.enabled`` is True is, in name order. Alias zones follow their
@@ -1933,30 +1935,44 @@ class Manager(object):
             check_parent,
         )
 
-        zones = self._preprocess_zones(self.config['zones'])
+        # Expand dynamic zones on a copy, _preprocess_zones rewrites what it's
+        # given and the manager's config must keep its dynamic entries so
+        # later calls see the sources' current zones
+        zones_config = self.config['zones']
+        zones = self._preprocess_zones(deepcopy(zones_config))
 
-        selected = {}
-        if eligible_zones:
-            for name in eligible_zones:
-                config = zones.get(name)
-                if config is None:
-                    raise ManagerException(
-                        f'Requested zone "{name}" not found in config'
-                    )
-                selected[idna_encode(name)] = config
-        else:
-            for name in sorted(zones.keys()):
-                config = zones[name]
-                dnssec = self._zone_dnssec_config(name, config)
-                if dnssec and dnssec.get('enabled') is True:
-                    selected[name] = config
+        # get_zone, its sub-zones, and alias and dnssec lookups read the
+        # manager's config, they see the expanded zones for the duration of
+        # the report, then the config and sub-zone cache are put back
+        configured_sub_zones = self._configured_sub_zones
+        self.config['zones'] = zones
+        self._configured_sub_zones = None
+        try:
+            selected = {}
+            if eligible_zones:
+                for name in eligible_zones:
+                    config = zones.get(name)
+                    if config is None:
+                        raise ManagerException(
+                            f'Requested zone "{name}" not found in config'
+                        )
+                    selected[idna_encode(name)] = config
+            else:
+                for name in sorted(zones.keys()):
+                    config = zones[name]
+                    dnssec = self._zone_dnssec_config(name, config)
+                    if dnssec and dnssec.get('enabled') is True:
+                        selected[name] = config
 
-        details = {}
-        for zone_name, config in selected.items():
-            details[zone_name] = self._dnssec_zone_details(
-                zone_name, config, check_parent
-            )
-        return details
+            details = {}
+            for zone_name, config in selected.items():
+                details[zone_name] = self._dnssec_zone_details(
+                    zone_name, config, check_parent
+                )
+            return details
+        finally:
+            self.config['zones'] = zones_config
+            self._configured_sub_zones = configured_sub_zones
 
     def _dnssec_zone_details(self, zone_name, config, check_parent):
         '''
