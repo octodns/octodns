@@ -10,6 +10,7 @@ from sys import exit, stdout
 from octodns.cmds.args import ArgumentParser
 from octodns.idna import idna_decode
 from octodns.manager import Manager
+from octodns.record.dnskey import DnskeyValue
 
 
 def _yes_no(value):
@@ -41,8 +42,9 @@ def publish_blocker(state, key, ds):
     '''
     The first reason not to publish one of a key's DS records at the parent,
     None when there's none. The target's state comes first, then the key's,
-    then the DS's digest type: SHA-1 must not be used for a DS, see RFC 8624
-    section 3.3.
+    then the DS's digest type: only SHA-256 and SHA-384, see
+    :attr:`octodns.record.dnskey.DnskeyValue.DS_DIGEST_TYPES`, are suitable,
+    e.g. SHA-1 must not be used for a DS, see RFC 8624 section 3.3.
 
     :param state: The target's normalized DNSSEC state.
     :param key: The key's entry.
@@ -63,6 +65,8 @@ def publish_blocker(state, key, ds):
         return 'don\'t publish, the key isn\'t in the zone\'s DNSKEY set'
     if ds.digest_type == 1:
         return 'don\'t publish, SHA-1 must not be used for a DS'
+    if ds.digest_type not in DnskeyValue.DS_DIGEST_TYPES:
+        return f'don\'t publish, digest type {ds.digest_type} isn\'t suitable for a DS'
     if key['state'] == 'published':
         return 'the key isn\'t active, only publish to pre-publish a rollover'
     return None
