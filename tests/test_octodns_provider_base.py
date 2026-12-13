@@ -14,6 +14,8 @@ from octodns.provider import ProviderException, SupportsException
 from octodns.provider.base import BaseProvider
 from octodns.provider.plan import Plan, UnsafePlan
 from octodns.record import Create, Delete, Record, Update
+from octodns.record.dnskey import DnskeyValue
+from octodns.record.ds import DsValue
 from octodns.zone import Zone
 
 
@@ -1122,6 +1124,240 @@ class TestBaseProvider(TestCase):
         zone = Zone('unit.tests.', [], dnssec={'enabled': True})
         with self.assertRaises(ProviderException):
             provider.plan(zone)
+
+    # RFC 6605 section 6.1 example.net. P-256 KSK, key tag 55648, and its DS
+    DNSSEC_KSK = (
+        'GojIhhXUN/u4v54ZQqGSnyhWJwaubCvTmeexv7bR6edb'
+        'krSqQpF64cYbcB7wNcP+e+MAnLr+Wi9xMWyQLc8NAA=='
+    )
+    DNSSEC_KSK_DS = (
+        '55648 13 2 '
+        'b4c8c1fe2e7477127b27115656ad6256f424625bf5c1e2770ce6d6e37df61d17'
+    )
+
+    def _dnssec_key(self, flags, public_key=None):
+        return DnskeyValue(
+            {
+                'flags': flags,
+                'protocol': 3,
+                'algorithm': 13,
+                'public_key': public_key or self.DNSSEC_KSK,
+            }
+        )
+
+    def test_dnssec_keys_base(self):
+        with self.assertRaises(NotImplementedError) as ctx:
+            HelperProvider()._dnssec_keys(Zone('unit.tests.', []))
+        self.assertEqual(
+            'Abstract base class, _dnssec_keys method missing',
+            str(ctx.exception),
+        )
+
+    def test_dnssec_key_constants(self):
+        self.assertEqual(('ksk', 'zsk', 'csk'), BaseProvider.DNSSEC_KEY_ROLES)
+        self.assertEqual(
+            ('active', 'published', 'retired'), BaseProvider.DNSSEC_KEY_STATES
+        )
+
+    def test_dnssec_keys(self):
+        zone = Zone('example.net.', [])
+        ksk = self._dnssec_key(257)
+        zsk = self._dnssec_key(256)
+        ds = DsValue(DsValue.from_rdata_text(self.DNSSEC_KSK_DS))
+        # another ZSK, RFC 6605's P-384 key bytes are fine for this
+        other = self._dnssec_key(
+            256,
+            'xKYaNhWdGOfJ+nPrL8/arkwf2EY3MDJ+SErKivBVSum1'
+            'w/egsXvSADtNJhyem5RCOpgQ6K8X1DRSEkrbYQ+OB+v8'
+            '/uX45NBwY8rp65F6Glur8I/mlVNgF6W/qTI37m40',
+        )
+
+        # no keys
+        provider = DnssecProvider('test')
+        self.assertEqual([], provider.dnssec_keys(zone))
+
+        provider = DnssecProvider(
+            'test',
+            dnssec_keys={
+                'example.net.': [
+                    # rdata text, role from the provider, ZSKs sort last
+                    {'dnskey': f'256 3 13 {self.DNSSEC_KSK}', 'role': 'zsk'},
+                    # dict, role inferred from the flags
+                    {'dnskey': dict(other), 'state': 'published'},
+                    # DnskeyValue, role inferred as ksk from the SEP flag
+                    {'dnskey': ksk, 'state': 'active'},
+                ]
+            },
+        )
+        keys = provider.dnssec_keys(zone)
+        self.assertEqual(
+            [
+                {
+                    'dnskey': ksk,
+                    'key_tag': 55648,
+                    'role': 'ksk',
+                    'state': 'active',
+                    'ds': [ds],
+                },
+                # ZSKs ordered by key tag
+                {
+                    'dnskey': other,
+                    'key_tag': 10769,
+                    'role': 'zsk',
+                    'state': 'published',
+                    'ds': [],
+                },
+                {
+                    'dnskey': zsk,
+                    'key_tag': 55647,
+                    'role': 'zsk',
+                    'state': None,
+                    'ds': [],
+                },
+            ],
+            keys,
+        )
+        for key in keys:
+            self.assertIsInstance(key['dnskey'], DnskeyValue)
+        self.assertIsInstance(keys[0]['ds'][0], DsValue)
+
+        # a provider supplied role is kept, a CSK sorts with KSKs, SEP still
+        # decides the DS
+        provider.dnssec_keys_data['example.net.'] = [
+            {'dnskey': zsk},
+            {'dnskey': ksk, 'role': 'csk', 'state': 'retired'},
+        ]
+        self.assertEqual(
+            [
+                {
+                    'dnskey': ksk,
+                    'key_tag': 55648,
+                    'role': 'csk',
+                    'state': 'retired',
+                    'ds': [ds],
+                },
+                {
+                    'dnskey': zsk,
+                    'key_tag': 55647,
+                    'role': 'zsk',
+                    'state': None,
+                    'ds': [],
+                },
+            ],
+            provider.dnssec_keys(zone),
+        )
+
+    def test_dnssec_keys_invalid(self):
+        zone = Zone('example.net.', [])
+        provider = DnssecProvider('test')
+        dnskey = f'257 3 13 {self.DNSSEC_KSK}'
+        prefix = 'test: invalid DNSSEC key for example.net., '
+        for keys, msg in (
+            (None, 'expected a list'),
+            ({'dnskey': dnskey}, 'expected a list'),
+            ([dnskey], 'expected a dict'),
+            (
+                [{'dnskey': dnskey, 'private_key': 'x', 'key_tag': 1}],
+                'unknown keys: key_tag, private_key',
+            ),
+            ([{'role': 'ksk'}], 'missing dnskey'),
+            ([{'dnskey': '257 3 13'}], 'invalid dnskey: '),
+            ([{'dnskey': '257 3 13 !!!!'}], 'invalid dnskey: '),
+            ([{'dnskey': {'flags': 257}}], 'invalid dnskey: '),
+            ([{'dnskey': 42}], 'invalid dnskey: '),
+            ([{'dnskey': dnskey, 'role': 'KSK'}], 'invalid role "KSK"'),
+            ([{'dnskey': dnskey, 'state': 'gone'}], 'invalid state "gone"'),
+        ):
+            provider.dnssec_keys_data['example.net.'] = keys
+            with self.assertRaises(ProviderException) as ctx:
+                provider.dnssec_keys(zone)
+            self.assertTrue(
+                str(ctx.exception).startswith(f'{prefix}{msg}'),
+                str(ctx.exception),
+            )
+
+    def test_dnssec_log_ds(self):
+        zone = Zone('example.net.', [])
+        ds = DsValue(DsValue.from_rdata_text(self.DNSSEC_KSK_DS))
+
+        # SEP keys are logged, others aren't
+        provider = DnssecProvider(
+            'test',
+            dnssec_keys={
+                'example.net.': [
+                    {'dnskey': self._dnssec_key(256)},
+                    {'dnskey': self._dnssec_key(257)},
+                ]
+            },
+        )
+        with self.assertLogs('DnssecProvider', level='INFO') as logs:
+            self.assertEqual([ds], provider._dnssec_log_ds(zone))
+        self.assertEqual(
+            [
+                'INFO:DnssecProvider:DS for example.net., publish at the '
+                'parent only once test serves the delegation for the zone: '
+                f'{self.DNSSEC_KSK_DS}'
+            ],
+            logs.output,
+        )
+
+        # no keys yet
+        provider = DnssecProvider('test')
+        with self.assertLogs('DnssecProvider', level='INFO') as logs:
+            self.assertEqual([], provider._dnssec_log_ds(zone))
+        self.assertEqual(
+            [
+                'INFO:DnssecProvider:DNSSEC keys for example.net. are not '
+                'available yet, its DS records can be retrieved later'
+            ],
+            logs.output,
+        )
+
+        # lookup failures are logged, never raised
+        provider.dnssec_keys_data['example.net.'] = [{'nope': 1}]
+        with self.assertLogs('DnssecProvider', level='INFO') as logs:
+            self.assertEqual([], provider._dnssec_log_ds(zone))
+        self.assertEqual(
+            [
+                'WARNING:DnssecProvider:unable to get DNSSEC keys for '
+                'example.net., DS records not logged: test: invalid DNSSEC '
+                'key for example.net., unknown keys: nope'
+            ],
+            logs.output,
+        )
+        with self.assertLogs('HelperProvider', level='INFO') as logs:
+            self.assertEqual([], HelperProvider()._dnssec_log_ds(zone))
+        self.assertEqual(
+            [
+                'WARNING:HelperProvider:unable to get DNSSEC keys for '
+                'example.net., DS records not logged: Abstract base class, '
+                '_dnssec_keys method missing'
+            ],
+            logs.output,
+        )
+
+    def test_apply_dnssec_enable_logs_ds(self):
+        provider = DnssecProvider(
+            'test',
+            dnssec_keys={
+                'example.net.': [{'dnskey': f'257 3 13 {self.DNSSEC_KSK}'}]
+            },
+        )
+        zone = Zone('example.net.', [], dnssec={'enabled': True})
+        plan = provider.plan(zone)
+        self.assertEqual(['enable'], plan.meta['dnssec']['operations'])
+        with self.assertLogs('DnssecProvider', level='INFO') as logs:
+            provider.apply(plan)
+        self.assertIn(
+            'INFO:DnssecProvider:DS for example.net., publish at the parent '
+            'only once test serves the delegation for the zone: '
+            f'{self.DNSSEC_KSK_DS}',
+            logs.output,
+        )
+        self.assertEqual(
+            [DsValue(DsValue.from_rdata_text(self.DNSSEC_KSK_DS))],
+            provider.dnssec_logged_ds,
+        )
 
     def _dnssec_ops(self, provider, enabled, **state):
         zone = Zone('unit.tests.', [])

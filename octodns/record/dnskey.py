@@ -1,0 +1,225 @@
+#
+#
+#
+
+from base64 import b64decode, b64encode
+from binascii import Error as BinasciiError
+
+import dns.dnssec
+import dns.name
+import dns.rdataclass
+import dns.rdatatype
+from dns.rdtypes.ANY.DNSKEY import DNSKEY
+
+from ..equality import EqualityTupleMixin
+from .base import _deprecated_parse_rdata_text, _deprecated_rdata_text
+from .ds import DsValue
+from .rr import RdataParseError
+
+
+class DnskeyValue(EqualityTupleMixin, dict):
+    '''
+    A DNSKEY public key, see RFC 4034 section 2.
+
+    Used to describe a provider's DNSSEC signing keys, see
+    :meth:`octodns.provider.base.BaseProvider.dnssec_keys`. This is not a
+    record type: there is no ``DnskeyRecord`` and DNSKEY isn't registered with
+    :class:`octodns.record.base.Record`. A zone's DNSKEY records are published
+    by whatever signs it and must never be managed as records by octoDNS.
+
+    Fields:
+
+    - **flags**: int, 257 for a key with the SEP bit set (typically a KSK or
+      CSK), 256 for a ZSK
+    - **protocol**: int, always 3 in practice
+    - **algorithm**: int, the DNSSEC algorithm number, e.g. 13 for ECDSA P-256
+      with SHA-256
+    - **public_key**: str, base64 encoded public key with any whitespace
+      removed
+
+    :raises ValueError: From the constructor if a field is missing or
+                        invalid.
+    '''
+
+    # https://www.rfc-editor.org/rfc/rfc4034.html#section-2.1.1
+    SEP_FLAG = 0x0001
+
+    # DS digest types ds() can compute, SHA-1 (1) is deliberately not offered,
+    # see RFC 8624 section 3.3
+    DS_DIGEST_TYPES = {2: 'SHA-256', 4: 'SHA-384'}
+
+    _int_fields = (('flags', 65535), ('protocol', 255), ('algorithm', 255))
+
+    @classmethod
+    def from_rdata_text(cls, value):
+        '''Parse one DNSKEY RDATA presentation string into field data.
+
+        The public key may be split on whitespace, as it often is in
+        presentation format, the parts are joined.
+
+        :param str value: DNSKEY RDATA in DNS master-file presentation
+                          format, e.g. ``257 3 13 <base64>``
+        :returns: DNSKEY field mapping
+        :rtype: dict
+        :raises octodns.record.rr.RdataParseError: if ``value`` is invalid
+        '''
+        parts = value.split()
+        if len(parts) < 4:
+            raise RdataParseError()
+        flags, protocol, algorithm = parts[:3]
+        try:
+            flags = int(flags)
+        except ValueError:
+            pass
+        try:
+            protocol = int(protocol)
+        except ValueError:
+            pass
+        try:
+            algorithm = int(algorithm)
+        except ValueError:
+            pass
+        return {
+            'flags': flags,
+            'protocol': protocol,
+            'algorithm': algorithm,
+            'public_key': ''.join(parts[3:]),
+        }
+
+    def __init__(self, value):
+        init = {}
+        for field, maximum in self._int_fields:
+            if field not in value:
+                raise ValueError(f'invalid DNSKEY, missing {field}')
+            try:
+                init[field] = int(value[field])
+            except (TypeError, ValueError):
+                raise ValueError(
+                    f'invalid DNSKEY {field} "{value[field]}"'
+                ) from None
+            if not 0 <= init[field] <= maximum:
+                raise ValueError(
+                    f'invalid DNSKEY {field} "{init[field]}", must be 0-{maximum}'
+                )
+        if 'public_key' not in value:
+            raise ValueError('invalid DNSKEY, missing public_key')
+        public_key = ''.join(str(value['public_key']).split())
+        try:
+            decoded = b64decode(public_key, validate=True)
+        except BinasciiError:
+            raise ValueError(
+                'invalid DNSKEY public_key, not valid base64'
+            ) from None
+        if not decoded:
+            raise ValueError('invalid DNSKEY public_key, empty')
+        # re-encode so equivalent encodings compare equal
+        init['public_key'] = b64encode(decoded).decode('ascii')
+        super().__init__(init)
+
+    @property
+    def flags(self):
+        return self['flags']
+
+    @property
+    def protocol(self):
+        return self['protocol']
+
+    @property
+    def algorithm(self):
+        return self['algorithm']
+
+    @property
+    def public_key(self):
+        return self['public_key']
+
+    @property
+    def sep(self):
+        '''
+        True when the Secure Entry Point flag is set, i.e. the key is meant to
+        be referenced by a DS record at the parent.
+
+        :rtype: bool
+        '''
+        return bool(self.flags & self.SEP_FLAG)
+
+    def _rdata(self):
+        return DNSKEY(
+            dns.rdataclass.IN,
+            dns.rdatatype.DNSKEY,
+            self.flags,
+            self.protocol,
+            self.algorithm,
+            b64decode(self.public_key),
+        )
+
+    @property
+    def key_tag(self):
+        '''
+        The key's tag, see RFC 4034 appendix B.
+
+        :rtype: int
+        '''
+        return dns.dnssec.key_id(self._rdata())
+
+    def ds(self, zone_name, digest_type=2):
+        '''
+        Compute the DS record that refers to this key.
+
+        :param zone_name: The key's owner name, the zone's name, e.g.
+                          ``example.com.``. A name without a trailing dot is
+                          treated as absolute.
+        :type zone_name: str
+        :param digest_type: The DS digest type, 2 (SHA-256) or 4 (SHA-384).
+        :type digest_type: int
+
+        :return: The DS value, with a lower-case hex digest.
+        :rtype: octodns.record.ds.DsValue
+
+        :raises ValueError: If ``digest_type`` isn't supported.
+        '''
+        if digest_type not in self.DS_DIGEST_TYPES:
+            supported = ', '.join(
+                f'{k} ({v})' for k, v in self.DS_DIGEST_TYPES.items()
+            )
+            raise ValueError(
+                f'unsupported DS digest_type "{digest_type}", supported: {supported}'
+            )
+        ds = dns.dnssec.make_ds(
+            dns.name.from_text(zone_name),
+            self._rdata(),
+            dns.dnssec.DSDigest(digest_type),
+        )
+        return DsValue(
+            {
+                'key_tag': ds.key_tag,
+                'algorithm': int(ds.algorithm),
+                'digest_type': int(ds.digest_type),
+                'digest': ds.digest.hex(),
+            }
+        )
+
+    @classmethod
+    def parse_rdata_text(cls, value):
+        _deprecated_parse_rdata_text(cls)
+        return cls.from_rdata_text(value)
+
+    @property
+    def rdata_text(self):
+        _deprecated_rdata_text(self)
+        return self.to_rdata_text()
+
+    def to_rdata_text(self):
+        '''Render this DNSKEY value as one RDATA presentation string.
+
+        :returns: DNSKEY RDATA in DNS master-file presentation format
+        :rtype: str
+        '''
+        return (
+            f'{self.flags} {self.protocol} {self.algorithm} {self.public_key}'
+        )
+
+    def _equality_tuple(self):
+        return (self.flags, self.protocol, self.algorithm, self.public_key)
+
+    def __repr__(self):
+        return self.to_rdata_text()

@@ -3,6 +3,8 @@
 #
 
 from ..deprecation import deprecated
+from ..record.dnskey import DnskeyValue
+from ..record.rr import RdataParseError
 from ..source.base import BaseSource
 from ..zone import Zone
 from . import ProviderException, SupportsException
@@ -41,6 +43,8 @@ class BaseProvider(BaseSource):
       required when ``SUPPORTS_DNSSEC`` is True
     - **_dnssec_operations(zone, state, enabled)**: Choose the DNSSEC operations
       to plan
+    - **_dnssec_keys(zone)**: Report the zone's DNSSEC signing keys held by
+      the provider; required when ``SUPPORTS_DNSSEC`` is True
 
     Example provider configuration::
 
@@ -86,6 +90,10 @@ class BaseProvider(BaseSource):
         'can_stop_signing': True,
         'provider_state': None,
     }
+
+    # Allowed _dnssec_keys role and state values, see _dnssec_keys
+    DNSSEC_KEY_ROLES = ('ksk', 'zsk', 'csk')
+    DNSSEC_KEY_STATES = ('active', 'published', 'retired')
 
     def __init__(
         self,
@@ -595,6 +603,177 @@ class BaseProvider(BaseSource):
                 'operations': operations,
             }
         }
+
+    def _dnssec_keys(self, zone):
+        '''
+        Report the DNSSEC signing keys the provider holds for a zone.
+
+        Only the provider's own keys are reported, not DNSKEYs imported from
+        other signers. Use :meth:`dnssec_keys` to get the validated result
+        with key tags and DS records.
+
+        Each entry in the returned list is a dict with:
+
+        - **dnskey**: The public key, a
+          :class:`octodns.record.dnskey.DnskeyValue`, a dict with ``flags``,
+          ``protocol``, ``algorithm`` and ``public_key``, or DNSKEY RDATA
+          presentation text, e.g. ``257 3 13 <base64>``. Required.
+        - **role**: One of :attr:`DNSSEC_KEY_ROLES`, ``ksk``, ``zsk`` or
+          ``csk``. Optional, inferred from the key's SEP flag when missing.
+        - **state**: One of :attr:`DNSSEC_KEY_STATES`, ``active``,
+          ``published`` or ``retired``. Optional, None means unknown.
+
+        No other keys are allowed. In particular providers don't supply key
+        tags or DS records, :meth:`dnssec_keys` computes both from the
+        DNSKEY.
+
+        :param zone: The zone to report keys for.
+        :type zone: octodns.zone.Zone
+
+        :return: One entry per key, empty if the zone has no keys, e.g.
+                 because it isn't signed or signing hasn't finished setting
+                 up.
+        :rtype: list[dict]
+
+        :raises NotImplementedError: This base class method must be overridden
+                                     by subclasses that set
+                                     ``SUPPORTS_DNSSEC``.
+        '''
+        raise NotImplementedError(
+            'Abstract base class, _dnssec_keys method missing'
+        )
+
+    def dnssec_keys(self, zone):
+        '''
+        Get the DNSSEC signing keys the provider holds for a zone, with their
+        key tags and DS records.
+
+        Calls :meth:`_dnssec_keys` and validates and normalizes the result.
+        Each entry in the returned list is a dict with exactly:
+
+        - **dnskey**: The public key, a
+          :class:`octodns.record.dnskey.DnskeyValue`.
+        - **key_tag**: The key's tag, an int, computed from ``dnskey``.
+        - **role**: ``ksk``, ``zsk`` or ``csk``, the provider's value, or when
+          it didn't supply one ``ksk`` if the key's SEP flag is set and
+          ``zsk`` otherwise.
+        - **state**: ``active``, ``published``, ``retired``, or None if
+          unknown.
+        - **ds**: A list of :class:`octodns.record.ds.DsValue`, one SHA-256
+          DS computed from ``dnskey`` for a key with the SEP flag set, empty
+          for one without.
+
+        KSKs and CSKs come before ZSKs, then keys are ordered by key tag.
+
+        :param zone: The zone to get keys for.
+        :type zone: octodns.zone.Zone
+
+        :return: The normalized keys, see above.
+        :rtype: list[dict]
+
+        :raises ProviderException: If the :meth:`_dnssec_keys` result is
+                                   invalid.
+        '''
+        keys = self._dnssec_keys(zone)
+        prefix = f'{self.id}: invalid DNSSEC key for {zone.decoded_name}'
+        if not isinstance(keys, list):
+            raise ProviderException(f'{prefix}, expected a list')
+        normalized = []
+        for key in keys:
+            if not isinstance(key, dict):
+                raise ProviderException(f'{prefix}, expected a dict')
+            # This is an allow-list on purpose, some provider APIs return
+            # private key material along with the public key and passing it
+            # through would risk it ending up in output or logs
+            unknown = sorted(
+                str(k) for k in set(key) - {'dnskey', 'role', 'state'}
+            )
+            if unknown:
+                raise ProviderException(
+                    f'{prefix}, unknown keys: {", ".join(unknown)}'
+                )
+            if 'dnskey' not in key:
+                raise ProviderException(f'{prefix}, missing dnskey')
+            dnskey = key['dnskey']
+            try:
+                if isinstance(dnskey, str):
+                    dnskey = DnskeyValue.from_rdata_text(dnskey)
+                dnskey = DnskeyValue(dnskey)
+            except (RdataParseError, TypeError, ValueError) as e:
+                raise ProviderException(f'{prefix}, invalid dnskey: {e}') from e
+            role = key.get('role')
+            if role is None:
+                role = 'ksk' if dnskey.sep else 'zsk'
+            elif role not in self.DNSSEC_KEY_ROLES:
+                raise ProviderException(f'{prefix}, invalid role "{role}"')
+            state = key.get('state')
+            if state is not None and state not in self.DNSSEC_KEY_STATES:
+                raise ProviderException(f'{prefix}, invalid state "{state}"')
+            normalized.append(
+                {
+                    'dnskey': dnskey,
+                    'key_tag': dnskey.key_tag,
+                    'role': role,
+                    'state': state,
+                    'ds': [dnskey.ds(zone.name)] if dnskey.sep else [],
+                }
+            )
+        normalized.sort(
+            key=lambda k: (
+                k['role'] == 'zsk',
+                k['key_tag'],
+                k['dnskey'].algorithm,
+                k['dnskey'].public_key,
+            )
+        )
+        return normalized
+
+    def _dnssec_log_ds(self, zone):
+        '''
+        Log the DS records for a zone's DNSSEC keys, for publishing at the
+        parent.
+
+        Intended to be called by providers from :meth:`_apply` after carrying
+        out :attr:`DNSSEC_OP_ENABLE`. Logs one INFO line per DS record from
+        :meth:`dnssec_keys`, as DS RDATA presentation text. When there are no
+        DS records yet, e.g. the provider is still generating keys, it logs
+        that instead.
+
+        This is best effort and never raises. If looking up the keys fails a
+        warning is logged and nothing else happens, the apply has already
+        succeeded.
+
+        :param zone: The zone DNSSEC was enabled for.
+        :type zone: octodns.zone.Zone
+
+        :return: The DS values logged, empty if there were none or the
+                 lookup failed.
+        :rtype: list[octodns.record.ds.DsValue]
+        '''
+        try:
+            keys = self.dnssec_keys(zone)
+        except Exception as e:
+            self.log.warning(
+                'unable to get DNSSEC keys for %s, DS records not logged: %s',
+                zone.decoded_name,
+                e,
+            )
+            return []
+        dss = [ds for key in keys for ds in key['ds']]
+        if not dss:
+            self.log.info(
+                'DNSSEC keys for %s are not available yet, its DS records can be retrieved later',
+                zone.decoded_name,
+            )
+            return []
+        for ds in dss:
+            self.log.info(
+                'DS for %s, publish at the parent only once %s serves the delegation for the zone: %s',
+                zone.decoded_name,
+                self.id,
+                ds.to_rdata_text(),
+            )
+        return dss
 
     def supports_warn_or_except(self, msg, fallback):
         '''
