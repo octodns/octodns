@@ -14,14 +14,17 @@ import dns.rdatatype
 from dns.rdtypes.ANY.DNSKEY import DNSKEY
 
 from ..equality import EqualityTupleMixin
-from .ds import DsValue
+from .ds import DsValue, DsValueRfcValidator
 from .rr import RdataParseError
 
 _DS_INT_FIELDS = (('key_tag', 65535), ('algorithm', 255), ('digest_type', 255))
 _HEX_RE = re.compile(r'[0-9a-fA-F]+')
+# hex digest lengths of the digest types with a fixed length, shared with DS
+# record validation
+_DS_DIGEST_LENGTHS = DsValueRfcValidator._digest_type_lengths
 
 
-def parse_ds(value):
+def parse_ds(value, strict=True):
     '''
     Parse and validate a DS value describing a DNSSEC key.
 
@@ -29,12 +32,21 @@ def parse_ds(value):
     :meth:`octodns.provider.base.BaseProvider.dnssec_keys`, and found at a
     zone's parent.
 
+    In strict mode, the default, the digest must also suit its digest type:
+    digest type 0 is reserved and rejected, SHA-1 (1), SHA-256 (2) and
+    SHA-384 (4) digests must be 40, 64 and 96 hex characters, and any other
+    digest type's digest must have an even number of them. Lenient mode only
+    checks the structure, for DS records observed at a zone's parent, where
+    one odd record shouldn't be rejected.
+
     :param value: A :class:`octodns.record.ds.DsValue`, a dict with
                   ``key_tag``, ``algorithm``, ``digest_type`` and ``digest``,
                   or DS RDATA presentation text, e.g. ``2371 13 2 <hex>``.
                   The digest in text may be split on whitespace, as dnspython
                   does with long digests, the parts are joined.
     :type value: octodns.record.ds.DsValue or dict or str
+    :param strict: Whether to check the digest against its digest type.
+    :type strict: bool
 
     :return: The DS value, with a lower-case hex digest.
     :rtype: octodns.record.ds.DsValue
@@ -73,6 +85,19 @@ def parse_ds(value):
     digest = value['digest']
     if not isinstance(digest, str) or not _HEX_RE.fullmatch(digest):
         raise ValueError(f'invalid DS digest "{digest}", must be hex')
+    if strict:
+        digest_type = init['digest_type']
+        if digest_type == 0:
+            raise ValueError('invalid DS digest_type "0", it\'s reserved')
+        expected = _DS_DIGEST_LENGTHS.get(digest_type)
+        if expected is not None and len(digest) != expected:
+            raise ValueError(
+                f'invalid DS digest "{digest}", must be {expected} hex characters for digest_type {digest_type}'
+            )
+        if len(digest) % 2:
+            raise ValueError(
+                f'invalid DS digest "{digest}", must have an even number of hex characters'
+            )
     init['digest'] = digest
     return DsValue(init)
 

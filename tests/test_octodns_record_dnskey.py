@@ -483,3 +483,63 @@ class TestParseDs(TestCase):
             with self.assertRaises(ValueError) as ctx:
                 parse_ds(value)
             self.assertEqual(f'invalid DS, missing {field}', str(ctx.exception))
+
+    def test_digest_length(self):
+        # each fixed-length digest type, the right length is fine, any other
+        # isn't
+        for digest_type, length in ((1, 40), (2, 64), (4, 96)):
+            digest = 'ab' * (length // 2)
+            self.assertEqual(
+                digest, parse_ds(f'1 13 {digest_type} {digest}').digest
+            )
+            for bad in (digest[:4], digest[:-2], digest + 'ab', digest + 'a'):
+                with self.assertRaises(ValueError) as ctx:
+                    parse_ds(f'1 13 {digest_type} {bad}')
+                self.assertEqual(
+                    f'invalid DS digest "{bad}", must be {length} hex '
+                    f'characters for digest_type {digest_type}',
+                    str(ctx.exception),
+                )
+                # lenient mode only checks the structure
+                self.assertEqual(
+                    bad, parse_ds(f'1 13 {digest_type} {bad}', False).digest
+                )
+        # the truncated DS of a key reported only by its DS
+        with self.assertRaises(ValueError) as ctx:
+            parse_ds('55648 13 2 b4c8')
+        self.assertEqual(
+            'invalid DS digest "b4c8", must be 64 hex characters for '
+            'digest_type 2',
+            str(ctx.exception),
+        )
+
+        # other digest types need an even length
+        for digest_type in (3, 5, 255):
+            self.assertEqual(
+                'abcd', parse_ds(f'1 13 {digest_type} abcd').digest
+            )
+            with self.assertRaises(ValueError) as ctx:
+                parse_ds(
+                    {
+                        'key_tag': 1,
+                        'algorithm': 13,
+                        'digest_type': digest_type,
+                        'digest': 'abc',
+                    }
+                )
+            self.assertEqual(
+                'invalid DS digest "abc", must have an even number of hex '
+                'characters',
+                str(ctx.exception),
+            )
+            self.assertEqual(
+                'abc', parse_ds(f'1 13 {digest_type} abc', strict=False).digest
+            )
+
+        # digest type 0 is reserved
+        with self.assertRaises(ValueError) as ctx:
+            parse_ds(f'1 13 0 {"ab" * 32}')
+        self.assertEqual(
+            'invalid DS digest_type "0", it\'s reserved', str(ctx.exception)
+        )
+        self.assertEqual(0, parse_ds('1 13 0 abc', strict=False).digest_type)

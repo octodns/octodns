@@ -1473,11 +1473,44 @@ class TestBaseProvider(TestCase):
                 [{'key_tag': 1, 'algorithm': 13, 'digest_type': 2}],
                 'invalid ds: invalid DS, missing digest',
             ),
+            # provider DS digests must suit their digest type
+            (
+                ['55648 13 2 b4c8'],
+                'invalid ds: invalid DS digest "b4c8", must be 64 hex '
+                'characters for digest_type 2',
+            ),
+            (
+                [ds, f'55648 13 5 {"ab" * 16}a'],
+                f'invalid ds: invalid DS digest "{"ab" * 16}a", must have an '
+                'even number of hex characters',
+            ),
+            (
+                [f'55648 13 0 {"ab" * 32}'],
+                'invalid ds: invalid DS digest_type "0", it\'s reserved',
+            ),
         ):
             provider.dnssec_keys_data['example.net.'] = [{'ds': value}]
             with self.assertRaises(ProviderException) as ctx:
                 provider.dnssec_keys(zone)
             self.assertEqual(f'{prefix}{msg}', str(ctx.exception))
+        # a DS-only key can't be a ZSK, other roles are fine
+        provider.dnssec_keys_data['example.net.'] = [
+            {'ds': [self.DNSSEC_KSK_DS], 'role': 'zsk'}
+        ]
+        with self.assertRaises(ProviderException) as ctx:
+            provider.dnssec_keys(zone)
+        self.assertEqual(
+            f"{prefix}a key reported only by its ds can't have role zsk, a "
+            "DS doesn't refer to a ZSK",
+            str(ctx.exception),
+        )
+        for role in ('ksk', 'csk'):
+            provider.dnssec_keys_data['example.net.'] = [
+                {'ds': [self.DNSSEC_KSK_DS], 'role': role}
+            ]
+            self.assertEqual(
+                [{**expected, 'role': role}], provider.dnssec_keys(zone)
+            )
         # an invalid ds is invalid alongside a dnskey too
         provider.dnssec_keys_data['example.net.'] = [
             {'dnskey': self._dnssec_key(257), 'ds': []}
@@ -1532,8 +1565,14 @@ class TestBaseProvider(TestCase):
             ({**ds, 'digest': bad_digest}, f'55648 13 2 {bad_digest}'),
             ({**ds, 'key_tag': 55649}, f'55649 13 2 {ds.digest}'),
             ({**ds, 'algorithm': 8}, f'55648 8 2 {ds.digest}'),
-            ({**ds, 'digest_type': 4}, f'55648 13 4 {ds.digest}'),
-            ({**ds, 'digest_type': 1}, f'55648 13 1 {ds.digest}'),
+            (
+                {**ds, 'digest_type': 4, 'digest': ds.digest + '00' * 16},
+                f'55648 13 4 {ds.digest}{"00" * 16}',
+            ),
+            (
+                {**ds, 'digest_type': 1, 'digest': ds.digest[:40]},
+                f'55648 13 1 {ds.digest[:40]}',
+            ),
         ):
             provider.dnssec_keys_data['example.net.'] = [
                 {'dnskey': ksk, 'ds': [ds, value]}
@@ -1614,7 +1653,7 @@ class TestBaseProvider(TestCase):
             dnssec_keys={
                 'example.net.': [
                     {'dnskey': zsk},
-                    {'ds': [ds(1, 13, 'aa')], 'role': 'zsk'},
+                    {'ds': [ds(1, 13, 'aa')], 'role': 'csk'},
                     {'ds': [ds(55648, 13, 'cc')]},
                     {'ds': [ds(55648, 13, 'bb')]},
                     {'dnskey': ksk},
@@ -1626,6 +1665,7 @@ class TestBaseProvider(TestCase):
         self.assertEqual(
             [
                 # KSKs and CSKs first, by key tag, then algorithm
+                entry(None, 1, 13, 'csk', [ds(1, 13, 'aa')]),
                 entry(None, 55648, 8, 'ksk', [ds(55648, 8, 'dd')]),
                 # keys with a DNSKEY before DS-only ones
                 entry(ksk, 55648, 13, 'ksk', [ksk.ds('example.net.')]),
@@ -1634,7 +1674,6 @@ class TestBaseProvider(TestCase):
                 entry(None, 55648, 13, 'ksk', [ds(55648, 13, 'cc')]),
                 entry(None, 60000, 13, 'csk', [ds(60000, 13, 'ee')]),
                 # ZSKs last
-                entry(None, 1, 13, 'zsk', [ds(1, 13, 'aa')]),
                 entry(zsk, 55647, 13, 'zsk', []),
             ],
             provider.dnssec_keys(zone),
@@ -1741,8 +1780,8 @@ class TestBaseProvider(TestCase):
         for state in ('active', None):
             provider.dnssec_keys_data['example.net.'] = [
                 {'ds': [self.DNSSEC_KSK_DS], 'state': state},
-                {'ds': ['1 13 2 abcd'], 'state': 'published'},
-                {'ds': ['2 13 2 abcd'], 'state': 'retired'},
+                {'ds': [f'1 13 2 {"ab" * 32}'], 'state': 'published'},
+                {'ds': [f'2 13 2 {"ab" * 32}'], 'state': 'retired'},
             ]
             with self.assertLogs('DnssecProvider', level='INFO') as logs:
                 self.assertEqual([ds], provider._dnssec_log_ds(zone))
@@ -1754,6 +1793,48 @@ class TestBaseProvider(TestCase):
                 ],
                 logs.output,
             )
+
+        # a DS-only key's SHA-1 DS isn't logged, a key with only SHA-1 DS
+        # records gets a warning instead
+        sha1 = f'55648 13 1 {"cd" * 20}'
+        sha1_other = f'60000 13 1 {"ef" * 20}'
+        provider.dnssec_keys_data['example.net.'] = [
+            {'ds': [sha1, self.DNSSEC_KSK_DS]},
+            {'ds': [sha1_other], 'state': 'active'},
+            {'ds': [f'60001 13 1 {"ef" * 20}'], 'state': 'retired'},
+        ]
+        with self.assertLogs('DnssecProvider', level='INFO') as logs:
+            self.assertEqual([ds], provider._dnssec_log_ds(zone))
+        self.assertEqual(
+            [
+                'WARNING:DnssecProvider:test only reports a SHA-1 DS for '
+                "example.net. key 60000, which shouldn't be published",
+                'INFO:DnssecProvider:DS for example.net., publish at the '
+                'parent only once test serves the delegation for the zone: '
+                f'{self.DNSSEC_KSK_DS}',
+            ],
+            logs.output,
+        )
+        # dnssec_keys still reports them
+        self.assertEqual(
+            [
+                [DsValue(DsValue.from_rdata_text(sha1)), ds],
+                [DsValue(DsValue.from_rdata_text(sha1_other))],
+                [DsValue(DsValue.from_rdata_text(f'60001 13 1 {"ef" * 20}'))],
+            ],
+            [k['ds'] for k in provider.dnssec_keys(zone)],
+        )
+        # only SHA-1, nothing is logged for publishing
+        provider.dnssec_keys_data['example.net.'] = [{'ds': [sha1]}]
+        with self.assertLogs('DnssecProvider', level='INFO') as logs:
+            self.assertEqual([], provider._dnssec_log_ds(zone))
+        self.assertEqual(
+            [
+                'WARNING:DnssecProvider:test only reports a SHA-1 DS for '
+                "example.net. key 55648, which shouldn't be published"
+            ],
+            logs.output,
+        )
 
         # nothing left after skipping them is the same as no keys yet
         for state in ('published', 'retired'):
