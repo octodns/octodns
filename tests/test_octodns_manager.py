@@ -2432,33 +2432,6 @@ zones:
                 str(ctx.exception),
             )
 
-    def test_zone_dnssec_alias_set(self):
-        with TemporaryDirectory() as tmpdir:
-            environ['YAML_TMP_DIR'] = tmpdir.dirname
-
-            manager = Manager(get_config_filename('zone-dnssec.yaml'))
-            # validate_configs populates every zone, keep the ones that have
-            # zone files
-            zones = manager.config['zones']
-            for name in ('empty.tests.', 'unset.tests.', 'unset-alias.tests.'):
-                del zones[name]
-            alias_config = zones['alias.tests.']
-            # dump can't sign unit.tests., only warn about it so that
-            # validate_configs gets to the alias
-            manager.dnssec_strict = False
-            msg = 'Invalid dnssec config for zone alias.tests., alias zones follow their source zone and cannot set dnssec'
-
-            # any value, valid or not, even one matching the source's
-            for value in ({'enabled': True}, {}, None, 'nope'):
-                alias_config['dnssec'] = value
-                with self.assertRaises(ManagerException) as ctx:
-                    manager.get_zone('alias.tests.')
-                self.assertEqual(msg, str(ctx.exception))
-
-                with self.assertRaises(ManagerException) as ctx:
-                    manager.validate_configs()
-                self.assertEqual(msg, str(ctx.exception))
-
             # targets not a non-empty list of strings
             for targets in (None, 'dump', [], ['dump', 42], {'dump': True}):
                 zone_config['dnssec'] = {'enabled': True, 'targets': targets}
@@ -2502,11 +2475,12 @@ zones:
                 'Invalid dnssec config for zone unset.tests., targets that aren\'t targets of the zone: in, missing',
                 str(ctx.exception),
             )
-            # alias zones are checked against their source zone's targets
+            # alias zones are checked against their source zone's targets,
+            # the error names the source zone the config came from
             with self.assertRaises(ManagerException) as ctx:
                 manager.get_zone('unset-alias.tests.')
-            self.assertIn(
-                'targets that aren\'t targets of the zone: in, missing',
+            self.assertEqual(
+                'Invalid dnssec config for zone unset.tests., targets that aren\'t targets of the zone: in, missing',
                 str(ctx.exception),
             )
             # a zone without targets has none to list
@@ -2518,6 +2492,33 @@ zones:
                 'targets that aren\'t targets of the zone: dump',
                 str(ctx.exception),
             )
+
+    def test_zone_dnssec_alias_set(self):
+        with TemporaryDirectory() as tmpdir:
+            environ['YAML_TMP_DIR'] = tmpdir.dirname
+
+            manager = Manager(get_config_filename('zone-dnssec.yaml'))
+            # validate_configs populates every zone, keep the ones that have
+            # zone files
+            zones = manager.config['zones']
+            for name in ('empty.tests.', 'unset.tests.', 'unset-alias.tests.'):
+                del zones[name]
+            alias_config = zones['alias.tests.']
+            # dump can't sign unit.tests., only warn about it so that
+            # validate_configs gets to the alias
+            manager.dnssec_strict = False
+            msg = 'Invalid dnssec config for zone alias.tests., alias zones follow their source zone and cannot set dnssec'
+
+            # any value, valid or not, even one matching the source's
+            for value in ({'enabled': True}, {}, None, 'nope'):
+                alias_config['dnssec'] = value
+                with self.assertRaises(ManagerException) as ctx:
+                    manager.get_zone('alias.tests.')
+                self.assertEqual(msg, str(ctx.exception))
+
+                with self.assertRaises(ManagerException) as ctx:
+                    manager.validate_configs()
+                self.assertEqual(msg, str(ctx.exception))
 
     def test_sync_dnssec(self):
         manager = Manager(get_config_filename('zone-dnssec-sync.yaml'))
