@@ -164,6 +164,11 @@ class TestRecordDs(TestCase):
             DsValue.parse_rdata_text('one two three key'),
         )
 
+        # _process_value_validators doesn't auto-enable a set the way record
+        # validation does, so enable legacy explicitly rather than relying on
+        # an earlier test having done it
+        Record.enable_validators(['legacy'])
+
         # valid
         data = {
             'key_tag': 0,
