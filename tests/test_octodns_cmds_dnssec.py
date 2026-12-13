@@ -88,7 +88,7 @@ class TestCmdDnssec(TestCase):
             (
                 _state(in_progress=True),
                 active,
-                'don\'t publish yet, a DNSSEC operation is in progress',
+                'don\'t publish, a DNSSEC operation is in progress',
             ),
             (
                 _state(ds_withdrawal_requested=True),
@@ -125,7 +125,7 @@ class TestCmdDnssec(TestCase):
             (
                 _state(in_progress=True, ds_withdrawal_requested=True),
                 {'state': 'retired'},
-                'don\'t publish yet, a DNSSEC operation is in progress',
+                'don\'t publish, a DNSSEC operation is in progress',
             ),
         ):
             self.assertEqual(expected, publish_blocker(state, key, SHA256))
@@ -163,7 +163,7 @@ class TestCmdDnssec(TestCase):
                 (
                     _state(in_progress=True),
                     active,
-                    'don\'t publish yet, a DNSSEC operation is in progress',
+                    'don\'t publish, a DNSSEC operation is in progress',
                 ),
             ):
                 self.assertEqual(expected, publish_blocker(state, key, ds))
