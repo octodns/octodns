@@ -10,6 +10,7 @@ from sys import exit, stdout
 from octodns.cmds.args import ArgumentParser
 from octodns.idna import idna_decode
 from octodns.manager import Manager
+from octodns.provider.base import BaseProvider
 from octodns.record.dnskey import DnskeyValue
 
 
@@ -41,8 +42,9 @@ def _parent_marker(key, ds):
 def publish_blocker(state, key, ds):
     '''
     The first reason not to publish one of a key's DS records at the parent,
-    None when there's none. The target's state comes first, then the key's,
-    then the DS's digest type: only SHA-256 and SHA-384, see
+    None when there's none. The target's state comes first, see
+    :meth:`octodns.provider.base.BaseProvider.dnssec_ds_blocker`, then the
+    key's, then the DS's digest type: only SHA-256 and SHA-384, see
     :attr:`octodns.record.dnskey.DnskeyValue.DS_DIGEST_TYPES`, are suitable,
     e.g. SHA-1 must not be used for a DS, see RFC 8624 section 3.3.
 
@@ -51,14 +53,9 @@ def publish_blocker(state, key, ds):
     :param ds: The DS record, one of the key's ``ds``.
     :rtype: str or None
     '''
-    if state['signing'] is False:
-        return 'don\'t publish, the target isn\'t signing'
-    if state['signing'] is None:
-        return 'don\'t publish, the target\'s signing state is unknown'
-    if state['in_progress']:
-        return 'don\'t publish yet, a DNSSEC operation is in progress'
-    if state['ds_withdrawal_requested']:
-        return 'don\'t publish, DS withdrawal requested'
+    blocker = BaseProvider.dnssec_ds_blocker(state)
+    if blocker:
+        return f'don\'t publish, {blocker}'
     if key['state'] == 'retired':
         return 'don\'t publish, the key is retired'
     if key['state'] == 'unpublished':
@@ -96,7 +93,11 @@ def to_json(details):
                         'parent_ds': _ds_list(key['parent_ds']),
                     }
                 )
-            targets[target_id] = {'state': target['state'], 'keys': keys}
+            targets[target_id] = {
+                'state': target['state'],
+                'keys': keys,
+                'error': target['error'],
+            }
         ret[zone_name] = {
             **zone,
             'targets': targets,
@@ -139,6 +140,11 @@ def to_text(details, check_parent):
         for target_id, target in zone['targets'].items():
             state = target['state']
             lines.append(f'  Target {target_id}')
+            if target['error'] is not None:
+                lines.append(
+                    f'    Unable to get its DNSSEC details: {target["error"]}'
+                )
+                continue
             lines.append(f'    Signing: {_yes_no(state["signing"])}')
             lines.append(f'    In progress: {_yes_no(state["in_progress"])}')
             lines.append(
@@ -229,7 +235,8 @@ def main():
         default=False,
         help='Look up each zone\'s DS records at its parent with a live DNS '
         'query, exits with status 1 after printing the report if any zone\'s '
-        'lookup failed',
+        'lookup failed. The status is also 1 if getting any target\'s DNSSEC '
+        'details failed, with or without this flag',
     )
     parser.add_argument(
         'zone',
@@ -253,6 +260,12 @@ def main():
 
     if args.check_parent and any(
         zone['parent_ds_error'] for zone in details.values()
+    ):
+        exit(1)
+    if any(
+        target['error']
+        for zone in details.values()
+        for target in zone['targets'].values()
     ):
         exit(1)
 

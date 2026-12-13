@@ -1583,7 +1583,11 @@ class Manager(object):
           signing disabled in a later sync.
         - A plan whose observed state reports ``parent_ds_seen`` True, the
           provider's own view that the parent publishes a DS for the zone,
-          is refused, without a DNS query.
+          is refused, without a DNS query. The default
+          :meth:`BaseProvider._dnssec_operations` doesn't plan
+          :attr:`BaseProvider.DNSSEC_OP_STOP_SIGNING` while it's True, it
+          holds the disable with a warning instead, so this only refuses a
+          provider whose own override plans it.
         - Otherwise one live DS lookup is made, shared across the zone's
           targets. A failed lookup, or one that finds DS records, is refused.
 
@@ -1883,7 +1887,7 @@ class Manager(object):
 
           - **state**: The target's observed state, see
             :meth:`octodns.provider.base.BaseProvider._dnssec_state`, with
-            defaults filled in.
+            defaults filled in. None when ``error`` is set.
           - **keys**: The target's keys, see
             :meth:`octodns.provider.base.BaseProvider.dnssec_keys`, each with
             an added **parent_ds**: the entries of the zone's ``parent_ds``
@@ -1891,7 +1895,10 @@ class Manager(object):
             a key with a ``dnskey`` those of any digest type
             :meth:`octodns.record.dnskey.DnskeyValue.matches_ds` can verify,
             for a key without one, reported only by its DS records, those
-            equal to one of its ``ds``.
+            equal to one of its ``ds``. Empty when ``error`` is set.
+          - **error**: Why getting the target's state or keys failed, a str,
+            None when it didn't. The failure is logged as a warning and the
+            report carries on with the other targets.
 
           Empty when the zone has no signing targets.
         - **parent_ds**: The DS records a live lookup found for the zone at
@@ -1915,6 +1922,10 @@ class Manager(object):
         The lookup is one resolver's view of the parent and may come from its
         cache, see :meth:`_dnssec_parent_ds`.
 
+        Errors from a target's state or keys, e.g. an invalid state or keys
+        or a provider API error, don't raise, they're reported in the
+        target's ``error``.
+
         :param eligible_zones: The names of the zones to report, all
                                DNSSEC-enabled zones when empty or None.
         :type eligible_zones: list[str] or None
@@ -1928,9 +1939,6 @@ class Manager(object):
                                   zone's source is missing or is an alias, a
                                   target is unknown, or a zone's ``dnssec``
                                   config is invalid.
-        :raises ProviderException: If a target reports an invalid state or
-                                   keys. Other provider errors propagate as
-                                   well.
         '''
         self.log.info(
             'dnssec_details: eligible_zones=%s, check_parent=%s',
@@ -2022,15 +2030,35 @@ class Manager(object):
                     target.id,
                 )
                 continue
-            state = target._dnssec_state(zone)
-            target_details[target.id] = {
-                'state': target._dnssec_normalize_state(zone, state),
+            try:
+                state = target._dnssec_normalize_state(
+                    zone, target._dnssec_state(zone)
+                )
                 # copies, with the parent's DS records that refer to each key
                 # added below
-                'keys': [
+                keys = [
                     {**key, 'parent_ds': None}
                     for key in target.dnssec_keys(zone)
-                ],
+                ]
+            except Exception as e:
+                # one target's failure doesn't stop the report for the others
+                error = str(e) or e.__class__.__name__
+                self.log.warning(
+                    'dnssec_details: zone=%s, target=%s, unable to get DNSSEC details: %s',
+                    decoded_zone_name,
+                    target.id,
+                    error,
+                )
+                target_details[target.id] = {
+                    'state': None,
+                    'keys': [],
+                    'error': error,
+                }
+                continue
+            target_details[target.id] = {
+                'state': state,
+                'keys': keys,
+                'error': None,
             }
 
         parent_ds = None
