@@ -56,8 +56,12 @@ def _resolve(parent):
 
 
 class TestCmdDnssec(TestCase):
-    def _details(self, parent, zones=('signed.tests.',), check_parent=True):
+    def _details(
+        self, parent, zones=('signed.tests.',), check_parent=True, keys=None
+    ):
         manager = Manager(CONFIG)
+        if keys is not None:
+            manager.providers['signer'].dnssec_keys_data['signed.tests.'] = keys
         with patch('dns.resolver.resolve', side_effect=_resolve(parent)):
             return manager.dnssec_details(
                 list(zones), check_parent=check_parent
@@ -234,6 +238,7 @@ Publish a DS record at the parent only when its target is signing the zone, its 
         self.assertEqual(
             {**KSK, 'rdata': KSK.to_rdata_text()}, dict(ksk['dnskey'])
         )
+        self.assertEqual(13, ksk['algorithm'])
         self.assertEqual([ds(SHA256)], ksk['ds'])
         self.assertEqual([ds(SHA384), ds(SHA1)], ksk['parent_ds'])
         self.assertEqual([], zsk['parent_ds'])
@@ -249,6 +254,61 @@ Publish a DS record at the parent only when its target is signing the zone, its 
         self.assertIsNone(zone['parent_ds_unverified'])
         for key in zone['targets']['signer']['keys']:
             self.assertIsNone(key['parent_ds'])
+
+    def test_ds_only(self):
+        # keys the provider only reports DS records for
+        other = DsValue(DsValue.from_rdata_text(f'2000 8 2 {"ab" * 32}'))
+        keys = [
+            {'ds': [SHA384, SHA256], 'state': 'active'},
+            {'ds': [other], 'role': 'csk'},
+        ]
+        details = self._details([SHA256, SHA1], keys=keys)
+        self.assertEqual(
+            f'''Zone signed.tests.
+  dnssec.enabled: true
+  Parent DS lookup found 2 DS record(s), one resolver's view, it may be cached
+  Target signer
+    Signing: yes
+    In progress: no
+    DS withdrawal requested: no
+    Parent DS seen by the provider: unknown
+    Can stop signing: yes
+    Provider state: ACTIVE
+    Key csk, key tag 2000, algorithm 8, state unknown
+      DNSKEY not available from the provider
+      signed.tests. IN DS {other.to_rdata_text()} ; not published at parent
+    Key ksk, key tag 55648, algorithm 13, state active
+      DNSKEY not available from the provider
+      signed.tests. IN DS {SHA256.to_rdata_text()} ; published at parent
+      signed.tests. IN DS {SHA384.to_rdata_text()} ; not published at parent
+  Parent DS records that can't be checked against these keys:
+    signed.tests. IN DS {SHA1.to_rdata_text()}
+
+Publish a DS record at the parent only when its target is signing the zone, its key is active, and that target's provider serves the zone's delegation.
+''',
+            to_text(details, True),
+        )
+
+        data = to_json(details)
+        self.assertEqual(data, loads(dumps(data)))
+        csk, ksk = data['signed.tests.']['targets']['signer']['keys']
+        self.assertEqual(
+            {
+                'dnskey': None,
+                'key_tag': 55648,
+                'algorithm': 13,
+                'role': 'ksk',
+                'state': 'active',
+                'ds': [
+                    {**SHA256, 'rdata': SHA256.to_rdata_text()},
+                    {**SHA384, 'rdata': SHA384.to_rdata_text()},
+                ],
+                'parent_ds': [{**SHA256, 'rdata': SHA256.to_rdata_text()}],
+            },
+            ksk,
+        )
+        self.assertIsNone(csk['dnskey'])
+        self.assertEqual(8, csk['algorithm'])
 
     def _main(self, *args):
         out = StringIO()
