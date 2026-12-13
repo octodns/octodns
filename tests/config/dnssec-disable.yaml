@@ -36,6 +36,13 @@ zones:
     targets:
       - signer
 
+  # ordinary record changes, synced alongside a zone whose disable is held
+  records.tests.:
+    sources:
+      - parent-in
+    targets:
+      - signer
+
   # parent of the zones above, only synced by tests that want a DS create
   tests.:
     sources:

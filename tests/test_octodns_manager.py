@@ -13,6 +13,7 @@ import dns.exception
 import dns.resolver
 from dns.rdata import from_text as Rdata_from_text
 from helpers import (
+    DnssecStopSigningProvider,
     DummySecrets,
     DynamicProvider,
     GeoProvider,
@@ -3069,8 +3070,16 @@ zones:
 
     @patch('dns.resolver.resolve')
     def test_sync_dnssec_disable_parent_ds_seen(self, resolve_mock):
-        manager, signer, signer2 = self._dnssec_disable_manager()
-        signer2.dnssec_state['disable.tests.']['parent_ds_seen'] = True
+        manager, signer, _ = self._dnssec_disable_manager()
+        # the default operations hold stop_signing while the parent has a
+        # DS, a provider that plans its own disable is still refused
+        signer2 = DnssecStopSigningProvider(
+            'signer2',
+            dnssec_state={
+                'disable.tests.': {'signing': True, 'parent_ds_seen': True}
+            },
+        )
+        manager.providers['signer2'] = signer2
         with self.assertRaises(DnssecDisableUnsafe) as ctx:
             manager.sync(['disable.tests.'], dry_run=False)
         self.assertIn(
@@ -3091,6 +3100,60 @@ zones:
         self.assertEqual(
             [('disable.tests.', 'stop_signing')], signer2.dnssec_applied
         )
+
+    @patch('dns.resolver.resolve')
+    def test_sync_dnssec_disable_held_parent_ds_seen(self, resolve_mock):
+        manager, signer, signer2 = self._dnssec_disable_manager()
+        # the DS withdrawal has been requested and the providers still see
+        # the DS at the parent, the normal phase after a withdrawal
+        for target in (signer, signer2):
+            target.SUPPORTS_DNSSEC_DS_WITHDRAWAL = True
+            target.dnssec_state['disable.tests.'].update(
+                {'ds_withdrawal_requested': True, 'parent_ds_seen': True}
+            )
+
+        # the disable is held, with a warning, and doesn't stop the sync
+        # applying the other zone's record changes, force doesn't change that
+        for force_dnssec_disable in (False, True):
+            with self.assertLogs('DnssecProvider', level='INFO') as logs:
+                self.assertEqual(
+                    1,
+                    manager.sync(
+                        ['disable.tests.', 'records.tests.'],
+                        dry_run=False,
+                        force_dnssec_disable=force_dnssec_disable,
+                    ),
+                )
+            self.assertEqual(
+                [
+                    'WARNING:DnssecProvider:Not stopping DNSSEC signing for '
+                    'disable.tests., the provider still sees a DS for the '
+                    'zone at its parent; signing will stop in a later sync '
+                    'once the DS is gone'
+                ]
+                * 2,
+                [o for o in logs.output if 'DNSSEC' in o],
+            )
+            self.assertEqual(
+                [
+                    'INFO:DnssecProvider:apply: making 1 changes to records.tests.'
+                ],
+                [o for o in logs.output if ':apply:' in o],
+            )
+            resolve_mock.assert_not_called()
+            self.assertEqual([], signer.dnssec_applied)
+            self.assertEqual([], signer2.dnssec_applied)
+
+        # once the providers no longer see the DS signing stops
+        resolve_mock.side_effect = dns.resolver.NoAnswer()
+        for target in (signer, signer2):
+            target.dnssec_state['disable.tests.']['parent_ds_seen'] = False
+        manager.sync(['disable.tests.'], dry_run=False)
+        resolve_mock.assert_called_once_with('disable.tests.', 'DS')
+        for target in (signer, signer2):
+            self.assertEqual(
+                [('disable.tests.', 'stop_signing')], target.dnssec_applied
+            )
 
     @patch('dns.resolver.resolve')
     def test_dnssec_check_disables_meta_shapes(self, resolve_mock):
