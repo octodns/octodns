@@ -130,29 +130,43 @@ class TestCmdDnssec(TestCase):
         ):
             self.assertEqual(expected, publish_blocker(state, key, SHA256))
 
-        # a SHA-1 DS, after the target's and key's state
-        sha1 = 'don\'t publish, SHA-1 must not be used for a DS'
-        for state, key, expected in (
-            (_state(), active, sha1),
-            (_state(), {'state': None}, sha1),
-            (_state(), {'state': 'published'}, sha1),
+        # a DS with a digest type other than SHA-256 or SHA-384, SHA-1, GOST
+        # or an unassigned one, after the target's and key's state
+        unassigned = DsValue(
+            DsValue.from_rdata_text(f'55648 13 99 {"ef" * 32}')
+        )
+        for ds, reason in (
+            (SHA1, 'don\'t publish, SHA-1 must not be used for a DS'),
             (
-                _state(),
-                {'state': 'retired'},
-                'don\'t publish, the key is retired',
+                UNVERIFIED,
+                'don\'t publish, digest type 3 isn\'t suitable for a DS',
             ),
             (
-                _state(),
-                {'state': 'unpublished'},
-                'don\'t publish, the key isn\'t in the zone\'s DNSKEY set',
-            ),
-            (
-                _state(in_progress=True),
-                active,
-                'don\'t publish yet, a DNSSEC operation is in progress',
+                unassigned,
+                'don\'t publish, digest type 99 isn\'t suitable for a DS',
             ),
         ):
-            self.assertEqual(expected, publish_blocker(state, key, SHA1))
+            for state, key, expected in (
+                (_state(), active, reason),
+                (_state(), {'state': None}, reason),
+                (_state(), {'state': 'published'}, reason),
+                (
+                    _state(),
+                    {'state': 'retired'},
+                    'don\'t publish, the key is retired',
+                ),
+                (
+                    _state(),
+                    {'state': 'unpublished'},
+                    'don\'t publish, the key isn\'t in the zone\'s DNSKEY set',
+                ),
+                (
+                    _state(in_progress=True),
+                    active,
+                    'don\'t publish yet, a DNSSEC operation is in progress',
+                ),
+            ):
+                self.assertEqual(expected, publish_blocker(state, key, ds))
 
     def test_to_text_check_parent(self):
         details = self._details(

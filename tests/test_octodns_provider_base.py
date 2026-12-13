@@ -1209,6 +1209,13 @@ class TestBaseProvider(TestCase):
         'b4c8c1fe2e7477127b27115656ad6256f424625bf5c1e2770ce6d6e37df61d17'
     )
 
+    def _dnssec_ds_log(self, ds):
+        return (
+            'INFO:DnssecProvider:DS for example.net., publish at the parent '
+            "only once test's nameservers are the only ones in the zone's "
+            f'delegation: {ds}'
+        )
+
     def _dnssec_key(self, flags, public_key=None):
         return DnskeyValue(
             {
@@ -1746,14 +1753,7 @@ class TestBaseProvider(TestCase):
         )
         with self.assertLogs('DnssecProvider', level='INFO') as logs:
             self.assertEqual([ds], provider._dnssec_log_ds(zone))
-        self.assertEqual(
-            [
-                'INFO:DnssecProvider:DS for example.net., publish at the '
-                'parent only once test serves the delegation for the zone: '
-                f'{self.DNSSEC_KSK_DS}'
-            ],
-            logs.output,
-        )
+        self.assertEqual([self._dnssec_ds_log(self.DNSSEC_KSK_DS)], logs.output)
 
         # only active and unknown-state keys' DS are logged, published,
         # retired and unpublished keys' aren't
@@ -1773,12 +1773,7 @@ class TestBaseProvider(TestCase):
             with self.assertLogs('DnssecProvider', level='INFO') as logs:
                 self.assertEqual([ds], provider._dnssec_log_ds(zone))
             self.assertEqual(
-                [
-                    'INFO:DnssecProvider:DS for example.net., publish at the '
-                    'parent only once test serves the delegation for the '
-                    f'zone: {self.DNSSEC_KSK_DS}'
-                ],
-                logs.output,
+                [self._dnssec_ds_log(self.DNSSEC_KSK_DS)], logs.output
             )
 
         # a DS-only key's DS is logged the same way
@@ -1792,16 +1787,12 @@ class TestBaseProvider(TestCase):
             with self.assertLogs('DnssecProvider', level='INFO') as logs:
                 self.assertEqual([ds], provider._dnssec_log_ds(zone))
             self.assertEqual(
-                [
-                    'INFO:DnssecProvider:DS for example.net., publish at the '
-                    'parent only once test serves the delegation for the '
-                    f'zone: {self.DNSSEC_KSK_DS}'
-                ],
-                logs.output,
+                [self._dnssec_ds_log(self.DNSSEC_KSK_DS)], logs.output
             )
 
-        # a DS-only key's SHA-1 DS isn't logged, a key with only SHA-1 DS
-        # records gets a warning instead
+        # a DS-only key's DS with a digest type other than SHA-256 or SHA-384,
+        # here SHA-1, isn't logged, a key with only such DS records gets a
+        # warning instead
         sha1 = f'55648 13 1 {"cd" * 20}'
         sha1_other = f'60000 13 1 {"ef" * 20}'
         provider.dnssec_keys_data['example.net.'] = [
@@ -1813,11 +1804,10 @@ class TestBaseProvider(TestCase):
             self.assertEqual([ds], provider._dnssec_log_ds(zone))
         self.assertEqual(
             [
-                'WARNING:DnssecProvider:test only reports a SHA-1 DS for '
-                "example.net. key 60000, which shouldn't be published",
-                'INFO:DnssecProvider:DS for example.net., publish at the '
-                'parent only once test serves the delegation for the zone: '
-                f'{self.DNSSEC_KSK_DS}',
+                'WARNING:DnssecProvider:test only reports DS records with '
+                "digest types that shouldn't be published for example.net. "
+                'key 60000: 1',
+                self._dnssec_ds_log(self.DNSSEC_KSK_DS),
             ],
             logs.output,
         )
@@ -1836,11 +1826,41 @@ class TestBaseProvider(TestCase):
             self.assertEqual([], provider._dnssec_log_ds(zone))
         self.assertEqual(
             [
-                'WARNING:DnssecProvider:test only reports a SHA-1 DS for '
-                "example.net. key 55648, which shouldn't be published"
+                'WARNING:DnssecProvider:test only reports DS records with '
+                "digest types that shouldn't be published for example.net. "
+                'key 55648: 1'
             ],
             logs.output,
         )
+
+        # other digest types outside SHA-256 and SHA-384, GOST (3) and an
+        # unassigned one, aren't logged either, the warning names them all
+        provider.dnssec_keys_data['example.net.'] = [
+            {
+                'ds': [
+                    f'55648 13 3 {"cd" * 32}',
+                    f'55648 13 99 {"cd" * 32}',
+                    sha1,
+                ]
+            }
+        ]
+        with self.assertLogs('DnssecProvider', level='INFO') as logs:
+            self.assertEqual([], provider._dnssec_log_ds(zone))
+        self.assertEqual(
+            [
+                'WARNING:DnssecProvider:test only reports DS records with '
+                "digest types that shouldn't be published for example.net. "
+                'key 55648: 1, 3, 99'
+            ],
+            logs.output,
+        )
+        # alongside a SHA-256 DS only the SHA-256 one is logged
+        provider.dnssec_keys_data['example.net.'] = [
+            {'ds': [f'55648 13 3 {"cd" * 32}', self.DNSSEC_KSK_DS]}
+        ]
+        with self.assertLogs('DnssecProvider', level='INFO') as logs:
+            self.assertEqual([ds], provider._dnssec_log_ds(zone))
+        self.assertEqual([self._dnssec_ds_log(self.DNSSEC_KSK_DS)], logs.output)
 
         # nothing left after skipping them is the same as no keys yet
         for state in ('published', 'retired', 'unpublished'):
@@ -1904,12 +1924,7 @@ class TestBaseProvider(TestCase):
         self.assertEqual(['enable'], plan.meta['dnssec']['operations'])
         with self.assertLogs('DnssecProvider', level='INFO') as logs:
             provider.apply(plan)
-        self.assertIn(
-            'INFO:DnssecProvider:DS for example.net., publish at the parent '
-            'only once test serves the delegation for the zone: '
-            f'{self.DNSSEC_KSK_DS}',
-            logs.output,
-        )
+        self.assertIn(self._dnssec_ds_log(self.DNSSEC_KSK_DS), logs.output)
         self.assertEqual(
             [DsValue(DsValue.from_rdata_text(self.DNSSEC_KSK_DS))],
             provider.dnssec_logged_ds,
