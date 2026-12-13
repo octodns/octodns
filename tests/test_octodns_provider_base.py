@@ -1046,16 +1046,46 @@ class TestBaseProvider(TestCase):
         for enabled in (True, False):
             dnssec = {'enabled': enabled, 'targets': ['other']}
             zone = Zone('unit.tests.', [], dnssec=dnssec)
+            # a record change so there's a plan to look at
+            zone.add_record(
+                Record.new(
+                    zone, 'a', {'ttl': 30, 'type': 'A', 'value': '1.2.3.4'}
+                )
+            )
             for signing in (True, False, None):
                 provider = DnssecProvider(
                     'test',
                     strict_supports=True,
                     dnssec_state={'unit.tests.': {'signing': signing}},
                 )
+                # the zone exists, avoids the missing exists warning
+                provider.populate = lambda *args, **kwargs: True
                 with self.assertNoLogs('DnssecProvider', level='WARNING'):
-                    desired = provider._process_desired_zone(zone.copy())
-                self.assertEqual({}, desired.dnssec)
+                    plan = provider.plan(zone)
+                self.assertEqual({}, plan.desired.dnssec)
+                self.assertIsNone(plan.meta)
                 self.assertEqual([], provider.dnssec_state_calls)
+
+    def test_plan_dnssec_targets_scoped_before_process_desired_zone(self):
+        seen = []
+
+        class ReadsDnssecProvider(DnssecProvider):
+            def _process_desired_zone(self, desired):
+                # reads the setting before calling super
+                seen.append(dict(desired.dnssec))
+                return super()._process_desired_zone(desired)
+
+        zone = Zone(
+            'unit.tests.', [], dnssec={'enabled': True, 'targets': ['other']}
+        )
+        ReadsDnssecProvider('test').plan(zone)
+        # unlisted, it only ever sees the scoped (cleared) setting
+        self.assertEqual([{}], seen)
+
+        seen.clear()
+        ReadsDnssecProvider('other').plan(zone)
+        # listed, it sees the zone's setting
+        self.assertEqual([{'enabled': True, 'targets': ['other']}], seen)
 
     def test_dnssec_state_base(self):
         with self.assertRaises(NotImplementedError) as ctx:
@@ -1100,6 +1130,50 @@ class TestBaseProvider(TestCase):
         self.assertEqual(
             state, provider._dnssec_normalize_state(zone, dict(state))
         )
+
+        # not a dict
+        for bad in (None, [], 'signing'):
+            with self.assertRaises(ProviderException) as ctx:
+                provider._dnssec_normalize_state(zone, bad)
+            self.assertEqual(
+                'test: invalid DNSSEC state for unit.tests., must be a dict',
+                str(ctx.exception),
+            )
+
+        # signing and parent_ds_seen are True, False or None
+        for key in ('signing', 'parent_ds_seen'):
+            for bad in (1, 0, 'yes', 'SIGNING', {}):
+                state = {'signing': True, key: bad}
+                with self.assertRaises(ProviderException) as ctx:
+                    provider._dnssec_normalize_state(zone, state)
+                self.assertEqual(
+                    f'test: invalid DNSSEC state for unit.tests., {key} must be True, False or None',
+                    str(ctx.exception),
+                )
+
+        # the other flags are True or False
+        for key in (
+            'ds_withdrawal_requested',
+            'in_progress',
+            'can_stop_signing',
+        ):
+            for bad in (None, 1, 'no'):
+                state = {'signing': True, key: bad}
+                with self.assertRaises(ProviderException) as ctx:
+                    provider._dnssec_normalize_state(zone, state)
+                self.assertEqual(
+                    f'test: invalid DNSSEC state for unit.tests., {key} must be True or False',
+                    str(ctx.exception),
+                )
+
+        # provider_state is free-form
+        for value in ('SIGNING', 42, {'raw': 'state'}, None):
+            self.assertEqual(
+                value,
+                provider._dnssec_normalize_state(
+                    zone, {'signing': False, 'provider_state': value}
+                )['provider_state'],
+            )
 
         # signing is required
         with self.assertRaises(ProviderException) as ctx:
@@ -1450,7 +1524,14 @@ class TestBaseProvider(TestCase):
     def test_dnssec_operations_cant_stop_signing(self):
         provider = DnssecProvider('test', strict_supports=False)
         provider.SUPPORTS_DNSSEC_DS_WITHDRAWAL = True
-        for signing in (True, None):
+        # signed, and unknown or not signed, e.g. a zone that doesn't exist
+        # yet at a provider that always signs, it'll be signed once it's
+        # created, still a problem, but don't claim it's signed
+        for signing, fallback in (
+            (True, 'leaving it signed'),
+            (None, 'leaving signing as is'),
+            (False, 'leaving signing as is'),
+        ):
             with self.assertLogs('DnssecProvider', 'WARNING') as lc:
                 self.assertEqual(
                     [],
@@ -1461,26 +1542,10 @@ class TestBaseProvider(TestCase):
             self.assertEqual(
                 [
                     'WARNING:DnssecProvider:DNSSEC can not be disabled for '
-                    'unit.tests.; leaving it signed'
+                    f'unit.tests.; {fallback}'
                 ],
                 lc.output,
             )
-        # not signed, e.g. a zone that doesn't exist yet at a provider that
-        # always signs, it'll be signed once it's created, still a problem
-        with self.assertLogs('DnssecProvider', 'WARNING') as lc:
-            self.assertEqual(
-                [],
-                self._dnssec_ops(
-                    provider, False, signing=False, can_stop_signing=False
-                ),
-            )
-        self.assertEqual(
-            [
-                'WARNING:DnssecProvider:DNSSEC can not be disabled for '
-                'unit.tests.; leaving it signed'
-            ],
-            lc.output,
-        )
 
         provider = DnssecProvider('test', strict_supports=True)
         for signing in (True, False, None):

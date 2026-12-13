@@ -265,6 +265,41 @@ class TestMetaProcessor(TestCase):
         )
         self.assertEqual(plan, proc.process_plan(plan, [], dummy_target))
 
+    def test_process_plan_meta(self):
+        proc = MetaProcessor('test')
+        meta = {'dnssec': {'operations': ['enable']}}
+
+        # only a not-meaningful meta record update, but the plan has meta, e.g.
+        # DNSSEC operations, so it's kept with the no-op update removed
+        plan = Plan(
+            self.zone,
+            self.zone,
+            [Update(self.meta_up_to_date, self.meta_up_to_date)],
+            True,
+            update_pcent_threshold=0.5,
+            delete_pcent_threshold=0.6,
+            meta=meta,
+        )
+        got = proc.process_plan(plan, [], dummy_target)
+        self.assertTrue(got)
+        self.assertEqual([], got.changes)
+        self.assertEqual(meta, got.meta)
+        self.assertIs(self.zone, got.existing)
+        self.assertIs(self.zone, got.desired)
+        self.assertTrue(got.exists)
+        self.assertEqual(0.5, got.update_pcent_threshold)
+        self.assertEqual(0.6, got.delete_pcent_threshold)
+
+        # a meaningful meta update with meta is passed through as-is
+        plan = Plan(
+            None,
+            None,
+            [Update(self.meta_needs_update, self.meta_up_to_date)],
+            True,
+            meta=meta,
+        )
+        self.assertIs(plan, proc.process_plan(plan, [], dummy_target))
+
     def test_flow(self):
         proc = MetaProcessor(
             'test',

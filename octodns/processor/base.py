@@ -229,6 +229,11 @@ class BaseProcessor(object):
              line up with any modifications made to ``plan.changes``.
            - Should copy over ``plan.exists``, ``plan.update_pcent_threshold``,
              and ``plan.delete_pcent_threshold`` when creating a new ``Plan``.
+           - Must copy over ``plan.meta`` when creating a new ``Plan``, and
+             must not drop (return None for) a plan that has ``plan.meta``
+             but no record changes. Meta carries zone-level changes, e.g.
+             DNSSEC signing operations, that are applied without any record
+             change.
            - Must return a ``Plan`` which may be ``plan`` or can be a newly
              created one with ``plan.desired`` and ``plan.existing`` copied over
              as-is or modified.

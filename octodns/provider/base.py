@@ -288,16 +288,10 @@ class BaseProvider(BaseSource):
                     self.log.warning('%s; %s', msg, fallback)
                 desired.remove_record(record)
 
-        dnssec_targets = desired.dnssec.get('targets')
-        if dnssec_targets is not None and self.id not in dnssec_targets:
-            # The zone's dnssec setting is scoped to other targets, this one
-            # is left alone, records only, whatever it supports or is doing
-            # desired is this target's own copy (see plan), clearing it here
-            # doesn't affect the source zone or other targets
-            desired.dnssec = {}
         # enabled: False (or unset) on a provider without DNSSEC support is a
-        # no-op, there's nothing to turn off
-        elif desired.dnssec.get('enabled') is True and not self.SUPPORTS_DNSSEC:
+        # no-op, there's nothing to turn off. dnssec.targets scoping already
+        # happened in plan.
+        if desired.dnssec.get('enabled') is True and not self.SUPPORTS_DNSSEC:
             msg = f'DNSSEC not supported for {desired.decoded_name}'
             fallback = 'ignoring dnssec config'
             self.supports_warn_or_except(msg, fallback)
@@ -450,9 +444,10 @@ class BaseProvider(BaseSource):
           doesn't know (default: None)
         - **in_progress**: True if a DNSSEC operation is still running at the
           provider (default: False)
-        - **can_stop_signing**: False when the provider can't turn signing
-          off for the zone, including for a zone that doesn't exist yet if it
-          would be signed on creation (default: True).
+        - **can_stop_signing**: False only when the zone is signed, or will
+          be signed when it's created, and the provider can't turn signing
+          off. True, or leave it out, for an existing zone that isn't signed
+          (default: True).
         - **provider_state**: The provider's raw status string, for display
           (default: None)
 
@@ -483,9 +478,14 @@ class BaseProvider(BaseSource):
         :return: A new dict with every supported key set.
         :rtype: dict
 
-        :raises ProviderException: If ``signing`` is missing or there are
-                                   unknown keys.
+        :raises ProviderException: If the state isn't a dict, ``signing`` is
+                                   missing, there are unknown keys, or a
+                                   value has the wrong type.
         '''
+        if not isinstance(state, dict):
+            raise ProviderException(
+                f'{self.id}: invalid DNSSEC state for {zone.decoded_name}, must be a dict'
+            )
         unknown = sorted(
             set(state) - set(self.DNSSEC_STATE_DEFAULTS) - {'signing'}
         )
@@ -500,6 +500,19 @@ class BaseProvider(BaseSource):
         normalized = {'signing': state['signing']}
         for key, default in self.DNSSEC_STATE_DEFAULTS.items():
             normalized[key] = state.get(key, default)
+        for key, value in normalized.items():
+            if key == 'provider_state':
+                # free-form, for display
+                continue
+            # signing and parent_ds_seen may be unknown, the rest are flags
+            tri_state = key in ('signing', 'parent_ds_seen')
+            if not (isinstance(value, bool) or (tri_state and value is None)):
+                allowed = (
+                    'True, False or None' if tri_state else 'True or False'
+                )
+                raise ProviderException(
+                    f'{self.id}: invalid DNSSEC state for {zone.decoded_name}, {key} must be {allowed}'
+                )
         return normalized
 
     def _dnssec_operations(self, zone, state, enabled):
@@ -551,9 +564,14 @@ class BaseProvider(BaseSource):
         # Checked before the signing state, a provider that always signs will
         # sign a zone that doesn't exist yet as soon as it's created
         if not state['can_stop_signing']:
+            # only claim it's signed when the provider says it is
+            fallback = (
+                'leaving it signed'
+                if state['signing'] is True
+                else 'leaving signing as is'
+            )
             self.supports_warn_or_except(
-                f'DNSSEC can not be disabled for {zone.decoded_name}',
-                'leaving it signed',
+                f'DNSSEC can not be disabled for {zone.decoded_name}', fallback
             )
             return []
         if state['signing'] is False:
@@ -805,7 +823,9 @@ class BaseProvider(BaseSource):
         The planning workflow:
 
         1. Populate existing state from the provider via :meth:`populate`
-        2. Process desired zone via :meth:`_process_desired_zone`
+        2. Process desired zone via :meth:`_process_desired_zone`, after
+           clearing its ``dnssec`` config when the zone's ``dnssec.targets``
+           doesn't list this provider
         3. Process existing zone via :meth:`_process_existing_zone`
         4. Run target zone processors
         5. Run source and target zone processors
@@ -850,6 +870,14 @@ class BaseProvider(BaseSource):
         # now on (in this target) can modify it as they see fit without
         # worrying about impacting other targets.
         desired = desired.copy()
+
+        # The zone's dnssec setting may be scoped to other targets, this one
+        # is then left alone, records only, whatever it supports or is doing.
+        # Done before _process_desired_zone so that subclasses only ever see
+        # this target's setting.
+        dnssec_targets = desired.dnssec.get('targets')
+        if dnssec_targets is not None and self.id not in dnssec_targets:
+            desired.dnssec = {}
 
         desired = self._process_desired_zone(desired)
 
