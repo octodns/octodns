@@ -91,7 +91,11 @@ class BaseProvider(BaseSource):
         'provider_state': None,
     }
 
-    # Allowed _dnssec_keys role and state values, see _dnssec_keys
+    # Allowed _dnssec_keys role and state values, see _dnssec_keys. States:
+    # active is in the zone's DNSKEY RRset and used for signing, published is
+    # in the RRset but not (yet) used for signing, e.g. pre-published or
+    # standby, retired is no longer used for signing and on its way out,
+    # whether or not it's still in the RRset. None means unknown.
     DNSSEC_KEY_ROLES = ('ksk', 'zsk', 'csk')
     DNSSEC_KEY_STATES = ('active', 'published', 'retired')
 
@@ -288,16 +292,10 @@ class BaseProvider(BaseSource):
                     self.log.warning('%s; %s', msg, fallback)
                 desired.remove_record(record)
 
-        dnssec_targets = desired.dnssec.get('targets')
-        if dnssec_targets is not None and self.id not in dnssec_targets:
-            # The zone's dnssec setting is scoped to other targets, this one
-            # is left alone, records only, whatever it supports or is doing
-            # desired is this target's own copy (see plan), clearing it here
-            # doesn't affect the source zone or other targets
-            desired.dnssec = {}
         # enabled: False (or unset) on a provider without DNSSEC support is a
-        # no-op, there's nothing to turn off
-        elif desired.dnssec.get('enabled') is True and not self.SUPPORTS_DNSSEC:
+        # no-op, there's nothing to turn off. dnssec.targets scoping already
+        # happened in plan.
+        if desired.dnssec.get('enabled') is True and not self.SUPPORTS_DNSSEC:
             msg = f'DNSSEC not supported for {desired.decoded_name}'
             fallback = 'ignoring dnssec config'
             self.supports_warn_or_except(msg, fallback)
@@ -453,9 +451,10 @@ class BaseProvider(BaseSource):
           doesn't know (default: None)
         - **in_progress**: True if a DNSSEC operation is still running at the
           provider (default: False)
-        - **can_stop_signing**: False when the provider can't turn signing
-          off for the zone, including for a zone that doesn't exist yet if it
-          would be signed on creation (default: True).
+        - **can_stop_signing**: False only when the zone is signed, or will
+          be signed when it's created, and the provider can't turn signing
+          off. True, or leave it out, for an existing zone that isn't signed
+          (default: True).
         - **provider_state**: The provider's raw status string, for display
           (default: None)
 
@@ -486,9 +485,14 @@ class BaseProvider(BaseSource):
         :return: A new dict with every supported key set.
         :rtype: dict
 
-        :raises ProviderException: If ``signing`` is missing or there are
-                                   unknown keys.
+        :raises ProviderException: If the state isn't a dict, ``signing`` is
+                                   missing, there are unknown keys, or a
+                                   value has the wrong type.
         '''
+        if not isinstance(state, dict):
+            raise ProviderException(
+                f'{self.id}: invalid DNSSEC state for {zone.decoded_name}, must be a dict'
+            )
         unknown = sorted(
             set(state) - set(self.DNSSEC_STATE_DEFAULTS) - {'signing'}
         )
@@ -503,6 +507,19 @@ class BaseProvider(BaseSource):
         normalized = {'signing': state['signing']}
         for key, default in self.DNSSEC_STATE_DEFAULTS.items():
             normalized[key] = state.get(key, default)
+        for key, value in normalized.items():
+            if key == 'provider_state':
+                # free-form, for display
+                continue
+            # signing and parent_ds_seen may be unknown, the rest are flags
+            tri_state = key in ('signing', 'parent_ds_seen')
+            if not (isinstance(value, bool) or (tri_state and value is None)):
+                allowed = (
+                    'True, False or None' if tri_state else 'True or False'
+                )
+                raise ProviderException(
+                    f'{self.id}: invalid DNSSEC state for {zone.decoded_name}, {key} must be {allowed}'
+                )
         return normalized
 
     def _dnssec_operations(self, zone, state, enabled):
@@ -554,9 +571,14 @@ class BaseProvider(BaseSource):
         # Checked before the signing state, a provider that always signs will
         # sign a zone that doesn't exist yet as soon as it's created
         if not state['can_stop_signing']:
+            # only claim it's signed when the provider says it is
+            fallback = (
+                'leaving it signed'
+                if state['signing'] is True
+                else 'leaving signing as is'
+            )
             self.supports_warn_or_except(
-                f'DNSSEC can not be disabled for {zone.decoded_name}',
-                'leaving it signed',
+                f'DNSSEC can not be disabled for {zone.decoded_name}', fallback
             )
             return []
         if state['signing'] is False:
@@ -622,13 +644,28 @@ class BaseProvider(BaseSource):
           ``protocol``, ``algorithm`` and ``public_key``, or DNSKEY RDATA
           presentation text, e.g. ``257 3 13 <base64>``. Required.
         - **role**: One of :attr:`DNSSEC_KEY_ROLES`, ``ksk``, ``zsk`` or
-          ``csk``. Optional, inferred from the key's SEP flag when missing.
-        - **state**: One of :attr:`DNSSEC_KEY_STATES`, ``active``,
-          ``published`` or ``retired``. Optional, None means unknown.
+          ``csk``. Optional, inferred from the key's flags when missing, see
+          :attr:`octodns.record.dnskey.DnskeyValue.ds_eligible`.
+        - **state**: One of :attr:`DNSSEC_KEY_STATES`. Optional, None means
+          the provider can't tell. The states are:
+
+          - ``active``: In the zone's DNSKEY RRset and used for signing.
+          - ``published``: In the DNSKEY RRset but not (yet) used for
+            signing, e.g. pre-published for a rollover or a standby key.
+          - ``retired``: No longer used for signing and on its way out,
+            whether or not it's still in the DNSKEY RRset.
 
         No other keys are allowed. In particular providers don't supply key
         tags or DS records, :meth:`dnssec_keys` computes both from the
         DNSKEY.
+
+        A key whose public key isn't available yet, e.g. one the provider is
+        still generating, must be left out of the list.
+
+        The DS to publish at the parent is that of an ``active``, or
+        unknown-state, DS-eligible key. A ``published`` key's DS is only
+        wanted when deliberately pre-publishing it for a rollover, and a
+        ``retired`` key's DS must not be published.
 
         :param zone: The zone to report keys for.
         :type zone: octodns.zone.Zone
@@ -658,13 +695,14 @@ class BaseProvider(BaseSource):
           :class:`octodns.record.dnskey.DnskeyValue`.
         - **key_tag**: The key's tag, an int, computed from ``dnskey``.
         - **role**: ``ksk``, ``zsk`` or ``csk``, the provider's value, or when
-          it didn't supply one ``ksk`` if the key's SEP flag is set and
-          ``zsk`` otherwise.
+          it didn't supply one ``ksk`` if the key is DS-eligible (see
+          :attr:`octodns.record.dnskey.DnskeyValue.ds_eligible`) and ``zsk``
+          otherwise.
         - **state**: ``active``, ``published``, ``retired``, or None if
-          unknown.
+          unknown, see :meth:`_dnssec_keys`.
         - **ds**: A list of :class:`octodns.record.ds.DsValue`, one SHA-256
-          DS computed from ``dnskey`` for a key with the SEP flag set, empty
-          for one without.
+          DS computed from ``dnskey`` for a DS-eligible key, i.e. a zone key
+          with the SEP flag set that isn't revoked, empty for any other.
 
         KSKs and CSKs come before ZSKs, then keys are ordered by key tag.
 
@@ -706,7 +744,7 @@ class BaseProvider(BaseSource):
                 raise ProviderException(f'{prefix}, invalid dnskey: {e}') from e
             role = key.get('role')
             if role is None:
-                role = 'ksk' if dnskey.sep else 'zsk'
+                role = 'ksk' if dnskey.ds_eligible else 'zsk'
             elif role not in self.DNSSEC_KEY_ROLES:
                 raise ProviderException(f'{prefix}, invalid role "{role}"')
             state = key.get('state')
@@ -718,7 +756,7 @@ class BaseProvider(BaseSource):
                     'key_tag': dnskey.key_tag,
                     'role': role,
                     'state': state,
-                    'ds': [dnskey.ds(zone.name)] if dnskey.sep else [],
+                    'ds': [dnskey.ds(zone.name)] if dnskey.ds_eligible else [],
                 }
             )
         normalized.sort(
@@ -738,9 +776,10 @@ class BaseProvider(BaseSource):
 
         Intended to be called by providers from :meth:`_apply` after carrying
         out :attr:`DNSSEC_OP_ENABLE`. Logs one INFO line per DS record from
-        :meth:`dnssec_keys`, as DS RDATA presentation text. When there are no
-        DS records yet, e.g. the provider is still generating keys, it logs
-        that instead.
+        :meth:`dnssec_keys` of a key that's ``active`` or in an unknown state,
+        as DS RDATA presentation text. ``published`` and ``retired`` keys are
+        skipped, see :meth:`_dnssec_keys`. When there are no such DS records
+        yet, e.g. the provider is still generating keys, it logs that instead.
 
         This is best effort and never raises. If looking up the keys fails a
         warning is logged and nothing else happens, the apply has already
@@ -762,7 +801,12 @@ class BaseProvider(BaseSource):
                 e,
             )
             return []
-        dss = [ds for key in keys for ds in key['ds']]
+        dss = [
+            ds
+            for key in keys
+            if key['state'] in ('active', None)
+            for ds in key['ds']
+        ]
         if not dss:
             self.log.info(
                 'DNSSEC keys for %s are not available yet, its DS records can be retrieved later',
@@ -808,7 +852,9 @@ class BaseProvider(BaseSource):
         The planning workflow:
 
         1. Populate existing state from the provider via :meth:`populate`
-        2. Process desired zone via :meth:`_process_desired_zone`
+        2. Process desired zone via :meth:`_process_desired_zone`, after
+           clearing its ``dnssec`` config when the zone's ``dnssec.targets``
+           doesn't list this provider
         3. Process existing zone via :meth:`_process_existing_zone`
         4. Run target zone processors
         5. Run source and target zone processors
@@ -853,6 +899,14 @@ class BaseProvider(BaseSource):
         # now on (in this target) can modify it as they see fit without
         # worrying about impacting other targets.
         desired = desired.copy()
+
+        # The zone's dnssec setting may be scoped to other targets, this one
+        # is then left alone, records only, whatever it supports or is doing.
+        # Done before _process_desired_zone so that subclasses only ever see
+        # this target's setting.
+        dnssec_targets = desired.dnssec.get('targets')
+        if dnssec_targets is not None and self.id not in dnssec_targets:
+            desired.dnssec = {}
 
         desired = self._process_desired_zone(desired)
 

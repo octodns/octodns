@@ -60,6 +60,8 @@ RFC4034_ZSK = (
     'YCmZDRD99WYwYqUSdjMmmAphXdvxegXd/M5+X7OrzKBaMbCVdFLUUh6DhweJBjEVv5f2'
     'wwjM9XzcnOf+EPbtG9DMBmADjFDc2w/rljwvFw=='
 )
+# and its SHA-1 DS, owner dskey.example.com.
+RFC4034_ZSK_DS = '2BB183AF5F22588179A53B0A98631FAD1A292118'
 
 
 def _key(flags, algorithm, public_key):
@@ -118,6 +120,9 @@ class TestDnskeyValue(TestCase):
             ('flags', None, 'invalid DNSKEY flags "None"'),
             ('flags', 65536, 'invalid DNSKEY flags "65536", must be 0-65535'),
             ('protocol', -1, 'invalid DNSKEY protocol "-1", must be 0-255'),
+            # RFC 4034 section 2.1.2
+            ('protocol', 2, 'invalid DNSKEY protocol "2", must be 3'),
+            ('protocol', 255, 'invalid DNSKEY protocol "255", must be 3'),
             ('algorithm', 256, 'invalid DNSKEY algorithm "256", must be 0-255'),
             (
                 'public_key',
@@ -130,6 +135,27 @@ class TestDnskeyValue(TestCase):
                 'invalid DNSKEY public_key, not valid base64',
             ),
             ('public_key', '  ', 'invalid DNSKEY public_key, empty'),
+            # not strings, str() would turn these into valid looking base64
+            (
+                'public_key',
+                None,
+                'invalid DNSKEY public_key, expected a string',
+            ),
+            (
+                'public_key',
+                True,
+                'invalid DNSKEY public_key, expected a string',
+            ),
+            (
+                'public_key',
+                1234,
+                'invalid DNSKEY public_key, expected a string',
+            ),
+            (
+                'public_key',
+                RFC6605_P256.encode(),
+                'invalid DNSKEY public_key, expected a string',
+            ),
         ):
             data = dict(good)
             data[field] = bad
@@ -206,6 +232,27 @@ class TestDnskeyValue(TestCase):
         self.assertTrue(_key(1, 13, RFC6605_P256).sep)
         self.assertFalse(_key(0, 13, RFC6605_P256).sep)
 
+    def test_ds_eligible(self):
+        self.assertEqual(0x0100, DnskeyValue.ZONE_KEY_FLAG)
+        self.assertEqual(0x0001, DnskeyValue.SEP_FLAG)
+        self.assertEqual(0x0080, DnskeyValue.REVOKE_FLAG)
+        for flags, sep, eligible in (
+            # zone key with SEP, KSK or CSK
+            (257, True, True),
+            # ZSK
+            (256, False, False),
+            # revoked KSK, RFC 5011
+            (385, True, False),
+            # SEP without the zone key bit
+            (1, True, False),
+            (0, False, False),
+            # other bits don't matter
+            (257 | 0x8000, True, True),
+        ):
+            key = _key(flags, 13, RFC6605_P256)
+            self.assertEqual(sep, key.sep, flags)
+            self.assertEqual(eligible, key.ds_eligible, flags)
+
     def test_key_tag(self):
         self.assertEqual(20326, _key(257, 8, ROOT_KSK_2017).key_tag)
         self.assertEqual(38696, _key(257, 8, ROOT_KSK_2024).key_tag)
@@ -268,3 +315,78 @@ class TestDnskeyValue(TestCase):
                 f'unsupported DS digest_type "{digest_type}", supported: 2 (SHA-256), 4 (SHA-384)',
                 str(ctx.exception),
             )
+
+    def test_matches_ds(self):
+        def ds(text):
+            return DsValue(DsValue.from_rdata_text(text))
+
+        zsk = _key(256, 5, RFC4034_ZSK)
+        p256 = _key(257, 13, RFC6605_P256)
+        p384 = _key(257, 14, RFC6605_P384)
+
+        for key, zone_name, text in (
+            # RFC 4034 section 5.4, SHA-1, upper-case hex
+            (zsk, 'dskey.example.com.', f'60485 5 1 {RFC4034_ZSK_DS}'),
+            # lower-case and owner name case don't matter
+            (zsk, 'DSKEY.Example.com', f'60485 5 1 {RFC4034_ZSK_DS.lower()}'),
+            # RFC 6605, SHA-256 and SHA-384
+            (p256, 'example.net.', f'55648 13 2 {RFC6605_P256_DS}'),
+            (p384, 'example.net.', f'10771 14 4 {RFC6605_P384_DS}'),
+            # root KSKs
+            (_key(257, 8, ROOT_KSK_2017), '.', f'20326 8 2 {ROOT_KSK_2017_DS}'),
+            (_key(257, 8, ROOT_KSK_2024), '.', f'38696 8 2 {ROOT_KSK_2024_DS}'),
+        ):
+            self.assertIs(True, key.matches_ds(zone_name, ds(text)), text)
+            # the same DS doesn't match another key or owner
+            other = p384 if key is not p384 else p256
+            self.assertIs(False, other.matches_ds(zone_name, ds(text)), text)
+            self.assertIs(
+                False, key.matches_ds('other.example.', ds(text)), text
+            )
+
+        # what ds() computes matches
+        for digest_type in (2, 4):
+            self.assertIs(
+                True,
+                p256.matches_ds(
+                    'example.net.', p256.ds('example.net.', digest_type)
+                ),
+            )
+
+        # right digest, wrong key tag or algorithm
+        self.assertIs(
+            False,
+            p256.matches_ds(
+                'example.net.', ds(f'55649 13 2 {RFC6605_P256_DS}')
+            ),
+        )
+        self.assertIs(
+            False,
+            p256.matches_ds('example.net.', ds(f'55648 8 2 {RFC6605_P256_DS}')),
+        )
+        # right key tag and algorithm, wrong digest
+        self.assertIs(
+            False,
+            zsk.matches_ds('dskey.example.com.', ds(f'60485 5 1 {"0" * 40}')),
+        )
+        # different flags make a different key
+        self.assertIs(
+            False,
+            _key(257, 5, RFC4034_ZSK).matches_ds(
+                'dskey.example.com.', ds(f'60485 5 1 {RFC4034_ZSK_DS}')
+            ),
+        )
+
+        # digest types that can't be computed can't be verified, whatever the
+        # rest says
+        for digest_type in (0, 3, 5, 6, 255):
+            self.assertIsNone(
+                p256.matches_ds(
+                    'example.net.',
+                    ds(f'55648 13 {digest_type} {RFC6605_P256_DS}'),
+                )
+            )
+
+        # ds() still refuses SHA-1
+        with self.assertRaises(ValueError):
+            zsk.ds('dskey.example.com.', 1)

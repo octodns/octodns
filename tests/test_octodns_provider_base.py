@@ -1046,16 +1046,46 @@ class TestBaseProvider(TestCase):
         for enabled in (True, False):
             dnssec = {'enabled': enabled, 'targets': ['other']}
             zone = Zone('unit.tests.', [], dnssec=dnssec)
+            # a record change so there's a plan to look at
+            zone.add_record(
+                Record.new(
+                    zone, 'a', {'ttl': 30, 'type': 'A', 'value': '1.2.3.4'}
+                )
+            )
             for signing in (True, False, None):
                 provider = DnssecProvider(
                     'test',
                     strict_supports=True,
                     dnssec_state={'unit.tests.': {'signing': signing}},
                 )
+                # the zone exists, avoids the missing exists warning
+                provider.populate = lambda *args, **kwargs: True
                 with self.assertNoLogs('DnssecProvider', level='WARNING'):
-                    desired = provider._process_desired_zone(zone.copy())
-                self.assertEqual({}, desired.dnssec)
+                    plan = provider.plan(zone)
+                self.assertEqual({}, plan.desired.dnssec)
+                self.assertIsNone(plan.meta)
                 self.assertEqual([], provider.dnssec_state_calls)
+
+    def test_plan_dnssec_targets_scoped_before_process_desired_zone(self):
+        seen = []
+
+        class ReadsDnssecProvider(DnssecProvider):
+            def _process_desired_zone(self, desired):
+                # reads the setting before calling super
+                seen.append(dict(desired.dnssec))
+                return super()._process_desired_zone(desired)
+
+        zone = Zone(
+            'unit.tests.', [], dnssec={'enabled': True, 'targets': ['other']}
+        )
+        ReadsDnssecProvider('test').plan(zone)
+        # unlisted, it only ever sees the scoped (cleared) setting
+        self.assertEqual([{}], seen)
+
+        seen.clear()
+        ReadsDnssecProvider('other').plan(zone)
+        # listed, it sees the zone's setting
+        self.assertEqual([{'enabled': True, 'targets': ['other']}], seen)
 
     def test_dnssec_state_base(self):
         with self.assertRaises(NotImplementedError) as ctx:
@@ -1100,6 +1130,50 @@ class TestBaseProvider(TestCase):
         self.assertEqual(
             state, provider._dnssec_normalize_state(zone, dict(state))
         )
+
+        # not a dict
+        for bad in (None, [], 'signing'):
+            with self.assertRaises(ProviderException) as ctx:
+                provider._dnssec_normalize_state(zone, bad)
+            self.assertEqual(
+                'test: invalid DNSSEC state for unit.tests., must be a dict',
+                str(ctx.exception),
+            )
+
+        # signing and parent_ds_seen are True, False or None
+        for key in ('signing', 'parent_ds_seen'):
+            for bad in (1, 0, 'yes', 'SIGNING', {}):
+                state = {'signing': True, key: bad}
+                with self.assertRaises(ProviderException) as ctx:
+                    provider._dnssec_normalize_state(zone, state)
+                self.assertEqual(
+                    f'test: invalid DNSSEC state for unit.tests., {key} must be True, False or None',
+                    str(ctx.exception),
+                )
+
+        # the other flags are True or False
+        for key in (
+            'ds_withdrawal_requested',
+            'in_progress',
+            'can_stop_signing',
+        ):
+            for bad in (None, 1, 'no'):
+                state = {'signing': True, key: bad}
+                with self.assertRaises(ProviderException) as ctx:
+                    provider._dnssec_normalize_state(zone, state)
+                self.assertEqual(
+                    f'test: invalid DNSSEC state for unit.tests., {key} must be True or False',
+                    str(ctx.exception),
+                )
+
+        # provider_state is free-form
+        for value in ('SIGNING', 42, {'raw': 'state'}, None):
+            self.assertEqual(
+                value,
+                provider._dnssec_normalize_state(
+                    zone, {'signing': False, 'provider_state': value}
+                )['provider_state'],
+            )
 
         # signing is required
         with self.assertRaises(ProviderException) as ctx:
@@ -1221,8 +1295,8 @@ class TestBaseProvider(TestCase):
             self.assertIsInstance(key['dnskey'], DnskeyValue)
         self.assertIsInstance(keys[0]['ds'][0], DsValue)
 
-        # a provider supplied role is kept, a CSK sorts with KSKs, SEP still
-        # decides the DS
+        # a provider supplied role is kept, a CSK sorts with KSKs, the key's
+        # flags still decide the DS
         provider.dnssec_keys_data['example.net.'] = [
             {'dnskey': zsk},
             {'dnskey': ksk, 'role': 'csk', 'state': 'retired'},
@@ -1247,6 +1321,39 @@ class TestBaseProvider(TestCase):
             provider.dnssec_keys(zone),
         )
 
+    def test_dnssec_keys_ds_eligible(self):
+        zone = Zone('example.net.', [])
+        ds = DsValue(DsValue.from_rdata_text(self.DNSSEC_KSK_DS))
+        provider = DnssecProvider('test')
+        # only a zone key with SEP set that isn't revoked gets a DS and is
+        # inferred to be a KSK
+        for flags, role, dss in (
+            (257, 'ksk', [ds]),
+            (256, 'zsk', []),
+            # revoked
+            (385, 'zsk', []),
+            # SEP without the zone key bit
+            (1, 'zsk', []),
+        ):
+            key = self._dnssec_key(flags)
+            provider.dnssec_keys_data['example.net.'] = [{'dnskey': key}]
+            got = provider.dnssec_keys(zone)
+            self.assertEqual(1, len(got))
+            self.assertEqual(role, got[0]['role'], flags)
+            # DS digests cover the flags, compare against the key's own
+            expected = [key.ds(zone.name)] if dss else []
+            self.assertEqual(expected, got[0]['ds'], flags)
+        # sanity check, the 257 key's DS is the known one
+        self.assertEqual(ds, self._dnssec_key(257).ds(zone.name))
+
+        # a provider supplied role doesn't make an ineligible key's DS
+        provider.dnssec_keys_data['example.net.'] = [
+            {'dnskey': self._dnssec_key(385), 'role': 'ksk'}
+        ]
+        got = provider.dnssec_keys(zone)
+        self.assertEqual('ksk', got[0]['role'])
+        self.assertEqual([], got[0]['ds'])
+
     def test_dnssec_keys_invalid(self):
         zone = Zone('example.net.', [])
         provider = DnssecProvider('test')
@@ -1265,6 +1372,27 @@ class TestBaseProvider(TestCase):
             ([{'dnskey': '257 3 13 !!!!'}], 'invalid dnskey: '),
             ([{'dnskey': {'flags': 257}}], 'invalid dnskey: '),
             ([{'dnskey': 42}], 'invalid dnskey: '),
+            (
+                [{'dnskey': {'flags': 257, 'protocol': 3, 'algorithm': 13}}],
+                'invalid dnskey: invalid DNSKEY, missing public_key',
+            ),
+            (
+                [
+                    {
+                        'dnskey': {
+                            'flags': 257,
+                            'protocol': 3,
+                            'algorithm': 13,
+                            'public_key': None,
+                        }
+                    }
+                ],
+                'invalid dnskey: invalid DNSKEY public_key, expected a string',
+            ),
+            (
+                [{'dnskey': f'257 2 13 {self.DNSSEC_KSK}'}],
+                'invalid dnskey: invalid DNSKEY protocol "2", must be 3',
+            ),
             ([{'dnskey': dnskey, 'role': 'KSK'}], 'invalid role "KSK"'),
             ([{'dnskey': dnskey, 'state': 'gone'}], 'invalid state "gone"'),
         ):
@@ -1300,6 +1428,43 @@ class TestBaseProvider(TestCase):
             ],
             logs.output,
         )
+
+        # only active and unknown-state keys' DS are logged, published and
+        # retired keys' aren't
+        other = self._dnssec_key(
+            257, 'AQOeiiR0GOMYkDshWoSKz9XzfwJr1AYtsmx3TGkJaNXVbfi/2pHm822a'
+        )
+        for state in ('active', None):
+            provider.dnssec_keys_data['example.net.'] = [
+                {'dnskey': self._dnssec_key(257), 'state': state},
+                {'dnskey': other, 'state': 'published'},
+                {'dnskey': self._dnssec_key(385), 'state': 'retired'},
+            ]
+            with self.assertLogs('DnssecProvider', level='INFO') as logs:
+                self.assertEqual([ds], provider._dnssec_log_ds(zone))
+            self.assertEqual(
+                [
+                    'INFO:DnssecProvider:DS for example.net., publish at the '
+                    'parent only once test serves the delegation for the '
+                    f'zone: {self.DNSSEC_KSK_DS}'
+                ],
+                logs.output,
+            )
+
+        # nothing left after skipping them is the same as no keys yet
+        for state in ('published', 'retired'):
+            provider.dnssec_keys_data['example.net.'] = [
+                {'dnskey': self._dnssec_key(257), 'state': state}
+            ]
+            with self.assertLogs('DnssecProvider', level='INFO') as logs:
+                self.assertEqual([], provider._dnssec_log_ds(zone))
+            self.assertEqual(
+                [
+                    'INFO:DnssecProvider:DNSSEC keys for example.net. are not '
+                    'available yet, its DS records can be retrieved later'
+                ],
+                logs.output,
+            )
 
         # no keys yet
         provider = DnssecProvider('test')
@@ -1450,7 +1615,14 @@ class TestBaseProvider(TestCase):
     def test_dnssec_operations_cant_stop_signing(self):
         provider = DnssecProvider('test', strict_supports=False)
         provider.SUPPORTS_DNSSEC_DS_WITHDRAWAL = True
-        for signing in (True, None):
+        # signed, and unknown or not signed, e.g. a zone that doesn't exist
+        # yet at a provider that always signs, it'll be signed once it's
+        # created, still a problem, but don't claim it's signed
+        for signing, fallback in (
+            (True, 'leaving it signed'),
+            (None, 'leaving signing as is'),
+            (False, 'leaving signing as is'),
+        ):
             with self.assertLogs('DnssecProvider', 'WARNING') as lc:
                 self.assertEqual(
                     [],
@@ -1461,26 +1633,10 @@ class TestBaseProvider(TestCase):
             self.assertEqual(
                 [
                     'WARNING:DnssecProvider:DNSSEC can not be disabled for '
-                    'unit.tests.; leaving it signed'
+                    f'unit.tests.; {fallback}'
                 ],
                 lc.output,
             )
-        # not signed, e.g. a zone that doesn't exist yet at a provider that
-        # always signs, it'll be signed once it's created, still a problem
-        with self.assertLogs('DnssecProvider', 'WARNING') as lc:
-            self.assertEqual(
-                [],
-                self._dnssec_ops(
-                    provider, False, signing=False, can_stop_signing=False
-                ),
-            )
-        self.assertEqual(
-            [
-                'WARNING:DnssecProvider:DNSSEC can not be disabled for '
-                'unit.tests.; leaving it signed'
-            ],
-            lc.output,
-        )
 
         provider = DnssecProvider('test', strict_supports=True)
         for signing in (True, False, None):

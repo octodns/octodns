@@ -4,6 +4,7 @@
 
 from base64 import b64decode, b64encode
 from binascii import Error as BinasciiError
+from hashlib import sha1, sha256, sha384
 
 import dns.dnssec
 import dns.name
@@ -28,9 +29,9 @@ class DnskeyValue(EqualityTupleMixin, dict):
 
     Fields:
 
-    - **flags**: int, 257 for a key with the SEP bit set (typically a KSK or
-      CSK), 256 for a ZSK
-    - **protocol**: int, always 3 in practice
+    - **flags**: int, 257 for a zone key with the SEP bit set (typically a
+      KSK or CSK), 256 for a ZSK, see :attr:`ds_eligible`
+    - **protocol**: int, must be 3
     - **algorithm**: int, the DNSSEC algorithm number, e.g. 13 for ECDSA P-256
       with SHA-256
     - **public_key**: str, base64 encoded public key with any whitespace
@@ -41,11 +42,21 @@ class DnskeyValue(EqualityTupleMixin, dict):
     '''
 
     # https://www.rfc-editor.org/rfc/rfc4034.html#section-2.1.1
+    ZONE_KEY_FLAG = 0x0100
     SEP_FLAG = 0x0001
+    # https://www.rfc-editor.org/rfc/rfc5011.html#section-7
+    REVOKE_FLAG = 0x0080
+
+    # https://www.rfc-editor.org/rfc/rfc4034.html#section-2.1.2
+    PROTOCOL = 3
 
     # DS digest types ds() can compute, SHA-1 (1) is deliberately not offered,
     # see RFC 8624 section 3.3
     DS_DIGEST_TYPES = {2: 'SHA-256', 4: 'SHA-384'}
+
+    # DS digest types matches_ds() can verify, SHA-1 included since a parent
+    # may still publish one
+    _DS_DIGESTS = {1: sha1, 2: sha256, 4: sha384}
 
     _int_fields = (('flags', 65535), ('protocol', 255), ('algorithm', 255))
 
@@ -100,9 +111,16 @@ class DnskeyValue(EqualityTupleMixin, dict):
                 raise ValueError(
                     f'invalid DNSKEY {field} "{init[field]}", must be 0-{maximum}'
                 )
+        if init['protocol'] != self.PROTOCOL:
+            raise ValueError(
+                f'invalid DNSKEY protocol "{init["protocol"]}", must be {self.PROTOCOL}'
+            )
         if 'public_key' not in value:
             raise ValueError('invalid DNSKEY, missing public_key')
-        public_key = ''.join(str(value['public_key']).split())
+        public_key = value['public_key']
+        if not isinstance(public_key, str):
+            raise ValueError('invalid DNSKEY public_key, expected a string')
+        public_key = ''.join(public_key.split())
         try:
             decoded = b64decode(public_key, validate=True)
         except BinasciiError:
@@ -140,6 +158,17 @@ class DnskeyValue(EqualityTupleMixin, dict):
         :rtype: bool
         '''
         return bool(self.flags & self.SEP_FLAG)
+
+    @property
+    def ds_eligible(self):
+        '''
+        True when a DS record at the parent may refer to this key: the Zone
+        Key and SEP flags are set and the REVOKE flag isn't.
+
+        :rtype: bool
+        '''
+        mask = self.ZONE_KEY_FLAG | self.SEP_FLAG | self.REVOKE_FLAG
+        return self.flags & mask == self.ZONE_KEY_FLAG | self.SEP_FLAG
 
     def _rdata(self):
         return DNSKEY(
@@ -196,6 +225,36 @@ class DnskeyValue(EqualityTupleMixin, dict):
                 'digest': ds.digest.hex(),
             }
         )
+
+    def matches_ds(self, zone_name, ds):
+        '''
+        Check whether a DS record refers to this key.
+
+        Compares the key tag and algorithm and verifies the digest, see RFC
+        4034 section 5.1.4. Digest types 1 (SHA-1), 2 (SHA-256) and 4
+        (SHA-384) can be verified.
+
+        :param zone_name: The key's owner name, the zone's name, e.g.
+                          ``example.com.``. A name without a trailing dot is
+                          treated as absolute.
+        :type zone_name: str
+        :param ds: The DS value to check.
+        :type ds: octodns.record.ds.DsValue
+
+        :return: True if it refers to this key, False if it doesn't, None if
+                 its digest type can't be verified.
+        :rtype: bool or None
+        '''
+        digest = self._DS_DIGESTS.get(ds.digest_type)
+        if digest is None:
+            return None
+        if ds.key_tag != self.key_tag or ds.algorithm != self.algorithm:
+            return False
+        # canonical (lower-cased) owner name wire format followed by the
+        # DNSKEY RDATA wire format
+        data = dns.name.from_text(zone_name).to_digestable()
+        data += self._rdata().to_digestable()
+        return digest(data).hexdigest() == ds.digest.lower()
 
     def to_rdata_text(self):
         '''Render this DNSKEY value as one RDATA presentation string.
