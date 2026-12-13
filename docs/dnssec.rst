@@ -91,8 +91,9 @@ state, doesn't change it, and doesn't warn about it.
    signing. It doesn't mean octoDNS has verified that the target is unsigned.
    Removing a target from the list doesn't stop signing there.
 
-   octoDNS doesn't check a target left out of the list at all, so the
-   guardrails below don't cover it. While a DS is published at the parent, a
+   A target left out of the list is left out of the signing checks below, and
+   octoDNS never asks it for its signing state. It still has to be a
+   configured provider. While a DS is published at the parent, a
    target left out of the list must not be in the zone's delegation, in the
    parent's NS records for the zone or the zone's apex NS records. Resolvers
    that reach its nameservers get unsigned answers and treat the zone as bogus.
@@ -126,8 +127,9 @@ targets, the ones that ``dnssec.enabled`` applies to:
 - At most one active target can sign the zone, because multi-signer DNSSEC
   isn't supported.
 
-Targets left out of ``dnssec.targets`` aren't checked, see the warning under
-`dnssec.targets`_.
+Targets left out of ``dnssec.targets`` are left out of these checks and
+octoDNS never asks them for their signing state, see the warning under
+`dnssec.targets`_. They still have to be configured providers, see below.
 
 These checks run for each zone that takes part in an ``octodns-sync``, against
 all of the zone's configured targets, not only the ones selected for the run.
@@ -224,7 +226,7 @@ Enabling DNSSEC on a zone
 
    After enabling, the provider logs the DS records to publish, for example::
 
-     DnssecProvider DS for dnssec.tests., publish at the parent only once signer serves the delegation for the zone: 55648 13 2 7803ae5d237c5397e151b0c362b8dbf49867673bc090764faeaab86f23f379b4
+     DnssecProvider DS for dnssec.tests., publish at the parent only once signer's nameservers are the only ones in the zone's delegation: 55648 13 2 7803ae5d237c5397e151b0c362b8dbf49867673bc090764faeaab86f23f379b4
 
    If the provider hasn't generated the keys yet, it logs that they aren't
    available yet instead.
@@ -340,11 +342,14 @@ a DS line explains it:
   A DS that the parent publishes for this key, but that octoDNS didn't
   compute, for example one with a different digest type.
 
-``don't publish, the target isn't signing``, ``don't publish, the target's signing state is unknown``, ``don't publish yet, a DNSSEC operation is in progress``, ``don't publish, DS withdrawal requested``, ``don't publish, the key is retired``, ``don't publish, the key isn't in the zone's DNSKEY set``, ``don't publish, SHA-1 must not be used for a DS``
+``don't publish, the target isn't signing``, ``don't publish, the target's signing state is unknown``, ``don't publish yet, a DNSSEC operation is in progress``, ``don't publish, DS withdrawal requested``, ``don't publish, the key is retired``, ``don't publish, the key isn't in the zone's DNSKEY set``, ``don't publish, SHA-1 must not be used for a DS``, ``don't publish, digest type 3 isn't suitable for a DS``
   Don't publish this DS at the parent now. Only the first reason that applies
   is shown, the target's state first, then the key's, then the DS's digest
-  type. RFC 8624 says SHA-1 (digest type 1) must not be used for a DS, and
-  only a provider's DS for a key reported only by its DS records can be one.
+  type. Only SHA-256 (2) and SHA-384 (4) are suitable for a DS, RFC 8624 says
+  SHA-1 (1) and GOST (3) must not be used. A SHA-1 DS gets the SHA-1 reason,
+  and a DS with any other digest type gets the second digest-type reason,
+  which names the type. Only a provider's DS for a key reported only by its
+  DS records can have one of these digest types.
 
 ``the key isn't active, only publish to pre-publish a rollover``
   The key is in the zone's DNSKEY set but the provider isn't signing with it
@@ -695,9 +700,11 @@ Hooks
   to publish. Leave out DS-only keys that a DS at the parent shouldn't refer
   to, such as a revoked key. ``role`` is the only other signal octoDNS has, so
   a DS-only key with ``role: zsk`` raises a ``ProviderException``: a DS doesn't
-  refer to a ZSK. octoDNS reports a DS-only key's SHA-1 DS records, but
-  doesn't log them for publishing, and ``octodns-dnssec`` marks them
-  ``don't publish, SHA-1 must not be used for a DS``.
+  refer to a ZSK. octoDNS reports a DS-only key's DS records with a digest
+  type other than SHA-256 or SHA-384, but doesn't log them for publishing,
+  and logs a warning for a key that has only such DS records.
+  ``octodns-dnssec`` marks them ``don't publish``, see
+  `The octodns-dnssec command`_.
 
   Leave out key tags, octoDNS works them out. Leave out a key whose public key
   or DS isn't available yet, and DNSKEYs imported from other signers. Any
@@ -717,8 +724,9 @@ operation in order. ``plan.meta`` may be ``None``, and a plan may carry
 operations with no record changes. If ``plan.exists`` is ``False``, create
 the zone before you enable signing. After ``enable``, call
 :meth:`~octodns.provider.base.BaseProvider._dnssec_log_ds` to log the DS
-records for the operator. It never raises. It skips SHA-1 DS records, and
-logs a warning instead for a key that has only SHA-1 ones.
+records for the operator. It never raises. It skips DS records with a digest
+type other than SHA-256 or SHA-384, and logs a warning instead for a key that
+has only such DS records.
 
 Provider-specific constraints while signing, such as a TTL cap, belong in
 ``_process_desired_zone``. By the time it runs, ``desired.dnssec`` is already
