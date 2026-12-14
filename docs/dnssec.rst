@@ -739,21 +739,23 @@ Hooks
   - ``role``: ``ksk``, ``zsk``, or ``csk``. Optional; inferred from the flags
     when missing, ``ksk`` for a key without a ``dnskey``. A key without a
     ``dnskey`` can't be ``zsk``.
-  - ``state``: one of these. Optional, but set it whenever your API can
-    tell. Leave it out only when every key you report is in the zone's
-    DNSKEY set.
+  - ``state``: a :class:`~octodns.provider.base.DnssecKeyState` member or its
+    plain string value, ``'active'`` for example. Both are accepted, and
+    ``dnssec_keys`` returns members. Optional, but set it whenever your API
+    can tell. Leave it out only when every key you report is in the zone's
+    DNSKEY set. The states are:
 
-    - ``active``: in the zone's DNSKEY set and used for signing.
-    - ``published``: in the DNSKEY set but not used for signing yet, for
+    - ``DnssecKeyState.ACTIVE``: in the zone's DNSKEY set and used for signing.
+    - ``DnssecKeyState.PUBLISHED``: in the DNSKEY set but not used for signing yet, for
       example pre-published for a rollover or a standby key.
-    - ``retired``: no longer used for signing and on its way out, whether or
+    - ``DnssecKeyState.RETIRED``: no longer used for signing and on its way out, whether or
       not it's still in the DNSKEY set.
-    - ``unpublished``: held by the provider but not in the zone's DNSKEY set,
+    - ``DnssecKeyState.UNPUBLISHED``: held by the provider but not in the zone's DNSKEY set,
       whether or not the provider signs with it. Use this, not a missing
       state, for a key your API says isn't published.
 
     When your API only says a key is inactive and can't tell a pre-published
-    key from a leftover one, use ``retired``.
+    key from a leftover one, use ``RETIRED``.
 
   The DS to publish at the parent is that of an ``active`` key, or one without
   a state. A ``published`` key's DS is only for pre-publishing a rollover. A
@@ -832,7 +834,11 @@ Skeleton
 
    from logging import getLogger
 
-   from octodns.provider.base import BaseProvider, DnssecOperation
+   from octodns.provider.base import (
+       BaseProvider,
+       DnssecKeyState,
+       DnssecOperation,
+   )
 
 
    class ExampleProvider(BaseProvider):
@@ -860,12 +866,13 @@ Skeleton
            }
 
        # the API's key statuses, INACTIVE can't tell a pre-published key
-       # from a leftover one, so it's retired
+       # from a leftover one, so it's retired. Plain strings such as
+       # 'active' work here too
        KEY_STATES = {
-           'ACTIVE': 'active',
-           'STANDBY': 'published',
-           'RETIRING': 'retired',
-           'INACTIVE': 'retired',
+           'ACTIVE': DnssecKeyState.ACTIVE,
+           'STANDBY': DnssecKeyState.PUBLISHED,
+           'RETIRING': DnssecKeyState.RETIRED,
+           'INACTIVE': DnssecKeyState.RETIRED,
        }
 
        def _dnssec_keys(self, zone):
