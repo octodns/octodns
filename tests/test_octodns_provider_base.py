@@ -4,6 +4,7 @@
 
 from json import dumps, loads
 from logging import getLogger
+from pprint import pformat
 from unittest import TestCase
 from unittest.mock import MagicMock, call
 
@@ -11,7 +12,7 @@ from helpers import DnssecProvider
 
 from octodns.processor.base import BaseProcessor
 from octodns.provider import ProviderException, SupportsException
-from octodns.provider.base import BaseProvider
+from octodns.provider.base import BaseProvider, DnssecOperation
 from octodns.provider.plan import Plan, UnsafePlan
 from octodns.record import Create, Delete, Record, Update
 from octodns.record.dnskey import DnskeyValue
@@ -1095,10 +1096,35 @@ class TestBaseProvider(TestCase):
             str(ctx.exception),
         )
 
+    def test_dnssec_operation_enum(self):
+        self.assertEqual(
+            {'enable', 'withdraw_ds', 'stop_signing'},
+            {op.value for op in DnssecOperation},
+        )
+        self.assertEqual('enable', DnssecOperation.ENABLE)
+        self.assertEqual('withdraw_ds', DnssecOperation.WITHDRAW_DS)
+        self.assertEqual('stop_signing', DnssecOperation.STOP_SIGNING)
+        self.assertEqual(DnssecOperation.ENABLE, 'enable')
+        self.assertNotEqual(DnssecOperation.ENABLE, 'stop_signing')
+        self.assertEqual(hash('enable'), hash(DnssecOperation.ENABLE))
+        self.assertIn(DnssecOperation.ENABLE, ['enable'])
+        self.assertIn('enable', [DnssecOperation.ENABLE])
+        self.assertIn('withdraw_ds', {DnssecOperation.WITHDRAW_DS})
+        self.assertIs(DnssecOperation.ENABLE, DnssecOperation('enable'))
+        self.assertEqual('enable', str(DnssecOperation.ENABLE))
+        self.assertEqual('enable', f'{DnssecOperation.ENABLE}')
+        self.assertEqual("'enable'", repr(DnssecOperation.ENABLE))
+        meta = {'dnssec': {'operations': [DnssecOperation.ENABLE]}}
+        self.assertEqual(
+            "{'dnssec': {'operations': ['enable']}}", pformat(meta)
+        )
+        self.assertEqual('{"dnssec": {"operations": ["enable"]}}', dumps(meta))
+        self.assertEqual(
+            '["withdraw_ds", "stop_signing"]',
+            dumps([DnssecOperation.WITHDRAW_DS, DnssecOperation.STOP_SIGNING]),
+        )
+
     def test_dnssec_ops_constants(self):
-        self.assertEqual('enable', BaseProvider.DNSSEC_OP_ENABLE)
-        self.assertEqual('withdraw_ds', BaseProvider.DNSSEC_OP_WITHDRAW_DS)
-        self.assertEqual('stop_signing', BaseProvider.DNSSEC_OP_STOP_SIGNING)
         self.assertFalse(HelperProvider().SUPPORTS_DNSSEC_DS_WITHDRAWAL)
 
     def test_dnssec_normalize_state(self):
@@ -2057,7 +2083,7 @@ class TestBaseProvider(TestCase):
 
     def test_dnssec_operations_enable(self):
         provider = DnssecProvider('test')
-        enable = [provider.DNSSEC_OP_ENABLE]
+        enable = [DnssecOperation.ENABLE]
 
         # already signed
         self.assertEqual([], self._dnssec_ops(provider, True, signing=True))
@@ -2083,7 +2109,7 @@ class TestBaseProvider(TestCase):
 
     def test_dnssec_operations_disable(self):
         provider = DnssecProvider('test')
-        stop = [provider.DNSSEC_OP_STOP_SIGNING]
+        stop = [DnssecOperation.STOP_SIGNING]
 
         # not signed, nothing to do
         self.assertEqual([], self._dnssec_ops(provider, False, signing=False))
@@ -2105,12 +2131,12 @@ class TestBaseProvider(TestCase):
         # first step withdraws the DS, never alongside stop_signing
         for signing in (True, None):
             self.assertEqual(
-                [provider.DNSSEC_OP_WITHDRAW_DS],
+                [DnssecOperation.WITHDRAW_DS],
                 self._dnssec_ops(provider, False, signing=signing),
             )
         # once requested, the next step stops signing
         self.assertEqual(
-            [provider.DNSSEC_OP_STOP_SIGNING],
+            [DnssecOperation.STOP_SIGNING],
             self._dnssec_ops(
                 provider, False, signing=True, ds_withdrawal_requested=True
             ),
@@ -2129,7 +2155,7 @@ class TestBaseProvider(TestCase):
 
         # the DS withdrawal is still planned while the parent has a DS
         self.assertEqual(
-            [provider.DNSSEC_OP_WITHDRAW_DS],
+            [DnssecOperation.WITHDRAW_DS],
             self._dnssec_ops(
                 provider, False, signing=True, parent_ds_seen=True
             ),
@@ -2150,7 +2176,7 @@ class TestBaseProvider(TestCase):
         # gone, or unknown, stop signing
         for parent_ds_seen in (False, None):
             self.assertEqual(
-                [provider.DNSSEC_OP_STOP_SIGNING],
+                [DnssecOperation.STOP_SIGNING],
                 self._dnssec_ops(
                     provider,
                     False,
@@ -2180,7 +2206,7 @@ class TestBaseProvider(TestCase):
         )
         # enabling isn't affected
         self.assertEqual(
-            [provider.DNSSEC_OP_ENABLE],
+            [DnssecOperation.ENABLE],
             self._dnssec_ops(
                 provider, True, signing=False, parent_ds_seen=True
             ),
