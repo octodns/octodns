@@ -10,7 +10,7 @@ from sys import exit, stdout
 from octodns.cmds.args import ArgumentParser
 from octodns.idna import idna_decode
 from octodns.manager import Manager
-from octodns.provider.base import BaseProvider
+from octodns.provider.base import BaseProvider, DnssecKeyState
 from octodns.record.dnskey import DnskeyValue
 
 
@@ -56,15 +56,15 @@ def publish_blocker(state, key, ds):
     blocker = BaseProvider.dnssec_ds_blocker(state)
     if blocker:
         return f'don\'t publish, {blocker}'
-    if key['state'] == 'retired':
+    if key['state'] == DnssecKeyState.RETIRED:
         return 'don\'t publish, the key is retired'
-    if key['state'] == 'unpublished':
+    if key['state'] == DnssecKeyState.UNPUBLISHED:
         return 'don\'t publish, the key isn\'t in the zone\'s DNSKEY set'
     if ds.digest_type == 1:
         return 'don\'t publish, SHA-1 must not be used for a DS'
     if ds.digest_type not in DnskeyValue.DS_DIGEST_TYPES:
         return f'don\'t publish, digest type {ds.digest_type} isn\'t suitable for a DS'
-    if key['state'] == 'published':
+    if key['state'] == DnssecKeyState.PUBLISHED:
         return 'the key isn\'t active, only publish to pre-publish a rollover'
     return None
 
