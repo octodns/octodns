@@ -2848,7 +2848,7 @@ zones:
         signer = manager.providers['signer']
         plain = manager.providers['plain']
 
-        child = Zone('disable.tests.', [])
+        child = Zone('disable.tests.', [], dnssec={'enabled': False})
         stop = (
             signer,
             Plan(
@@ -2988,7 +2988,7 @@ zones:
         manager = Manager(get_config_filename('dnssec-disable.yaml'))
         signer = manager.providers['signer']
         signer2 = manager.providers['signer2']
-        zone = Zone('disable.tests.', [])
+        zone = Zone('disable.tests.', [], dnssec={'enabled': False})
 
         def plan(target, state):
             meta = {
@@ -3032,7 +3032,7 @@ zones:
         # unknown, False, missing, or a state that isn't a mapping leave it
         # to the lookup, as does another zone's report
         resolve_mock.side_effect = dns.resolver.NoAnswer()
-        other = Zone('other.tests.', [])
+        other = Zone('other.tests.', [], dnssec={'enabled': False})
         manager._dnssec_check_disables(
             [
                 plan(signer, {'signing': True, 'parent_ds_seen': None}),
@@ -3163,7 +3163,7 @@ zones:
     def test_dnssec_check_disables_meta_shapes(self, resolve_mock):
         manager = Manager(get_config_filename('dnssec-disable.yaml'))
         target = manager.providers['signer']
-        zone = Zone('disable.tests.', [])
+        zone = Zone('disable.tests.', [], dnssec={'enabled': False})
 
         def plan(meta):
             return (target, Plan(zone, zone, [], True, meta=meta))
@@ -3183,12 +3183,29 @@ zones:
                 plan({'dnssec': {'operations': ['withdraw_ds']}}),
             ]
         )
+        # nor is a provider's own dnssec meta on a zone that doesn't
+        # configure dnssec
+        unconfigured = Zone('disable.tests.', [])
+        manager._dnssec_check_disables(
+            [
+                (
+                    target,
+                    Plan(
+                        unconfigured,
+                        unconfigured,
+                        [],
+                        True,
+                        meta={'dnssec': {'operations': ['stop_signing']}},
+                    ),
+                )
+            ]
+        )
         resolve_mock.assert_not_called()
 
         # one lookup per zone across plans, each zone looked up
         resolve_mock.side_effect = dns.resolver.NoAnswer()
         disable = {'dnssec': {'enabled': False, 'operations': ['stop_signing']}}
-        other = Zone('other.tests.', [])
+        other = Zone('other.tests.', [], dnssec={'enabled': False})
         manager._dnssec_check_disables(
             [
                 plan(disable),

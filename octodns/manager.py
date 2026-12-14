@@ -1572,9 +1572,9 @@ class Manager(object):
 
         Stopping signing while a DS record exists at the parent makes the
         zone bogus to validating resolvers. Only plans whose
-        ``meta['dnssec']['operations']`` include
-        :attr:`BaseProvider.DNSSEC_OP_STOP_SIGNING` are checked, enabling and
-        DS withdrawal requests never are. For each zone that stops signing,
+        :attr:`Plan.dnssec_meta <octodns.provider.plan.Plan.dnssec_meta>`
+        operations include :attr:`BaseProvider.DNSSEC_OP_STOP_SIGNING` are
+        checked, enabling and DS withdrawal requests never are. For each zone that stops signing,
         before any plan applies:
 
         - Any plan in the batch that creates or updates the zone's DS records
@@ -1615,13 +1615,13 @@ class Manager(object):
         '''
         stopping = []
         for target, plan in plans:
-            meta = plan.meta
-            if not isinstance(meta, dict):
+            # only core's DNSSEC operations, a provider's own meta is never
+            # checked
+            dnssec_meta = plan.dnssec_meta
+            if not dnssec_meta:
                 continue
-            dnssec = meta.get('dnssec')
-            if not isinstance(dnssec, dict):
-                continue
-            operations = dnssec.get('operations')
+            dnssec = dnssec_meta['dnssec']
+            operations = dnssec['operations']
             if (
                 not isinstance(operations, list)
                 or BaseProvider.DNSSEC_OP_STOP_SIGNING not in operations
