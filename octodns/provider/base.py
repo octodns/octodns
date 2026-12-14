@@ -97,7 +97,8 @@ class BaseProvider(BaseSource):
     # standby, retired is no longer used for signing and on its way out,
     # whether or not it's still in the RRset, unpublished is held by the
     # provider but not in the RRset, whether or not it's used for signing.
-    # None means the provider can't tell.
+    # None means the key is in the RRset and the provider can't tell more,
+    # its DS is treated as one to publish.
     DNSSEC_KEY_ROLES = ('ksk', 'zsk', 'csk')
     DNSSEC_KEY_STATES = ('active', 'published', 'retired', 'unpublished')
 
@@ -704,8 +705,10 @@ class BaseProvider(BaseSource):
           RDATA presentation text, e.g. ``55648 13 2 <hex>``.
         - **role**: One of :attr:`DNSSEC_KEY_ROLES`, ``ksk``, ``zsk`` or
           ``csk``. Optional, inferred when missing, see :meth:`dnssec_keys`.
-        - **state**: One of :attr:`DNSSEC_KEY_STATES`. Optional, None means
-          the provider can't tell. The states are:
+        - **state**: One of :attr:`DNSSEC_KEY_STATES`. Optional. None, or
+          leaving it out, means the key is in the zone's DNSKEY RRset and the
+          provider can't tell more, its DS is treated as one to publish. The
+          states are:
 
           - ``active``: In the zone's DNSKEY RRset and used for signing.
           - ``published``: In the DNSKEY RRset but not (yet) used for
@@ -715,11 +718,11 @@ class BaseProvider(BaseSource):
           - ``unpublished``: Held by the provider but not in the zone's
             DNSKEY RRset, whether or not it's used for signing.
 
-          Set it whenever the provider's API can tell. None is only for a
-          key whose state the provider can't tell, and leave it out only
-          when every key reported is in the zone's DNSKEY RRset. A key the
-          provider knows isn't in the zone's DNSKEY RRset must be
-          ``unpublished``, not None, or its DS will be logged for publishing.
+          Set it whenever the provider's API can tell. Leave it out, or
+          None, only when every key reported is in the zone's DNSKEY RRset.
+          A key that isn't, or that the provider can't say is, must not be
+          reported without a state: use ``unpublished``, or don't report
+          the key, or its DS will be logged for publishing.
           When the API only says a key is inactive and can't tell a
           pre-published key from a leftover one, use ``retired``.
 
@@ -794,7 +797,8 @@ class BaseProvider(BaseSource):
           :attr:`octodns.record.dnskey.DnskeyValue.ds_eligible`) and ``zsk``
           otherwise, ``ksk`` for a key without a ``dnskey``.
         - **state**: ``active``, ``published``, ``retired``, ``unpublished``,
-          or None if the provider can't tell, see :meth:`_dnssec_keys`.
+          or None for a key in the DNSKEY RRset the provider can't tell
+          more about, see :meth:`_dnssec_keys`.
         - **ds**: A list of :class:`octodns.record.ds.DsValue`. With a
           ``dnskey``, one SHA-256 DS computed from it for a DS-eligible key,
           i.e. a zone key with the SEP flag set that isn't revoked, empty for
