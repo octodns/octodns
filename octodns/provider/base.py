@@ -2,6 +2,8 @@
 #
 #
 
+from enum import Enum
+
 from ..deprecation import deprecated
 from ..record.dnskey import DnskeyValue, parse_ds
 from ..record.rr import RdataParseError
@@ -9,6 +11,32 @@ from ..source.base import BaseSource
 from ..zone import Zone
 from . import ProviderException, SupportsException
 from .plan import Plan
+
+
+class DnssecOperation(str, Enum):
+    '''
+    A DNSSEC operation planned in ``plan.meta['dnssec']['operations']``.
+
+    Chosen by :meth:`BaseProvider._dnssec_operations`. Members are ``str``
+    subclasses that compare, hash, print and serialize as their plain string
+    values, so providers may compare them with, or return, plain strings.
+
+    - ``ENABLE``: Enable DNSSEC signing for the zone. Also covers cancelling a
+      pending DS withdrawal.
+    - ``WITHDRAW_DS``: Ask the provider to withdraw the zone's DS record(s)
+      from the parent ahead of stopping signing.
+    - ``STOP_SIGNING``: Stop signing the zone.
+    '''
+
+    ENABLE = 'enable'
+    WITHDRAW_DS = 'withdraw_ds'
+    STOP_SIGNING = 'stop_signing'
+
+    def __str__(self):
+        return self.value
+
+    def __repr__(self):
+        return repr(self.value)
 
 
 class BaseProvider(BaseSource):
@@ -75,12 +103,6 @@ class BaseProvider(BaseSource):
         - :class:`octodns.provider.yaml.YamlProvider`
         - :doc:`/zone_lifecycle`
     '''
-
-    # DNSSEC operations planned in plan.meta['dnssec']['operations'], see
-    # _dnssec_operations
-    DNSSEC_OP_ENABLE = 'enable'
-    DNSSEC_OP_WITHDRAW_DS = 'withdraw_ds'
-    DNSSEC_OP_STOP_SIGNING = 'stop_signing'
 
     # Optional _dnssec_state keys and their defaults, signing is required
     DNSSEC_STATE_DEFAULTS = {
@@ -436,7 +458,7 @@ class BaseProvider(BaseSource):
         configured, so it costs one extra lookup per zone per plan only when
         DNSSEC is configured. It isn't called for providers left out of the
         zone's ``dnssec.targets``. :meth:`_dnssec_log_ds` also calls it after
-        :attr:`DNSSEC_OP_ENABLE` is applied, and it's called when the zone's
+        :attr:`DnssecOperation.ENABLE <octodns.provider.base.DnssecOperation.ENABLE>` is applied, and it's called when the zone's
         DNSSEC details are reported, see
         :meth:`octodns.manager.Manager.dnssec_details`.
 
@@ -559,21 +581,21 @@ class BaseProvider(BaseSource):
         The default plans at most one step per sync:
 
         - Nothing while a provider-side operation is ``in_progress``.
-        - Enabling: :attr:`DNSSEC_OP_ENABLE` unless the zone is already signed
+        - Enabling: :attr:`DnssecOperation.ENABLE <octodns.provider.base.DnssecOperation.ENABLE>` unless the zone is already signed
           without a pending DS withdrawal. This also covers unknown signing
           state and cancelling a withdrawal.
         - Disabling: nothing if the provider can't stop signing (see
           :meth:`supports_warn_or_except`), whatever the zone's current
           signing state, since a provider that always signs will sign a zone
           that doesn't exist yet when it's created. Otherwise, for a zone that
-          is, or may be, signed, :attr:`DNSSEC_OP_WITHDRAW_DS` first when the provider
+          is, or may be, signed, :attr:`DnssecOperation.WITHDRAW_DS <octodns.provider.base.DnssecOperation.WITHDRAW_DS>` first when the provider
           supports DS withdrawal and hasn't requested it yet, and
-          :attr:`DNSSEC_OP_STOP_SIGNING` after that. The two are never
+          :attr:`DnssecOperation.STOP_SIGNING <octodns.provider.base.DnssecOperation.STOP_SIGNING>` after that. The two are never
           planned together.
         - Nothing, with a warning, in place of
-          :attr:`DNSSEC_OP_STOP_SIGNING` while ``parent_ds_seen`` is True.
+          :attr:`DnssecOperation.STOP_SIGNING <octodns.provider.base.DnssecOperation.STOP_SIGNING>` while ``parent_ds_seen`` is True.
           Signing stops in a later sync, once the provider no longer sees a
-          DS for the zone at its parent. :attr:`DNSSEC_OP_WITHDRAW_DS` is
+          DS for the zone at its parent. :attr:`DnssecOperation.WITHDRAW_DS <octodns.provider.base.DnssecOperation.WITHDRAW_DS>` is
           still planned while it's True. ``--force-dnssec-disable`` doesn't
           override this hold, the provider itself reports the DS.
 
@@ -581,7 +603,7 @@ class BaseProvider(BaseSource):
         provider-side precondition for enabling, e.g. a server capability or
         a key reference missing from its config, belongs in an override that
         calls ``super()._dnssec_operations(...)`` and raises
-        :class:`ProviderException` when :attr:`DNSSEC_OP_ENABLE` is in the
+        :class:`ProviderException` when :attr:`DnssecOperation.ENABLE <octodns.provider.base.DnssecOperation.ENABLE>` is in the
         result, rather than re-deriving this logic elsewhere.
 
         :param zone: The zone being planned.
@@ -594,7 +616,7 @@ class BaseProvider(BaseSource):
 
         :return: The operations to apply, in order. Empty if there is nothing
                  to do.
-        :rtype: list[str]
+        :rtype: list[DnssecOperation]
         '''
         if state['in_progress']:
             self.log.warning(
@@ -608,7 +630,7 @@ class BaseProvider(BaseSource):
                 and not state['ds_withdrawal_requested']
             ):
                 return []
-            return [self.DNSSEC_OP_ENABLE]
+            return [DnssecOperation.ENABLE]
         # Checked before the signing state, a provider that always signs will
         # sign a zone that doesn't exist yet as soon as it's created
         if not state['can_stop_signing']:
@@ -628,7 +650,7 @@ class BaseProvider(BaseSource):
             self.SUPPORTS_DNSSEC_DS_WITHDRAWAL
             and not state['ds_withdrawal_requested']
         ):
-            return [self.DNSSEC_OP_WITHDRAW_DS]
+            return [DnssecOperation.WITHDRAW_DS]
         if state['parent_ds_seen'] is True:
             # stopping signing while the parent still publishes a DS breaks
             # resolution, hold until the provider no longer sees it
@@ -637,7 +659,7 @@ class BaseProvider(BaseSource):
                 zone.decoded_name,
             )
             return []
-        return [self.DNSSEC_OP_STOP_SIGNING]
+        return [DnssecOperation.STOP_SIGNING]
 
     def _plan_dnssec_meta(self, desired):
         '''
@@ -954,7 +976,7 @@ class BaseProvider(BaseSource):
         parent.
 
         Intended to be called by providers from :meth:`_apply` after carrying
-        out :attr:`DNSSEC_OP_ENABLE`. It first gets the zone's state from
+        out :attr:`DnssecOperation.ENABLE <octodns.provider.base.DnssecOperation.ENABLE>`. It first gets the zone's state from
         :meth:`_dnssec_state`. Unless the zone is signing, with no DNSSEC
         operation in progress and no DS withdrawal requested, see
         :meth:`dnssec_ds_blocker`, no DS records are logged, just one INFO

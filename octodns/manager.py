@@ -25,7 +25,7 @@ from .merge import REGISTRY as merger_registry
 from .merge.base import BaseMerger
 from .processor.arpa import AutoArpa
 from .processor.meta import MetaProcessor
-from .provider.base import BaseProvider
+from .provider.base import BaseProvider, DnssecOperation
 from .provider.plan import DnssecDisableUnsafe, Plan
 from .provider.yaml import SplitYamlProvider, YamlProvider
 from .record import Create, Record, Update
@@ -1573,7 +1573,7 @@ class Manager(object):
         Stopping signing while a DS record exists at the parent makes the
         zone bogus to validating resolvers. Only plans whose
         :attr:`Plan.dnssec_meta <octodns.provider.plan.Plan.dnssec_meta>`
-        operations include :attr:`BaseProvider.DNSSEC_OP_STOP_SIGNING` are
+        operations include :attr:`DnssecOperation.STOP_SIGNING <octodns.provider.base.DnssecOperation.STOP_SIGNING>` are
         checked, enabling and DS withdrawal requests never are. For each zone that stops signing,
         before any plan applies:
 
@@ -1588,7 +1588,7 @@ class Manager(object):
           provider's own view that the parent publishes a DS for the zone,
           is refused, without a DNS query. The default
           :meth:`BaseProvider._dnssec_operations` doesn't plan
-          :attr:`BaseProvider.DNSSEC_OP_STOP_SIGNING` while it's True, it
+          :attr:`DnssecOperation.STOP_SIGNING <octodns.provider.base.DnssecOperation.STOP_SIGNING>` while it's True, it
           holds the disable with a warning instead, so this only refuses a
           provider whose own override plans it.
         - Otherwise one live DS lookup is made, shared across the zone's
@@ -1624,7 +1624,7 @@ class Manager(object):
             operations = dnssec['operations']
             if (
                 not isinstance(operations, list)
-                or BaseProvider.DNSSEC_OP_STOP_SIGNING not in operations
+                or DnssecOperation.STOP_SIGNING not in operations
             ):
                 continue
 
