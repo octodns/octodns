@@ -4489,7 +4489,7 @@ zones:
         parent_plan = Plan(parent, parent, [Create(ds)], True)
 
         # a child that only starts signing, no record changes
-        child = Zone('sub.unit.tests.', [])
+        child = Zone('sub.unit.tests.', [], dnssec={'enabled': True})
         child_plan = Plan(
             child, child, [], True, meta={'dnssec': {'operations': ['enable']}}
         )
@@ -4499,14 +4499,62 @@ zones:
         plans.sort(key=Manager._plan_keyer, reverse=True)
         # child first so it's signing before the parent publishes its DS
         self.assertEqual([child_plan, parent_plan], [p[1] for p in plans])
+        self.assertEqual(
+            len('sub.unit.tests.'), Manager._plan_keyer((target, child_plan))
+        )
 
-        # plans without a desired zone fall back to their changes
+        # record plans key on their first change's zone, as before, whether
+        # or not they have a desired zone or meta
+        self.assertEqual(
+            len('unit.tests.'), Manager._plan_keyer((target, parent_plan))
+        )
         self.assertEqual(
             len('unit.tests.'),
             Manager._plan_keyer((target, Plan(None, None, [Create(ds)], True))),
         )
         self.assertEqual(
+            len('unit.tests.'),
+            Manager._plan_keyer(
+                (
+                    target,
+                    Plan(
+                        child,
+                        child,
+                        [Create(ds)],
+                        True,
+                        meta={'dnssec': {'operations': ['enable']}},
+                    ),
+                )
+            ),
+        )
+
+        # plans without record changes or DNSSEC operations key 0, as
+        # before, including ones with only provider meta
+        self.assertEqual(
             0, Manager._plan_keyer((target, Plan(None, None, [], True)))
+        )
+        self.assertEqual(
+            0,
+            Manager._plan_keyer(
+                (target, Plan(child, child, [], True, meta={'tier': 'gold'}))
+            ),
+        )
+        # a provider's own dnssec meta on a zone without the setting
+        unconfigured = Zone('sub.unit.tests.', [])
+        self.assertEqual(
+            0,
+            Manager._plan_keyer(
+                (
+                    target,
+                    Plan(
+                        unconfigured,
+                        unconfigured,
+                        [],
+                        True,
+                        meta={'dnssec': {'operations': ['enable']}},
+                    ),
+                )
+            ),
         )
 
     def test_zone_ignore_subzone_adds(self):
@@ -4792,6 +4840,38 @@ zones:
             },
             got,
         )
+
+    def test_preprocess_zones_dynamic_sorted(self):
+        # these will be unused
+        environ['YAML_TMP_DIR'] = '/tmp'
+        environ['YAML_TMP_DIR2'] = '/tmp'
+        manager = Manager(get_config_filename('simple.yaml'))
+
+        mock_source = MagicMock()
+        mock_source.id = 'mm'
+        manager._get_sources = MagicMock()
+        manager._get_sources.return_value = [mock_source]
+
+        static = {'foo': 42}
+        config = {'bar': 43, 'glob': r'*'}
+        zones = {'static.com.': static, '*': config}
+        mock_source.list_zones.return_value = [
+            'c.com.',
+            'a.com.',
+            'static.com.',
+            'bb.com.',
+            'b.com.',
+            'aa.com.',
+        ]
+        got = manager._preprocess_zones(zones, sources=[])
+        # static zones stay first, dynamic matches are inserted in sorted
+        # order whatever order the source lists them in
+        self.assertEqual(
+            ['static.com.', 'a.com.', 'aa.com.', 'b.com.', 'bb.com.', 'c.com.'],
+            list(got.keys()),
+        )
+        self.assertEqual(static, got['static.com.'])
+        self.assertEqual(config, got['a.com.'])
 
     def test_preprocess_zones_regex(self):
         # these will be unused

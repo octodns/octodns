@@ -161,10 +161,11 @@ class MetaProcessor(BaseProcessor):
             # the only change is the meta record, and it's not meaningfully
             # changing so we don't actually want to make the update, meta should
             # only be enough to cause a plan on its own if the fields changed
-            if not plan.meta:
+            dnssec_meta = plan.dnssec_meta
+            if not dnssec_meta:
                 return None
-            # the plan has meta, e.g. DNSSEC operations, keep it and drop the
-            # no-op meta record update
+            # the plan has core DNSSEC operations, keep them and drop the
+            # no-op meta record update along with any other meta
             return Plan(
                 plan.existing,
                 plan.desired,
@@ -172,7 +173,7 @@ class MetaProcessor(BaseProcessor):
                 plan.exists,
                 plan.update_pcent_threshold,
                 plan.delete_pcent_threshold,
-                meta=plan.meta,
+                meta=dnssec_meta,
             )
 
         # There's more than one thing changing so meta should update and/or meta
