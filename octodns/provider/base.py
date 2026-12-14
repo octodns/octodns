@@ -13,10 +13,10 @@ from . import ProviderException, SupportsException
 from .plan import Plan
 
 
-# TODO: switch to enum.StrEnum once Python 3.11 is the minimum supported
-# version, it isn't available in 3.10. __str__ can go then, StrEnum provides
-# it. __repr__ has to stay, pformat uses it and plan output shows the plain
-# value.
+# TODO: switch DnssecOperation and DnssecKeyState to enum.StrEnum once Python
+# 3.11 is the minimum supported version, it isn't available in 3.10. __str__
+# can go then, StrEnum provides it. __repr__ has to stay, pformat uses it and
+# plan output shows the plain value.
 class DnssecOperation(str, Enum):
     '''
     A DNSSEC operation planned in ``plan.meta['dnssec']['operations']``.
@@ -35,6 +35,38 @@ class DnssecOperation(str, Enum):
     ENABLE = 'enable'
     WITHDRAW_DS = 'withdraw_ds'
     STOP_SIGNING = 'stop_signing'
+
+    def __str__(self):
+        return self.value
+
+    def __repr__(self):
+        return repr(self.value)
+
+
+# TODO: switch to enum.StrEnum, see the TODO above DnssecOperation.
+class DnssecKeyState(str, Enum):
+    '''
+    The state of a key in :meth:`BaseProvider._dnssec_keys`'s ``state``.
+
+    Members are ``str`` subclasses that compare, hash, print and serialize as
+    their plain string values, so providers may use, or return, plain strings.
+
+    - ``ACTIVE``: In the zone's DNSKEY RRset and used for signing.
+    - ``PUBLISHED``: In the DNSKEY RRset but not (yet) used for signing, e.g.
+      pre-published for a rollover or a standby key.
+    - ``RETIRED``: No longer used for signing and on its way out, whether or
+      not it's still in the DNSKEY RRset.
+    - ``UNPUBLISHED``: Held by the provider but not in the zone's DNSKEY
+      RRset, whether or not it's used for signing.
+
+    A missing state, or None, means the key is in the RRset and the provider
+    can't tell more, its DS is treated as one to publish.
+    '''
+
+    ACTIVE = 'active'
+    PUBLISHED = 'published'
+    RETIRED = 'retired'
+    UNPUBLISHED = 'unpublished'
 
     def __str__(self):
         return self.value
@@ -117,16 +149,9 @@ class BaseProvider(BaseSource):
         'provider_state': None,
     }
 
-    # Allowed _dnssec_keys role and state values, see _dnssec_keys. States:
-    # active is in the zone's DNSKEY RRset and used for signing, published is
-    # in the RRset but not (yet) used for signing, e.g. pre-published or
-    # standby, retired is no longer used for signing and on its way out,
-    # whether or not it's still in the RRset, unpublished is held by the
-    # provider but not in the RRset, whether or not it's used for signing.
-    # None means the key is in the RRset and the provider can't tell more,
-    # its DS is treated as one to publish.
+    # Allowed _dnssec_keys role values, see _dnssec_keys, states are
+    # DnssecKeyState.
     DNSSEC_KEY_ROLES = ('ksk', 'zsk', 'csk')
-    DNSSEC_KEY_STATES = ('active', 'published', 'retired', 'unpublished')
 
     def __init__(
         self,
@@ -729,7 +754,7 @@ class BaseProvider(BaseSource):
           RDATA presentation text, e.g. ``55648 13 2 <hex>``.
         - **role**: One of :attr:`DNSSEC_KEY_ROLES`, ``ksk``, ``zsk`` or
           ``csk``. Optional, inferred when missing, see :meth:`dnssec_keys`.
-        - **state**: One of :attr:`DNSSEC_KEY_STATES`. Optional. None, or
+        - **state**: A :class:`DnssecKeyState` or its plain string value. Optional. None, or
           leaving it out, means the key is in the zone's DNSKEY RRset and the
           provider can't tell more, its DS is treated as one to publish. The
           states are:
@@ -888,8 +913,13 @@ class BaseProvider(BaseSource):
             if role is not None and role not in self.DNSSEC_KEY_ROLES:
                 raise ProviderException(f'{prefix}, invalid role "{role}"')
             state = key.get('state')
-            if state is not None and state not in self.DNSSEC_KEY_STATES:
-                raise ProviderException(f'{prefix}, invalid state "{state}"')
+            if state is not None:
+                try:
+                    state = DnssecKeyState(state)
+                except ValueError:
+                    raise ProviderException(
+                        f'{prefix}, invalid state "{state}"'
+                    ) from None
             if dnskey is None:
                 if role == 'zsk':
                     raise ProviderException(
@@ -1034,7 +1064,10 @@ class BaseProvider(BaseSource):
         dss = []
         warned = False
         for key in keys:
-            if key['state'] not in ('active', None) or not key['ds']:
+            if (
+                key['state'] not in (DnssecKeyState.ACTIVE, None)
+                or not key['ds']
+            ):
                 continue
             key_dss = [
                 ds
