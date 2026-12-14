@@ -1560,9 +1560,11 @@ class Manager(object):
         alias = zone_config.get('alias')
         if alias:
             targets_config = self.config['zones'].get(alias) or {}
-        # Every configured target must resolve, sync only reports unknown
-        # targets that are eligible for the run, and a partial run must not
-        # change signing while part of the zone's configuration is unknown.
+        # This check applies whenever `enabled` is set, False included: every
+        # configured target must resolve. Sync only reports unknown targets
+        # that are eligible for the run, and a partial run must not change
+        # signing, in either direction, while part of the zone's
+        # configuration is unknown.
         targets = []
         for name in targets_config.get('targets') or []:
             try:
@@ -1572,6 +1574,7 @@ class Manager(object):
                     f'Zone {decoded_zone_name}, unknown target: {name}'
                 )
 
+        # The rest only applies to a zone that's being signed
         if dnssec['enabled'] is not True:
             return
 
