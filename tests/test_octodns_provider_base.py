@@ -12,7 +12,7 @@ from helpers import DnssecProvider
 
 from octodns.processor.base import BaseProcessor
 from octodns.provider import ProviderException, SupportsException
-from octodns.provider.base import BaseProvider, DnssecOperation
+from octodns.provider.base import BaseProvider, DnssecKeyState, DnssecOperation
 from octodns.provider.plan import Plan, UnsafePlan
 from octodns.record import Create, Delete, Record, Update
 from octodns.record.dnskey import DnskeyValue
@@ -1262,10 +1262,55 @@ class TestBaseProvider(TestCase):
 
     def test_dnssec_key_constants(self):
         self.assertEqual(('ksk', 'zsk', 'csk'), BaseProvider.DNSSEC_KEY_ROLES)
+        self.assertFalse(hasattr(BaseProvider, 'DNSSEC_KEY_STATES'))
+
+    def test_dnssec_key_state_enum(self):
         self.assertEqual(
-            ('active', 'published', 'retired', 'unpublished'),
-            BaseProvider.DNSSEC_KEY_STATES,
+            {'active', 'published', 'retired', 'unpublished'},
+            {state.value for state in DnssecKeyState},
         )
+        self.assertEqual('active', DnssecKeyState.ACTIVE)
+        self.assertEqual('published', DnssecKeyState.PUBLISHED)
+        self.assertEqual('retired', DnssecKeyState.RETIRED)
+        self.assertEqual('unpublished', DnssecKeyState.UNPUBLISHED)
+        self.assertEqual(DnssecKeyState.ACTIVE, 'active')
+        self.assertNotEqual(DnssecKeyState.ACTIVE, 'retired')
+        self.assertEqual(hash('active'), hash(DnssecKeyState.ACTIVE))
+        self.assertIn(DnssecKeyState.ACTIVE, ['active'])
+        self.assertIn('active', [DnssecKeyState.ACTIVE])
+        self.assertIn('retired', {DnssecKeyState.RETIRED})
+        self.assertIs(DnssecKeyState.ACTIVE, DnssecKeyState('active'))
+        self.assertEqual('active', str(DnssecKeyState.ACTIVE))
+        self.assertEqual('active', f'{DnssecKeyState.ACTIVE}')
+        self.assertEqual("'active'", repr(DnssecKeyState.ACTIVE))
+        key = {'state': DnssecKeyState.ACTIVE}
+        self.assertEqual("{'state': 'active'}", pformat(key))
+        self.assertEqual('{"state": "active"}', dumps(key))
+
+    def test_dnssec_keys_state_normalized(self):
+        zone = Zone('example.net.', [])
+        dnskey = f'257 3 13 {self.DNSSEC_KSK}'
+        for state in ('active', DnssecKeyState.ACTIVE):
+            provider = DnssecProvider(
+                'test',
+                dnssec_keys={
+                    'example.net.': [{'dnskey': dnskey, 'state': state}]
+                },
+            )
+            got = provider.dnssec_keys(zone)[0]['state']
+            self.assertIs(DnssecKeyState.ACTIVE, got)
+        for key in ({'dnskey': dnskey}, {'dnskey': dnskey, 'state': None}):
+            provider = DnssecProvider(
+                'test', dnssec_keys={'example.net.': [key]}
+            )
+            self.assertIsNone(provider.dnssec_keys(zone)[0]['state'])
+        provider = DnssecProvider(
+            'test',
+            dnssec_keys={'example.net.': [{'dnskey': dnskey, 'state': 'gone'}]},
+        )
+        with self.assertRaises(ProviderException) as ctx:
+            provider.dnssec_keys(zone)
+        self.assertTrue(str(ctx.exception).endswith('invalid state "gone"'))
 
     def test_dnssec_keys(self):
         zone = Zone('example.net.', [])
