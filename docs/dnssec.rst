@@ -635,9 +635,14 @@ remove it from the zone's ``targets``.
 Processors
 ----------
 
-DNSSEC operations travel in ``plan.meta``. A processor that implements
-``process_plan`` must copy ``plan.meta`` when it builds a new plan, and must
-not drop a plan that has ``meta`` but no record changes. See
+DNSSEC operations travel in ``plan.meta``.
+:attr:`Plan.dnssec_meta <octodns.provider.plan.Plan.dnssec_meta>` returns just
+those operations, and only when the zone configures ``dnssec.enabled``. A
+processor that implements ``process_plan`` must keep ``plan.dnssec_meta`` when
+it builds a new plan, and must not drop a plan that has ``plan.dnssec_meta``
+but no record changes. Whether to keep any other meta is up to the processor.
+The built-in ownership and meta processors keep only ``plan.dnssec_meta``, so
+syncs that don't configure DNSSEC behave as they did before. See
 :meth:`octodns.processor.base.BaseProcessor.process_plan`.
 
 For provider authors
