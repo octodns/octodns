@@ -77,6 +77,36 @@ class Plan(object):
         self.log.debug('__init__: %s', self.__repr__())
 
     @property
+    def dnssec_meta(self):
+        '''
+        The core DNSSEC part of this plan's meta, or None.
+
+        Core plans DNSSEC signing operations under ``meta['dnssec']`` only
+        when the desired zone configures ``dnssec.enabled``, see
+        :meth:`octodns.provider.base.BaseProvider._plan_dnssec_meta`. This
+        returns ``{'dnssec': self.meta['dnssec']}`` when the desired zone
+        configures ``dnssec.enabled`` and the meta has DNSSEC operations, and
+        None otherwise, so a provider's own meta that happens to use a
+        ``dnssec`` key isn't mistaken for core's.
+
+        Processors that build a new ``Plan``, or that would otherwise drop a
+        plan without record changes, use this to keep the DNSSEC operations
+        while leaving any other meta to the processor, as before.
+
+        :rtype: dict or None
+        '''
+        if self.desired is None or not isinstance(
+            self.desired.dnssec.get('enabled'), bool
+        ):
+            return None
+        if not isinstance(self.meta, dict):
+            return None
+        dnssec = self.meta.get('dnssec')
+        if not isinstance(dnssec, dict) or not dnssec.get('operations'):
+            return None
+        return {'dnssec': dnssec}
+
+    @property
     def data(self):
         return {'changes': [c.data for c in self.changes], 'meta': self.meta}
 
