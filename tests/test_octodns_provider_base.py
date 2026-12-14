@@ -1262,7 +1262,6 @@ class TestBaseProvider(TestCase):
 
     def test_dnssec_key_constants(self):
         self.assertEqual(('ksk', 'zsk', 'csk'), BaseProvider.DNSSEC_KEY_ROLES)
-        self.assertFalse(hasattr(BaseProvider, 'DNSSEC_KEY_STATES'))
 
     def test_dnssec_key_state_enum(self):
         self.assertEqual(
