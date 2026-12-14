@@ -139,9 +139,54 @@ class TestRecordTlsa(TestCase):
         with self.assertRaises(RdataParseError):
             TlsaValue.parse_rdata_text('1 2 3')
 
-        # 5th word won't parse
-        with self.assertRaises(RdataParseError):
-            TlsaValue.parse_rdata_text('1 2 3 abcd another')
+        # a 5th word is part of the certificate association data
+        self.assertEqual(
+            {
+                'certificate_usage': 1,
+                'selector': 2,
+                'matching_type': 3,
+                'certificate_association_data': 'abcdanother',
+            },
+            TlsaValue.parse_rdata_text('1 2 3 abcd another'),
+        )
+
+        # whitespace is allowed within the data, RFC 6698 section 2.3 example
+        rfc_data = (
+            '92003ba34942dc74152e2f2c408d29ec'
+            'a5a520e7f2e06bb944f4dca346baf63c'
+            '1b177615d466f6c4b71c216a50292bd5'
+            '8c9ebdd2f74e38fe51ffd48c43326cbc'
+        )
+        self.assertEqual(
+            {
+                'certificate_usage': 1,
+                'selector': 1,
+                'matching_type': 2,
+                'certificate_association_data': rfc_data,
+            },
+            TlsaValue.parse_rdata_text(
+                '1 1 2 92003ba34942dc74152e2f2c408d29ec '
+                'a5a520e7f2e06bb944f4dca346baf63c '
+                '1b177615d466f6c4b71c216a50292bd5 '
+                '8c9ebdd2f74e38fe51ffd48c43326cbc'
+            ),
+        )
+
+        # any run of spaces and tabs separates the fields, RFC 1035 section 5.1
+        self.assertEqual(
+            {
+                'certificate_usage': 1,
+                'selector': 1,
+                'matching_type': 2,
+                'certificate_association_data': rfc_data,
+            },
+            TlsaValue.parse_rdata_text(
+                ' 1  1\t2 92003ba34942dc74152e2f2c408d29ec\t'
+                'a5a520e7f2e06bb944f4dca346baf63c  '
+                '1b177615d466f6c4b71c216a50292bd5 '
+                '8c9ebdd2f74e38fe51ffd48c43326cbc '
+            ),
+        )
 
         # non-ints
         self.assertEqual(
