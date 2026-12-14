@@ -435,6 +435,50 @@ class TestPlanSafety(TestCase):
         self.assertEqual(update.existing.data, update_data['existing'])
         self.assertEqual(update.new.data, update_data['new'])
 
+    def test_dnssec_meta(self):
+        dnssec = {'state': {}, 'enabled': True, 'operations': ['enable']}
+        core = {'dnssec': dnssec}
+        mixed = {'dnssec': dnssec, 'tier': 'gold'}
+        configured = Zone('unit.tests.', [], dnssec={'enabled': True})
+        disabled = Zone('unit.tests.', [], dnssec={'enabled': False})
+        unconfigured = Zone('unit.tests.', [])
+        unset = Zone('unit.tests.', [], dnssec={'enabled': None})
+
+        # core DNSSEC meta with the zone setting
+        self.assertEqual(
+            core, Plan(configured, configured, [], True, meta=core).dnssec_meta
+        )
+        self.assertEqual(
+            core, Plan(disabled, disabled, [], True, meta=core).dnssec_meta
+        )
+        # only the dnssec key is returned out of mixed meta
+        self.assertEqual(
+            core, Plan(configured, configured, [], True, meta=mixed).dnssec_meta
+        )
+
+        # no desired zone
+        self.assertIsNone(Plan(None, None, [], True, meta=core).dnssec_meta)
+        # a provider's own dnssec meta without the zone setting
+        for desired in (unconfigured, unset):
+            self.assertIsNone(
+                Plan(desired, desired, [], True, meta=core).dnssec_meta
+            )
+        # no or non-dict meta
+        for meta in (None, 'dnssec', ['dnssec']):
+            self.assertIsNone(
+                Plan(configured, configured, [], True, meta=meta).dnssec_meta
+            )
+        # non-dict dnssec meta or no operations
+        for meta in (
+            {'tier': 'gold'},
+            {'dnssec': True},
+            {'dnssec': {'enabled': True}},
+            {'dnssec': {'enabled': True, 'operations': []}},
+        ):
+            self.assertIsNone(
+                Plan(configured, configured, [], True, meta=meta).dnssec_meta
+            )
+
 
 class TestPlanOutputFilename(TestCase):
     def test_plan_json_output_filename(self):
