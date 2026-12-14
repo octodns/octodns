@@ -268,7 +268,7 @@ class TlsaValue(EqualityTupleMixin, dict):
                 selector,
                 matching_type,
                 certificate_association_data,
-            ) = value.split(' ')
+            ) = value.split(None, 3)
         except ValueError:
             raise RdataParseError()
         try:
@@ -283,7 +283,10 @@ class TlsaValue(EqualityTupleMixin, dict):
             matching_type = int(matching_type)
         except ValueError:
             pass
-        certificate_association_data = unquote(certificate_association_data)
+        # whitespace is allowed within the hex data, RFC 6698 section 2.2
+        certificate_association_data = unquote(
+            ''.join(certificate_association_data.split())
+        )
         return {
             'certificate_usage': certificate_usage,
             'selector': selector,
