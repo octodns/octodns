@@ -798,7 +798,9 @@ Applying operations
 ...................
 
 In ``_apply``, read ``plan.meta['dnssec']['operations']`` and run each
-operation in order. ``plan.meta`` may be ``None``, and a plan may carry
+operation in order. The operations are
+:class:`~octodns.provider.base.DnssecOperation` members, ``str`` values that
+compare equal to plain strings such as ``'enable'``. ``plan.meta`` may be ``None``, and a plan may carry
 operations with no record changes. If ``plan.exists`` is ``False``, create
 the zone before you enable signing.
 
@@ -830,7 +832,7 @@ Skeleton
 
    from logging import getLogger
 
-   from octodns.provider.base import BaseProvider
+   from octodns.provider.base import BaseProvider, DnssecOperation
 
 
    class ExampleProvider(BaseProvider):
@@ -887,8 +889,8 @@ Skeleton
            if not dnssec:
                return
            for operation in dnssec['operations']:
-               if operation == self.DNSSEC_OP_ENABLE:
+               if operation == DnssecOperation.ENABLE:
                    self._client.enable_dnssec(desired.name)
                    self._dnssec_log_ds(desired)
-               elif operation == self.DNSSEC_OP_STOP_SIGNING:
+               elif operation == DnssecOperation.STOP_SIGNING:
                    self._client.disable_dnssec(desired.name)
