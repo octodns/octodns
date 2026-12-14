@@ -267,28 +267,49 @@ class TestMetaProcessor(TestCase):
 
     def test_process_plan_meta(self):
         proc = MetaProcessor('test')
-        meta = {'dnssec': {'operations': ['enable']}}
+        dnssec = {'state': {}, 'enabled': True, 'operations': ['enable']}
+        core = {'dnssec': dnssec}
+        mixed = {'dnssec': dnssec, 'tier': 'gold'}
+        provider = {'tier': 'gold'}
+        # core only plans DNSSEC operations when the zone configures it
+        desired = Zone('unit.tests.', [], dnssec={'enabled': True})
+        unconfigured = Zone('unit.tests.', [])
+        noop = Update(self.meta_up_to_date, self.meta_up_to_date)
 
-        # only a not-meaningful meta record update, but the plan has meta, e.g.
+        # only a not-meaningful meta record update, but the plan has core
         # DNSSEC operations, so it's kept with the no-op update removed
         plan = Plan(
             self.zone,
-            self.zone,
-            [Update(self.meta_up_to_date, self.meta_up_to_date)],
+            desired,
+            [noop],
             True,
             update_pcent_threshold=0.5,
             delete_pcent_threshold=0.6,
-            meta=meta,
+            meta=core,
         )
         got = proc.process_plan(plan, [], dummy_target)
         self.assertTrue(got)
         self.assertEqual([], got.changes)
-        self.assertEqual(meta, got.meta)
+        self.assertEqual(core, got.meta)
         self.assertIs(self.zone, got.existing)
-        self.assertIs(self.zone, got.desired)
+        self.assertIs(desired, got.desired)
         self.assertTrue(got.exists)
         self.assertEqual(0.5, got.update_pcent_threshold)
         self.assertEqual(0.6, got.delete_pcent_threshold)
+
+        # mixed meta keeps only the dnssec key
+        plan = Plan(self.zone, desired, [noop], True, meta=mixed)
+        got = proc.process_plan(plan, [], dummy_target)
+        self.assertEqual([], got.changes)
+        self.assertEqual(core, got.meta)
+
+        # provider-only meta is dropped along with the plan, as before
+        plan = Plan(self.zone, desired, [noop], True, meta=provider)
+        self.assertIsNone(proc.process_plan(plan, [], dummy_target))
+        # as is a provider's own dnssec meta when the zone doesn't configure
+        # it
+        plan = Plan(self.zone, unconfigured, [noop], True, meta=mixed)
+        self.assertIsNone(proc.process_plan(plan, [], dummy_target))
 
         # a meaningful meta update with meta is passed through as-is
         plan = Plan(
@@ -296,7 +317,7 @@ class TestMetaProcessor(TestCase):
             None,
             [Update(self.meta_needs_update, self.meta_up_to_date)],
             True,
-            meta=meta,
+            meta=mixed,
         )
         self.assertIs(plan, proc.process_plan(plan, [], dummy_target))
 
