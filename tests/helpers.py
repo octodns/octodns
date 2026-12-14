@@ -8,7 +8,7 @@ from shutil import rmtree
 from tempfile import mkdtemp
 
 from octodns.processor.base import BaseProcessor
-from octodns.provider.base import BaseProvider
+from octodns.provider.base import BaseProvider, DnssecOperation
 from octodns.provider.yaml import YamlProvider
 from octodns.record import Record
 from octodns.record.validator import RecordValidator, ValueValidator
@@ -190,10 +190,10 @@ class DnssecProvider(PlannableProvider):
         state = self.dnssec_state.setdefault(name, {'signing': False})
         for operation in dnssec['operations']:
             self.dnssec_applied.append((name, operation))
-            if operation == self.DNSSEC_OP_ENABLE:
+            if operation == DnssecOperation.ENABLE:
                 state['signing'] = True
                 state.pop('ds_withdrawal_requested', None)
-            elif operation == self.DNSSEC_OP_WITHDRAW_DS:
+            elif operation == DnssecOperation.WITHDRAW_DS:
                 state['ds_withdrawal_requested'] = True
             else:
                 state['signing'] = False
@@ -207,7 +207,7 @@ class DnssecStopSigningProvider(DnssecProvider):
     '''
 
     def _dnssec_operations(self, zone, state, enabled):
-        return [self.DNSSEC_OP_STOP_SIGNING]
+        return [DnssecOperation.STOP_SIGNING]
 
 
 class TestYamlProvider(YamlProvider):
