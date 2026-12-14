@@ -11,6 +11,10 @@ from . import ProviderException, SupportsException
 from .plan import Plan
 
 
+# TODO: switch to enum.StrEnum once Python 3.11 is the minimum supported
+# version, it isn't available in 3.10. __str__ can go then, StrEnum provides
+# it. __repr__ has to stay, pformat uses it and plan output shows the plain
+# value.
 class DnssecOperation(str, Enum):
     '''
     A DNSSEC operation planned in ``plan.meta['dnssec']['operations']``.
