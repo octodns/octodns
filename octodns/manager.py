@@ -99,10 +99,11 @@ class Manager(object):
     @classmethod
     def _plan_keyer(cls, p):
         plan = p[1]
-        # Key on the plan's zone so that plans without record changes, e.g. a
-        # child zone that only starts signing, still sort ahead of their
-        # parents
-        if plan.desired is not None:
+        # A plan with only DNSSEC operations, e.g. a child zone that only
+        # starts signing, keys on its zone so it still sorts ahead of its
+        # parent. Everything else keeps the original keying so existing
+        # plan order doesn't change.
+        if not plan.changes and plan.dnssec_meta:
             return len(plan.desired.name)
         return len(plan.changes[0].record.zone.name) if plan.changes else 0
 
@@ -985,7 +986,9 @@ class Manager(object):
                 '_preprocess_zones: name=%s, matches=%s', name, candidates
             )
 
-            for match in candidates:
+            # sorted so dynamic zones are inserted, and thus planned, in a
+            # consistent order from run to run
+            for match in sorted(candidates):
                 zones[match] = config
 
             # remove the dynamic config element so we don't try and populate it
