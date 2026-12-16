@@ -849,7 +849,8 @@ def _check_nameservers_answer(zone):
     return _check(
         'nameservers-answer',
         'ok',
-        f'All {len(zone.answered)} nameserver addresses answered for the zone',
+        'Every nameserver address answered for the zone, '
+        f'{len(zone.answered)} in all',
     )
 
 
@@ -892,8 +893,8 @@ def _check_nameservers_signed(zone):
         return _check(
             'nameservers-signed',
             'ok',
-            f'All {len(zone.signed)} nameserver addresses serve the zone '
-            'signed, with [[dnskey]] and [[rrsig]]',
+            'Every nameserver address serves the zone signed, with [[dnskey]] '
+            f'and [[rrsig]], {len(zone.signed)} in all',
         )
     if zone.has_ds:
         return _check(

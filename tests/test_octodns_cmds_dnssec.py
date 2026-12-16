@@ -1211,11 +1211,11 @@ VERIFY_SECURE = '''Zone signed.tests.
       The parent's delegation (the NS records at the parent that say which
         nameservers serve the zone) matches the zone's own NS records, 2
         nameservers
-      All 2 nameserver addresses answered for the zone
-      All 2 nameserver addresses serve the zone signed, with DNSKEY records (the
+      Every nameserver address answered for the zone, 2 in all
+      Every nameserver address serves the zone signed, with DNSKEY records (the
         zone's public keys, served by its own nameservers) and signatures (RRSIG
         records, which let resolvers check that an answer came from the key
-        holder unchanged)
+        holder unchanged), 2 in all
       Every DS record at the parent matches a key the nameservers serve, so the
         chain of trust holds
       The DNSKEY records are validly signed by the key the parent's DS record
@@ -1264,11 +1264,11 @@ VERIFY_PENDING = '''Zone signed.tests.
       The parent's delegation (the NS records at the parent that say which
         nameservers serve the zone) matches the zone's own NS records, 2
         nameservers
-      All 2 nameserver addresses answered for the zone
-      All 2 nameserver addresses serve the zone signed, with DNSKEY records (the
+      Every nameserver address answered for the zone, 2 in all
+      Every nameserver address serves the zone signed, with DNSKEY records (the
         zone's public keys, served by its own nameservers) and signatures (RRSIG
         records, which let resolvers check that an answer came from the key
-        holder unchanged)
+        holder unchanged), 2 in all
       The DNSKEY records are validly signed by one of the zone's keys
       The SOA record is validly signed by one of the zone's keys
       All of the zone's signatures are in their validity period, the first
@@ -1312,7 +1312,7 @@ VERIFY_BROKEN = '''Zone signed.tests.
       The parent has 1 DS record for the zone, found with the system's resolver,
         which may answer from its cache
       The parent's delegation matches the zone's own NS records, 2 nameservers
-      All 2 nameserver addresses answered for the zone
+      Every nameserver address answered for the zone, 2 in all
       Every DS record at the parent matches a key the nameservers serve, so the
         chain of trust (the DS record at the parent vouches for one of the
         zone's keys, and that key signs the zone's other keys) holds
