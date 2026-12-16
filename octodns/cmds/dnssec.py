@@ -235,7 +235,9 @@ def main():
         default=False,
         help='Look up each zone\'s DS records at its parent with a live DNS '
         'query, exits with status 1 after printing the report if any zone\'s '
-        'lookup failed. The status is also 1 if getting any target\'s DNSSEC '
+        'lookup failed. A "no DS" answer from the zone\'s own side of the '
+        'delegation, e.g. with split DNS, counts as a failed lookup. The '
+        'status is also 1 if getting any target\'s DNSSEC '
         'details failed, with or without this flag',
     )
     parser.add_argument(
