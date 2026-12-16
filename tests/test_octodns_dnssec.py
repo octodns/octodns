@@ -36,7 +36,7 @@ class TestResolverParentDs(TestCase):
 
     @patch('dns.resolver.resolve')
     def test_nxdomain(self, resolve_mock):
-        resolve_mock.side_effect = dns.resolver.NXDOMAIN(qnames=['unit.tests.'])
+        resolve_mock.side_effect = ds_no_answer('unit.tests.', nxdomain=True)
         with self.assertLogs('Dnssec', level='INFO') as logs:
             self.assertEqual([], resolver_parent_ds('unit.tests.'))
         self.assertEqual(
@@ -48,6 +48,41 @@ class TestResolverParentDs(TestCase):
             ],
             logs.output,
         )
+
+    @patch('dns.resolver.resolve')
+    def test_nxdomain_not_from_parent(self, resolve_mock):
+        # an NXDOMAIN is only trusted with an ancestor's SOA, like any other
+        # answer with no DS records
+        for exc, expected in (
+            (
+                ds_no_answer('unit.tests.', soa_owner=False, nxdomain=True),
+                'no SOA in its authority section',
+            ),
+            (
+                ds_no_answer(
+                    'unit.tests.', soa_owner='unit.tests.', nxdomain=True
+                ),
+                'came from the child side',
+            ),
+            (
+                ds_no_answer(
+                    'unit.tests.', soa_owner='other.example.', nxdomain=True
+                ),
+                'not one of the zone\'s ancestors',
+            ),
+            # no response at all to check
+            (
+                dns.resolver.NXDOMAIN(qnames=['unit.tests.']),
+                'no SOA in its authority section',
+            ),
+        ):
+            resolve_mock.side_effect = exc
+            with self.assertLogs('Dnssec', level='INFO') as logs:
+                with self.assertRaises(DsLookupError) as ctx:
+                    resolver_parent_ds('unit.tests.')
+            self.assertIn(expected, str(ctx.exception))
+            self.assertEqual(1, len(logs.output))
+            self.assertIn('DS lookup failed', logs.output[0])
 
     @patch('dns.resolver.resolve')
     def test_no_answer_parent_soa(self, resolve_mock):
