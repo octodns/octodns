@@ -1899,6 +1899,12 @@ class Manager(object):
           the key tag and algorithm of a key without a ``dnskey`` but a digest
           type it has no DS for, and all of them when a target has an
           ``error``, since its keys aren't known. None when ``parent_ds`` is.
+        - **parent_zone**: The IDNA encoded name of the zone the DS records
+          are published in: the closest enclosing zone in the config, after
+          dynamic zone expansion, when there is one, otherwise the zone's
+          immediate parent, ``.`` for a top-level domain.
+        - **parent_zone_configured**: Whether ``parent_zone`` is a zone in
+          the config, a bool.
 
         The lookup, :func:`octodns.dnssec.parent_ds`, is one resolver's view
         of the parent and may come from its cache, or with ``ds_lookup:
@@ -2113,6 +2119,10 @@ class Manager(object):
                     else:
                         parent_ds_unverified.append(ds)
 
+        parent_zone, parent_zone_configured = self._dnssec_parent_zone(
+            zone_name
+        )
+
         return {
             'enabled': dnssec.get('enabled'),
             'targets': target_details,
@@ -2121,7 +2131,28 @@ class Manager(object):
             'parent_ds_method': parent_ds_method,
             'parent_ds_unmatched': parent_ds_unmatched,
             'parent_ds_unverified': parent_ds_unverified,
+            'parent_zone': parent_zone,
+            'parent_zone_configured': parent_zone_configured,
         }
+
+    def _dnssec_parent_zone(self, zone_name):
+        '''
+        Find the zone a zone's DS records are published in, see
+        ``parent_zone`` in :meth:`dnssec_details`.
+
+        :param zone_name: The zone's (IDNA encoded) name, a configured zone.
+        :return: The parent zone's IDNA encoded name and whether it's a
+                 configured zone.
+        :rtype: tuple[str, bool]
+        '''
+        labels = zone_name[:-1].split('.')
+        # walk up from the immediate parent, the first configured zone that
+        # has this one as a sub-zone is the closest enclosing one
+        for i in range(1, len(labels)):
+            parent = '.'.join(labels[i:]) + '.'
+            if '.'.join(labels[:i]) in self.configured_sub_zones(parent):
+                return parent, True
+        return '.'.join(labels[1:]) + '.', False
 
     def get_zone(self, zone_name):
         if not zone_name[-1] == '.':

@@ -313,7 +313,20 @@ Enabling DNSSEC on a zone
    signed zone. If a target left out of ``dnssec.targets`` is in either NS
    set, take it out and wait at least the old NS TTL before you go on.
 
-#. Publish the DS record at the parent, usually through your registrar.
+#. Publish the DS record at the parent, usually through your registrar. If
+   octoDNS manages the parent zone, ``--output-format records`` writes the DS
+   records as an octoDNS record to paste into the parent zone's YAML file, see
+   `Records output`_::
+
+     octodns-dnssec --config-file=./config/production.yaml --output-format records example.com.
+
+   The same cautions apply as for any DS. Only publish it once the signing
+   target's nameservers are the only ones in the zone's delegation, see the
+   step above. A DS belongs at a delegation point, so the parent zone also
+   needs the zone's NS records. If the parent zone doesn't have them yet,
+   add them along with the DS. Don't publish the DS in the same sync that
+   stops signing the zone, octoDNS refuses that sync, see
+   `Safety checks before stopping signing`_.
 
 #. Verify it. The DS line shows ``; published at parent`` once the lookup
    finds it::
@@ -336,14 +349,15 @@ it doesn't load any zone's records.
 
 .. code-block:: text
 
-   octodns-dnssec --config-file CONFIG_FILE [--output-format {text,json}]
-                  [--check-parent] [zone ...]
+   octodns-dnssec --config-file CONFIG_FILE
+                  [--output-format {text,json,records}] [--check-parent]
+                  [zone ...]
 
 ``--config-file``
   The main config file. Required.
 
 ``--output-format``
-  ``text`` (default) or ``json``.
+  ``text`` (default), ``json``, or ``records``, see `Records output`_.
 
 ``--check-parent``
   Look up each zone's DS records at its parent with a live DNS query and
@@ -485,7 +499,10 @@ DS records. Each key's ``parent_ds`` lists the parent's DS records that match
 the key, and each zone has ``parent_ds``, ``parent_ds_error``,
 ``parent_ds_method``, ``parent_ds_unmatched``, and ``parent_ds_unverified``.
 ``parent_ds_method`` is the `manager.dnssec.ds_lookup`_ setting the lookup
-used. These are ``null`` without ``--check-parent``. Here's the DS-only key from above:
+used. These are ``null`` without ``--check-parent``. Each zone also has
+``parent_zone``, the zone its DS records are published in, see
+`Records output`_, and ``parent_zone_configured``, ``true`` when that zone is
+in the config. Here's the DS-only key from above:
 
 .. code-block:: json
 
@@ -508,6 +525,111 @@ used. These are ``null`` without ``--check-parent``. Here's the DS-only key from
    }
 
 See :meth:`octodns.manager.Manager.dnssec_details` for the full structure.
+
+Records output
+..............
+
+``--output-format records`` writes each zone's DS records as an octoDNS DS
+record, ready to paste into the parent zone's YAML file. For example:
+
+.. code-block:: yaml
+
+   # dnssec.example.com.: DS records for the parent zone, example.com.
+   # From target signer, key tag 55648. Publish only once signer's nameservers are
+   # the only ones in the zone's delegation.
+   dnssec:
+     type: DS
+     value:
+       algorithm: 13
+       digest: f619e7c118ec7241ec4090fa707c359cd14df10ef187ea97f674c166bd1832f7
+       digest_type: 2
+       key_tag: 55648
+
+The record's name is the zone's name relative to its parent zone. The parent
+zone is the closest enclosing zone in the config, after dynamic zone configs
+are expanded, so ``a.b.example.com.`` gets the name ``a.b`` when
+``example.com.`` is configured and ``b.example.com.`` isn't. When no enclosing
+zone is configured, the parent zone is the zone's immediate parent, ``.`` for
+a top-level domain, and the first comment ends ``not in this config``. An
+internationalized name is written in its UTF-8 form, as ``YamlProvider``
+writes record names.
+
+The record has a ``value`` for one DS and ``values`` for several, in the
+order a zone file has them. It has no ``ttl``, so the parent zone's default
+TTL applies. Add a ``ttl`` if the parent zone needs a different one.
+
+The record only holds DS records that are fine to publish, those with no
+reason not to in the text output. Every other DS is listed in a comment with
+its reason, using the same wording as the text output:
+
+.. code-block:: yaml
+
+   # a.b.example.com.: DS records for the parent zone, example.com.
+   # From target signer, key tags 3000, 55648. Publish only once signer's
+   # nameservers are the only ones in the zone's delegation.
+   # not included: 2000 13 2 3333333333333333333333333333333333333333333333333333333333333333 don't publish, the key is retired
+   # not included: 3000 13 1 1111111111111111111111111111111111111111 don't publish, SHA-1 must not be used for a DS
+   a.b:
+     type: DS
+     values:
+     - algorithm: 13
+       digest: '2222222222222222222222222222222222222222222222222222222222222222'
+       digest_type: 2
+       key_tag: 3000
+     - algorithm: 13
+       digest: 96ecb40269d0afcba7ac7f9e3887a182d8b92c1adca0eb5232bad9c7b257e0ec
+       digest_type: 2
+       key_tag: 55648
+
+A zone with nothing to publish gets comments only, saying why: no signing
+targets, a target whose details couldn't be had, with the error, a target
+with no keys yet, or the reason for each DS:
+
+.. code-block:: yaml
+
+   # nosigner.example.com.: DS records for the parent zone, example.com.
+   # Nothing to publish.
+   # No signing targets.
+
+   # pending.example.com.: DS records for the parent zone, example.com.
+   # Nothing to publish.
+   # not included: 55648 13 2 6f3a1b9f543d62f724f068084f4fe6cc8f4398a3bc39201ca63c11b693883667 don't publish, the target isn't signing
+
+With several signing targets, the record holds the DS records of all of them,
+the comments name each target and its keys, and each DS that isn't included
+names its target.
+
+With ``--check-parent``, comments add what the parent lookup found: which of
+the record's DS records are ``published at parent`` or ``not published at
+parent``, the parent's DS records for a reported key that aren't in the record,
+and the parent's DS records that match none of the keys or can't be checked
+against them. The record is the same either way:
+
+.. code-block:: yaml
+
+   # dnssec.example.com.: DS records for the parent zone, example.com.
+   # From target signer, key tag 55648. Publish only once signer's nameservers are
+   # the only ones in the zone's delegation.
+   # Parent DS lookup found 4 DS record(s), one resolver's view, it may be cached
+   # published at parent: 55648 13 2 f619e7c118ec7241ec4090fa707c359cd14df10ef187ea97f674c166bd1832f7
+   # at parent, not in this record: 55648 13 1 b4a76b6e9f14a3e13d16d495511c240227017063
+   # Parent DS records matching none of these keys:
+   #   12345 13 2 cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd
+   # Parent DS records that can't be checked against these keys:
+   #   55648 13 3 efefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefef
+   dnssec:
+     type: DS
+     value:
+       algorithm: 13
+       digest: f619e7c118ec7241ec4090fa707c359cd14df10ef187ea97f674c166bd1832f7
+       digest_type: 2
+       key_tag: 55648
+
+If the lookup failed, a ``Parent DS lookup failed`` comment gives the error.
+
+Zones are separated by a blank line and ordered by their record's name, so
+the output for several zones loads as one YAML file. Paste each record into
+its own parent zone's file.
 
 Exit status
 ...........
