@@ -280,10 +280,15 @@ _AUTO_ARPA_KWARGS = {
 def _manager_dnssec_def():
     # Manager-wide DNSSEC config. `strict` (default true) makes cross-target
     # DNSSEC guardrail violations errors, false logs them as warnings.
+    # `ds_lookup` picks how the parent's DS records are looked up, see
+    # octodns.dnssec.METHODS.
     return {
         'type': 'object',
         'additionalProperties': False,
-        'properties': {'strict': {'type': 'boolean'}},
+        'properties': {
+            'strict': {'type': 'boolean'},
+            'ds_lookup': {'enum': ['authoritative', 'resolver']},
+        },
     }
 
 

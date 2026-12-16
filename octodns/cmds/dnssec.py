@@ -129,6 +129,11 @@ def to_text(details, check_parent):
                 lines.append(
                     f'  Parent DS lookup failed: {zone["parent_ds_error"]}'
                 )
+            elif zone['parent_ds_method'] == 'authoritative':
+                lines.append(
+                    f'  Parent DS lookup found {len(parent_ds)} DS record(s), '
+                    'from the parent\'s authoritative servers'
+                )
             else:
                 lines.append(
                     f'  Parent DS lookup found {len(parent_ds)} DS record(s), '
@@ -234,8 +239,8 @@ def main():
         action='store_true',
         default=False,
         help='Look up each zone\'s DS records at its parent with a live DNS '
-        'query, exits with status 1 after printing the report if any zone\'s '
-        'lookup failed. A "no DS" answer from the zone\'s own side of the '
+        'query, made as manager.dnssec.ds_lookup sets, exits with status 1 '
+        'after printing the report if any zone\'s lookup failed. A "no DS" answer from the zone\'s own side of the '
         'delegation, e.g. with split DNS, counts as a failed lookup. The '
         'status is also 1 if getting any target\'s DNSSEC '
         'details failed, with or without this flag',

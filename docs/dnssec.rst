@@ -158,6 +158,54 @@ Whenever ``enabled`` is set, ``true`` or ``false``, every one of the zone's
 targets must be a configured provider. An unknown target always raises an
 error, whatever ``strict`` says.
 
+``manager.dnssec.ds_lookup``
+............................
+
+``manager.dnssec.ds_lookup`` sets how octoDNS looks up a zone's DS records at
+its parent, both for the safety checks before signing stops (see
+`Safety checks before stopping signing`_) and for
+``octodns-dnssec --check-parent``. It takes one of these values:
+
+``resolver`` (default)
+  Ask the system's recursive resolver. The answer is that resolver's view of
+  the parent and may come from its cache. With split DNS, the resolver may ask
+  an internal server instead of the public parent.
+
+``authoritative``
+  Ask the parent's authoritative servers directly. octoDNS starts at the root
+  servers, whose addresses are built in, and follows referrals down to the
+  servers for the zone's parent, without recursion. It never uses the system's
+  resolver, not even to find the nameservers' addresses, so neither split DNS
+  nor a resolver's cache affects the answer.
+
+.. code-block:: yaml
+
+   manager:
+     dnssec:
+       ds_lookup: authoritative
+
+Choose ``authoritative`` when the system's resolver can't be trusted to show
+the public parent, for example when internal servers serve the zone or its
+parent with split DNS, or when you don't want a cached answer.
+
+``authoritative`` has requirements and limits:
+
+- It needs outbound access to port 53, over UDP and TCP, to servers across the
+  internet. Many corporate networks only allow DNS through their own
+  resolvers.
+- It can't check a zone whose parent only exists in internal DNS, because the
+  public servers don't know about it.
+- It doesn't validate the responses with DNSSEC. It trusts the servers that
+  it's referred to.
+- It only accepts an answer from a server that's authoritative for one of the
+  zone's ancestors. Unreachable servers, timeouts, broken referrals, and
+  answers it can't trust all fail the lookup.
+
+There's no fallback to the system's resolver. A failed lookup refuses to stop
+signing, and ``--check-parent`` reports it as failed. A "no DS" answer is the
+parent's current answer. Resolvers may still have the old DS cached, so you
+still need to wait for its TTL to expire before signing stops.
+
 What a sync does
 ----------------
 
@@ -261,7 +309,8 @@ Enabling DNSSEC on a zone
 
      octodns-dnssec --config-file=./config/production.yaml --check-parent example.com.
 
-``--check-parent`` makes one live DNS query through the system's recursive
+``--check-parent`` makes one live DNS lookup, as set by
+`manager.dnssec.ds_lookup`_. By default it goes through the system's recursive
 resolver. The answer is that resolver's view of the parent and may come from
 its cache, so a recent change may not show yet. A "no DS" answer that comes
 from the zone's own side of the delegation instead of the parent's is
@@ -287,7 +336,7 @@ it doesn't load any zone's records.
 
 ``--check-parent``
   Look up each zone's DS records at its parent with a live DNS query and
-  compare them to the keys.
+  compare them to the keys. The lookup uses `manager.dnssec.ds_lookup`_.
 
 ``zone``
   The zones to report. Each named zone is reported whether or not it sets
@@ -337,6 +386,9 @@ Here's a trimmed report with ``--check-parent``:
        No keys reported yet
 
    Publish a DS record at the parent only when its target is signing the zone, its key is active, and only that target's provider's nameservers are in the zone's delegation, since every nameserver there has to serve the signed zone.
+
+With ``ds_lookup: authoritative`` the lookup line ends ``from the parent's
+authoritative servers`` instead of ``one resolver's view, it may be cached``.
 
 octoDNS computes one SHA-256 DS record (digest type 2) for each key whose
 DNSKEY has the Zone Key and SEP flags set and isn't revoked, usually the KSK or
@@ -420,8 +472,9 @@ includes its fields and an ``rdata`` string. Each key has ``algorithm`` and
 ``key_tag``, and its ``dnskey`` is ``null`` when the provider reported only
 DS records. Each key's ``parent_ds`` lists the parent's DS records that match
 the key, and each zone has ``parent_ds``, ``parent_ds_error``,
-``parent_ds_unmatched``, and ``parent_ds_unverified``. These are ``null``
-without ``--check-parent``. Here's the DS-only key from above:
+``parent_ds_method``, ``parent_ds_unmatched``, and ``parent_ds_unverified``.
+``parent_ds_method`` is the `manager.dnssec.ds_lookup`_ setting the lookup
+used. These are ``null`` without ``--check-parent``. Here's the DS-only key from above:
 
 .. code-block:: json
 
@@ -530,10 +583,11 @@ error looks like this::
 
   octodns.provider.plan.DnssecDisableUnsafe: [example.tests.] Stopping DNSSEC signing is unsafe, a DS lookup still finds DS records for it at its parent: 55648 13 2 939f3308fb288dfbb03dc47f03b7848bb7884acc6edb53d5a6ebbea168564fb9. Signing must stay enabled while a DS record exists at the parent or validating resolvers will treat the zone as bogus. The DS lookup is one resolver's view, an empty answer doesn't prove removal: remove the DS records at the registrar/parent, confirm they are gone there, and wait for their TTL to expire before signing stops. Pass --force-dnssec-disable (force_dnssec_disable=True) to skip these checks
 
-The checks have limits. The DNS query uses the system's recursive resolver,
-so an empty answer is one resolver's view and may come from its cache. It
-doesn't prove that the parent removed the DS or that the old DS TTL has
-expired for other resolvers. You still need to confirm the removal at the
+The checks have limits. By default the DNS query uses the system's recursive
+resolver, so an empty answer is one resolver's view and may come from its
+cache. With ``ds_lookup: authoritative`` it's the parent's authoritative
+servers' current answer, see `manager.dnssec.ds_lookup`_. Either way, it
+doesn't prove that the old DS TTL has expired for other resolvers. You still need to confirm the removal at the
 parent and wait out the TTL. ``enable`` and ``withdraw_ds`` aren't checked.
 
 octoDNS only accepts a "no DS" answer when its authority section holds the
@@ -547,9 +601,11 @@ stop signing::
 
   octodns.provider.plan.DnssecDisableUnsafe: [example.tests.] Stopping DNSSEC signing is unsafe, the safety check couldn't look for DS records at its parent, the DS lookup failed: the answer with no DS records came from the child side of the delegation, its authority section has the SOA of example.tests. rather than the parent's, e.g. from a server authoritative for the zone with split DNS. ...
 
-Check the parent from a resolver that sees the public DNS. Once you've
-confirmed that the DS is gone there and its TTL has expired, sync with
-``--force-dnssec-disable``.
+Set ``manager.dnssec.ds_lookup`` to ``authoritative`` so the check asks the
+public parent's servers directly, see `manager.dnssec.ds_lookup`_. If that
+isn't possible, check the parent from a resolver that sees the public DNS.
+Once you've confirmed that the DS is gone there and its TTL has expired, sync
+with ``--force-dnssec-disable``.
 
 ``--force-dnssec-disable``
 ..........................

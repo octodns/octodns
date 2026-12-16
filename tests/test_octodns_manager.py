@@ -3243,17 +3243,29 @@ zones:
         # strict by default
         manager = Manager(get_config_filename('dnssec-guardrails.yaml'))
         self.assertTrue(manager.dnssec_strict)
+        self.assertEqual('resolver', manager.dnssec_ds_lookup)
 
         manager = Manager(
             get_config_filename('dnssec-guardrails-not-strict.yaml')
         )
         self.assertFalse(manager.dnssec_strict)
+        self.assertEqual('authoritative', manager.dnssec_ds_lookup)
 
-        self.assertTrue(manager._config_dnssec({}))
-        self.assertTrue(manager._config_dnssec({'dnssec': None}))
-        self.assertTrue(manager._config_dnssec({'dnssec': {}}))
-        self.assertTrue(manager._config_dnssec({'dnssec': {'strict': True}}))
-        self.assertFalse(manager._config_dnssec({'dnssec': {'strict': False}}))
+        self.assertEqual((True, 'resolver'), manager._config_dnssec({}))
+        self.assertEqual(
+            (True, 'resolver'), manager._config_dnssec({'dnssec': None})
+        )
+        self.assertEqual(
+            (True, 'resolver'), manager._config_dnssec({'dnssec': {}})
+        )
+        self.assertEqual(
+            (True, 'resolver'),
+            manager._config_dnssec({'dnssec': {'strict': True}}),
+        )
+        self.assertEqual(
+            (False, 'resolver'),
+            manager._config_dnssec({'dnssec': {'strict': False}}),
+        )
 
         with self.assertRaises(ManagerException) as ctx:
             manager._config_dnssec({'dnssec': True})
@@ -3277,6 +3289,69 @@ zones:
             'Invalid manager dnssec config, strict must be a boolean',
             str(ctx.exception),
         )
+
+    def test_dnssec_ds_lookup_config(self):
+        manager = Manager(get_config_filename('dnssec-guardrails.yaml'))
+        for ds_lookup in ('resolver', 'authoritative'):
+            self.assertEqual(
+                (True, ds_lookup),
+                manager._config_dnssec({'dnssec': {'ds_lookup': ds_lookup}}),
+            )
+        self.assertEqual(
+            (False, 'authoritative'),
+            manager._config_dnssec(
+                {'dnssec': {'strict': False, 'ds_lookup': 'authoritative'}}
+            ),
+        )
+
+        for invalid in ('Resolver', 'auth', '', None, True, ['resolver']):
+            with self.assertRaises(ManagerException) as ctx:
+                manager._config_dnssec({'dnssec': {'ds_lookup': invalid}})
+            self.assertEqual(
+                'Invalid manager dnssec config, ds_lookup must be one of: '
+                'authoritative, resolver',
+                str(ctx.exception),
+            )
+
+    @patch('octodns.manager.lookup_parent_ds')
+    def test_dnssec_ds_lookup_call_sites(self, lookup_mock):
+        lookup_mock.return_value = []
+        for ds_lookup in ('resolver', 'authoritative'):
+            lookup_mock.reset_mock()
+            manager = Manager(get_config_filename('dnssec-disable.yaml'))
+            manager.dnssec_ds_lookup = ds_lookup
+            signer = manager.providers['signer']
+            child = Zone('disable.tests.', [], dnssec={'enabled': False})
+            stop = Plan(
+                child,
+                child,
+                [],
+                True,
+                meta={
+                    'dnssec': {'enabled': False, 'operations': ['stop_signing']}
+                },
+            )
+            # the check before signing stops
+            manager._dnssec_check_disables([(signer, stop)])
+            lookup_mock.assert_called_once_with('disable.tests.', ds_lookup)
+
+            # and octodns-dnssec --check-parent
+            lookup_mock.reset_mock()
+            manager = Manager(get_config_filename('dnssec-details.yaml'))
+            manager.dnssec_ds_lookup = ds_lookup
+            details = manager.dnssec_details(
+                ['signed.tests.'], check_parent=True
+            )
+            lookup_mock.assert_called_once_with('signed.tests.', ds_lookup)
+            self.assertEqual(
+                ds_lookup, details['signed.tests.']['parent_ds_method']
+            )
+
+        # not looked up, no method
+        lookup_mock.reset_mock()
+        details = manager.dnssec_details(['signed.tests.'])
+        lookup_mock.assert_not_called()
+        self.assertIsNone(details['signed.tests.']['parent_ds_method'])
 
     def test_dnssec_guardrails(self):
         manager = Manager(get_config_filename('dnssec-guardrails.yaml'))
@@ -3817,6 +3892,7 @@ zones:
             'targets': targets,
             'parent_ds': None,
             'parent_ds_error': None,
+            'parent_ds_method': None,
             'parent_ds_unmatched': None,
             'parent_ds_unverified': None,
         }
