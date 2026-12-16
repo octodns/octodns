@@ -83,8 +83,9 @@ def resolver_parent_ds(zone_name):
     and may come from its cache. Finding no DS records doesn't prove the
     parent has removed them, or that the old records' TTL has expired.
 
-    An answer with no DS records is only accepted when its authority section
-    holds the SOA of one of the zone's ancestors, the parent side. One that
+    An answer with no DS records, NXDOMAIN included, is only accepted when
+    its authority section holds the SOA of one of the zone's ancestors, the
+    parent side. One that
     holds the zone's own SOA, or one below it, came from the child side, e.g.
     from a server authoritative for the zone with split DNS, and one without
     an SOA can't be confirmed, both raise :class:`DsLookupError`.
@@ -104,18 +105,22 @@ def resolver_parent_ds(zone_name):
     try:
         answer = dns.resolver.resolve(zone_name, 'DS')
     except (dns.resolver.NXDOMAIN, dns.resolver.NoAnswer) as e:
-        if isinstance(e, dns.resolver.NoAnswer):
-            reason = _not_from_parent(
-                dns.name.from_text(zone_name), e.kwargs.get('response')
+        # both are "no DS" answers and both are only trusted from the parent
+        # side, NXDOMAIN keeps its responses by query name, there's only one
+        if isinstance(e, dns.resolver.NXDOMAIN):
+            responses = e.kwargs.get('responses') or {}
+            response = next(iter(responses.values()), None)
+        else:
+            response = e.kwargs.get('response')
+        reason = _not_from_parent(dns.name.from_text(zone_name), response)
+        if reason:
+            error = DsLookupError(reason)
+            log.info(
+                'resolver_parent_ds: zone=%s, DS lookup failed: %s',
+                decoded_zone_name,
+                error,
             )
-            if reason:
-                error = DsLookupError(reason)
-                log.info(
-                    'resolver_parent_ds: zone=%s, DS lookup failed: %s',
-                    decoded_zone_name,
-                    error,
-                )
-                raise error from e
+            raise error from e
         log.info(
             'resolver_parent_ds: zone=%s, no DS records found (%s), this is one resolver\'s view, confirm removal at the parent and let the old DS TTL expire before signing stops',
             decoded_zone_name,
