@@ -10,6 +10,7 @@ from unittest.mock import patch
 
 import dns.resolver
 from dns.rdata import from_text as Rdata_from_text
+from helpers import ds_no_answer
 
 from octodns.cmds.dnssec import main, publish_blocker, to_json, to_text
 from octodns.manager import Manager
@@ -50,7 +51,7 @@ def _resolve(parent):
             ]
         elif zone_name == 'scoped.tests.':
             raise dns.resolver.NoNameservers()
-        raise dns.resolver.NoAnswer()
+        raise ds_no_answer(zone_name)
 
     return resolve
 
