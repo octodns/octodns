@@ -12,7 +12,19 @@ from unittest.mock import patch
 
 import dns.resolver
 from dns.rdata import from_text as Rdata_from_text
-from helpers import ds_no_answer
+from helpers import (
+    DNSKEY_RRSIG_KSK,
+    DNSKEY_RRSIG_ZSK,
+    KSK_TEXT,
+    SIGNED_SOA,
+    SOA_RRSIG_ZSK,
+    ZSK_TEXT,
+    FakeAuthoritativeServers,
+    dns_referral,
+    ds_no_answer,
+    fake_resolve,
+    zone_server_replies,
+)
 
 from octodns.cmds.dnssec import (
     main,
@@ -194,7 +206,7 @@ class TestCmdDnssec(TestCase):
     Signing: yes
     In progress: no
     DS withdrawal requested: no
-    Parent DS seen by the provider: unknown
+    Parent DS seen by the provider: not reported by signer
     Can stop signing: yes
     Provider state: ACTIVE
     Key ksk, key tag 55648, algorithm 13, state active
@@ -216,7 +228,7 @@ Zone scoped.tests.
     Signing: unknown
     In progress: yes
     DS withdrawal requested: no
-    Parent DS seen by the provider: unknown
+    Parent DS seen by the provider: not reported by signer2
     Can stop signing: yes
     No keys reported yet
 
@@ -396,10 +408,10 @@ Publish a DS record at the parent only when its target is signing the zone, its 
     Signing: yes
     In progress: no
     DS withdrawal requested: no
-    Parent DS seen by the provider: unknown
+    Parent DS seen by the provider: not reported by signer
     Can stop signing: yes
     Provider state: ACTIVE
-    Key csk, key tag 2000, algorithm 8, state unknown
+    Key csk, key tag 2000, algorithm 8, state not reported by signer
       DNSKEY not available from the provider
       signed.tests. IN DS {other.to_rdata_text()} ; not published at parent
     Key ksk, key tag 55648, algorithm 13, state active
@@ -545,7 +557,15 @@ Publish a DS record at the parent only when its target is signing the zone, its 
                     '    Unable to get its DNSSEC details: forbidden\n',
                     out,
                 )
-                self.assertTrue(out.endswith('has to serve the signed zone.\n'))
+                # the report goes on to the end, which names the flags when
+                # neither was given
+                self.assertTrue(
+                    out.endswith(
+                        'has to serve the signed zone.\n'
+                        if args
+                        else 'keys and signatures with live DNS queries.\n'
+                    )
+                )
             code, out = self._main('--output-format', 'json', 'signed.tests.')
             self.assertEqual(1, code)
             self.assertEqual(
@@ -1159,3 +1179,345 @@ dnssec:
             )
         self.assertEqual(1, code)
         self.assertIn('# Target signer: unable to get its DNSSEC details', out)
+
+
+# the signed fixture's keys, as the provider reports them
+VERIFY_KSK = DnskeyValue(DnskeyValue.from_rdata_text(KSK_TEXT))
+VERIFY_ZSK = DnskeyValue(DnskeyValue.from_rdata_text(ZSK_TEXT))
+VERIFY_DS = VERIFY_KSK.ds('signed.tests.')
+VERIFY_KEYS = [
+    {'dnskey': VERIFY_KSK.to_rdata_text(), 'state': 'active'},
+    {'dnskey': VERIFY_ZSK.to_rdata_text(), 'state': 'active'},
+]
+# within the fixture's signatures' validity period, 2026-01-15 00:00 UTC
+VERIFY_NOW = 1768435200
+# the tests. TLD's server and signed.tests.'s nameservers
+VERIFY_TLD = '10.1.0.1'
+VERIFY_NS = ('ns1.signed.tests.', 'ns2.signed.tests.')
+
+
+# octodns-dnssec --verify's text output for TestCmdDnssecVerify's zones
+VERIFY_SECURE = '''Zone signed.tests.
+  Verdict: Secure: the zone is signed and the chain of trust (the DS record at
+      the parent vouches for one of the zone's keys, and that key signs the
+      zone's other keys) from the parent checks out, so validating resolvers
+      (DNS resolvers that check DNSSEC, used by a large share of internet users)
+      will accept its answers.
+  Checks: 14 passed
+    Passed:
+      The parent has 1 DS record (the record in the parent zone that tells
+        validating resolvers which of the zone's keys to trust) for the zone,
+        found with the system's resolver, which may answer from its cache
+      The parent's delegation (the NS records at the parent that say which
+        nameservers serve the zone) matches the zone's own NS records, 2
+        nameservers
+      All 2 nameserver addresses answered for the zone
+      All 2 nameserver addresses serve the zone signed, with DNSKEY records (the
+        zone's public keys, served by its own nameservers) and signatures (RRSIG
+        records, which let resolvers check that an answer came from the key
+        holder unchanged)
+      Every DS record at the parent matches a key the nameservers serve, so the
+        chain of trust holds
+      The DNSKEY records are validly signed by the key the parent's DS record
+        points at
+      The SOA record is validly signed by one of the zone's keys
+      All of the zone's signatures are in their validity period, the first
+        expires 2026-01-31 00:00 UTC
+      All nameservers serve the same DNSKEY records, key tags 56390, 64661
+      The served DNSKEY records match the keys the provider reports
+      Every DS record at the parent matches a key the provider reports
+      The parent's DS records point at keys the provider has in use
+      Every DS record at the parent uses a suitable digest type, SHA-256 or
+        SHA-384
+      dnssec.enabled (true) is consistent with what the nameservers serve
+  dnssec.enabled: true
+  Parent DS lookup found 1 DS record(s), one resolver's view, it may be cached
+  Target signer
+    Signing: yes
+    In progress: no
+    DS withdrawal requested: no
+    Parent DS seen by the provider: not reported by signer
+    Can stop signing: yes
+    Provider state: ACTIVE
+    Key ksk, key tag 64661, algorithm 13, state active
+      DNSKEY 257 3 13 jBG87dYueqkMwk/UP9ELGx5KCm4K3l5TVKCF6Uv/y4MMl/xRWfiJelKGGC5/96fxlKJpK11hjBWdlNciEc9Gcg==
+      signed.tests. IN DS 64661 13 2 947d734398f4251b604c90912869b976a74b470846344e5822bec0823cad09a4 ; published at parent
+    Key zsk, key tag 56390, algorithm 13, state active
+      DNSKEY 256 3 13 uHiS+2QQ8ttkUZGQGkazEpAX9+hWhh0wm801UVFaVP0NEI8+8P5t8B7pqyqEm/oMRPCWmgL2Njio7hZLjDVbTg==
+
+Publish a DS record at the parent only when its target is signing the zone, its key is active, and only that target's provider's nameservers are in the zone's delegation, since every nameserver there has to serve the signed zone.
+'''
+VERIFY_PENDING = '''Zone signed.tests.
+  Verdict: Signed, but not validated yet: there's no DS record (the record in
+      the parent zone that tells validating resolvers which of the zone's keys
+      to trust) at the parent, so resolvers treat the zone as insecure
+      (resolvers accept its answers without checking signatures). Next step:
+      publish the DS record at the parent.
+  Checks: 1 info, 9 passed
+    Info: The zone is signed but has no DS record at the parent yet
+      Until the parent publishes a DS record for one of the zone's keys,
+      resolvers treat the zone as insecure. Next step: once there are no
+      problems or warnings here, publish the DS records that octodns-dnssec
+      --output-format records shows, at the parent, usually through your
+      registrar, then run --verify again.
+    Passed:
+      The parent's delegation (the NS records at the parent that say which
+        nameservers serve the zone) matches the zone's own NS records, 2
+        nameservers
+      All 2 nameserver addresses answered for the zone
+      All 2 nameserver addresses serve the zone signed, with DNSKEY records (the
+        zone's public keys, served by its own nameservers) and signatures (RRSIG
+        records, which let resolvers check that an answer came from the key
+        holder unchanged)
+      The DNSKEY records are validly signed by one of the zone's keys
+      The SOA record is validly signed by one of the zone's keys
+      All of the zone's signatures are in their validity period, the first
+        expires 2026-01-31 00:00 UTC
+      All nameservers serve the same DNSKEY records, key tags 56390, 64661
+      The served DNSKEY records match the keys the provider reports
+      dnssec.enabled (true) is consistent with what the nameservers serve
+  dnssec.enabled: true
+  Parent DS lookup found 0 DS record(s), one resolver's view, it may be cached
+  Target signer
+    Signing: yes
+    In progress: no
+    DS withdrawal requested: no
+    Parent DS seen by the provider: not reported by signer
+    Can stop signing: yes
+    Provider state: ACTIVE
+    Key ksk, key tag 64661, algorithm 13, state active
+      DNSKEY 257 3 13 jBG87dYueqkMwk/UP9ELGx5KCm4K3l5TVKCF6Uv/y4MMl/xRWfiJelKGGC5/96fxlKJpK11hjBWdlNciEc9Gcg==
+      signed.tests. IN DS 64661 13 2 947d734398f4251b604c90912869b976a74b470846344e5822bec0823cad09a4 ; not published at parent
+    Key zsk, key tag 56390, algorithm 13, state active
+      DNSKEY 256 3 13 uHiS+2QQ8ttkUZGQGkazEpAX9+hWhh0wm801UVFaVP0NEI8+8P5t8B7pqyqEm/oMRPCWmgL2Njio7hZLjDVbTg==
+
+Publish a DS record at the parent only when its target is signing the zone, its key is active, and only that target's provider's nameservers are in the zone's delegation, since every nameserver there has to serve the signed zone.
+'''
+VERIFY_BROKEN = '''Zone signed.tests.
+  Verdict: Broken: Some nameservers serve the zone unsigned while the parent has
+      a DS record (the record in the parent zone that tells validating resolvers
+      which of the zone's keys to trust).
+  Checks: 1 problem, 12 passed
+    Problem: Some nameservers serve the zone unsigned while the parent has a DS
+        record
+      ns2.signed.tests. (10.3.0.2) serves no DNSKEY records. Resolvers that
+      reach them get answers without signatures and treat the zone as bogus
+      (validating resolvers refuse its answers, so it stops resolving for their
+      users), so it fails for some users some of the time. This happens when
+      more than one provider serves the zone but only one signs it. Take the
+      unsigned provider's nameservers out of the zone's delegation (the NS
+      records at the parent that say which nameservers serve the zone), at the
+      parent and in the zone's NS records, or remove the DS until they're gone.
+    Passed:
+      The parent has 1 DS record for the zone, found with the system's resolver,
+        which may answer from its cache
+      The parent's delegation matches the zone's own NS records, 2 nameservers
+      All 2 nameserver addresses answered for the zone
+      Every DS record at the parent matches a key the nameservers serve, so the
+        chain of trust (the DS record at the parent vouches for one of the
+        zone's keys, and that key signs the zone's other keys) holds
+      The DNSKEY records (the zone's public keys, served by its own nameservers)
+        are validly signed by the key the parent's DS record points at
+      The SOA record is validly signed by one of the zone's keys
+      All of the zone's signatures (RRSIG records, which let resolvers check
+        that an answer came from the key holder unchanged) are in their validity
+        period, the first expires 2026-01-31 00:00 UTC
+      The served DNSKEY records match the keys the provider reports
+      Every DS record at the parent matches a key the provider reports
+      The parent's DS records point at keys the provider has in use
+      Every DS record at the parent uses a suitable digest type, SHA-256 or
+        SHA-384
+      dnssec.enabled (true) is consistent with what the nameservers serve
+  dnssec.enabled: true
+  Parent DS lookup found 1 DS record(s), one resolver's view, it may be cached
+  Target signer
+    Signing: yes
+    In progress: no
+    DS withdrawal requested: no
+    Parent DS seen by the provider: not reported by signer
+    Can stop signing: yes
+    Provider state: ACTIVE
+    Key ksk, key tag 64661, algorithm 13, state active
+      DNSKEY 257 3 13 jBG87dYueqkMwk/UP9ELGx5KCm4K3l5TVKCF6Uv/y4MMl/xRWfiJelKGGC5/96fxlKJpK11hjBWdlNciEc9Gcg==
+      signed.tests. IN DS 64661 13 2 947d734398f4251b604c90912869b976a74b470846344e5822bec0823cad09a4 ; published at parent
+    Key zsk, key tag 56390, algorithm 13, state active
+      DNSKEY 256 3 13 uHiS+2QQ8ttkUZGQGkazEpAX9+hWhh0wm801UVFaVP0NEI8+8P5t8B7pqyqEm/oMRPCWmgL2Njio7hZLjDVbTg==
+
+Publish a DS record at the parent only when its target is signing the zone, its key is active, and only that target's provider's nameservers are in the zone's delegation, since every nameserver there has to serve the signed zone.
+'''
+
+
+def _verify_servers(parent, unsigned_ns2=False):
+    # the tests. TLD delegates signed.tests. to its two nameservers, which
+    # serve it signed, unless unsigned_ns2
+    replies = {
+        (VERIFY_TLD, 'signed.tests.', 'NS'): dns_referral(
+            'signed.tests.',
+            list(VERIFY_NS),
+            {VERIFY_NS[0]: ['10.3.0.1'], VERIFY_NS[1]: ['10.3.0.2']},
+        )
+    }
+    for address in ('10.3.0.1', '10.3.0.2'):
+        signed = address == '10.3.0.1' or not unsigned_ns2
+        replies.update(
+            zone_server_replies(
+                address,
+                'signed.tests.',
+                ns=VERIFY_NS,
+                soa=SIGNED_SOA,
+                soa_rrsigs=(SOA_RRSIG_ZSK,) if signed else (),
+                dnskeys=(KSK_TEXT, ZSK_TEXT) if signed else (),
+                dnskey_rrsigs=(
+                    (DNSKEY_RRSIG_KSK, DNSKEY_RRSIG_ZSK) if signed else ()
+                ),
+            )
+        )
+    answers = {
+        ('tests.', 'NS'): ['ns.tests.'],
+        ('ns.tests.', 'A'): [VERIFY_TLD],
+        ('signed.tests.', 'DS'): (
+            [ds.to_rdata_text() for ds in parent]
+            if parent
+            else ds_no_answer('signed.tests.')
+        ),
+    }
+    return FakeAuthoritativeServers(replies), fake_resolve(answers)
+
+
+class TestCmdDnssecVerify(TestCase):
+    def _details(self, parent, unsigned_ns2=False, keys=VERIFY_KEYS):
+        manager = Manager(CONFIG)
+        manager.providers['signer'].dnssec_keys_data['signed.tests.'] = keys
+        servers, resolve = _verify_servers(parent, unsigned_ns2)
+        with (
+            servers.patch(),
+            patch('dns.resolver.resolve', side_effect=resolve),
+            patch('octodns.dnssec_verify.time', return_value=VERIFY_NOW),
+        ):
+            return manager.dnssec_details(['signed.tests.'], verify=True)
+
+    def test_to_text(self):
+        # the whole report for a healthy zone, one signed without a DS yet
+        # and a broken one, these are the samples in docs/dnssec.rst
+        for parent, unsigned_ns2, status, expected in (
+            ([VERIFY_DS], False, 'secure', VERIFY_SECURE),
+            ([], False, 'pending', VERIFY_PENDING),
+            ([VERIFY_DS], True, 'broken', VERIFY_BROKEN),
+        ):
+            details = self._details(parent, unsigned_ns2)
+            self.assertEqual(
+                status, details['signed.tests.']['verdict']['status']
+            )
+            self.assertEqual(expected, to_text(details, True, True))
+
+    def test_to_json(self):
+        details = self._details([VERIFY_DS], unsigned_ns2=True)
+        data = to_json(details)
+        self.assertEqual(data, loads(dumps(data)))
+        zone = data['signed.tests.']
+        self.assertEqual('broken', zone['verdict']['status'])
+        self.assertEqual(
+            {'id', 'status', 'summary', 'detail'}, set(zone['checks'][0])
+        )
+        self.assertEqual('nameservers-signed', zone['checks'][0]['id'])
+
+        # without verify
+        data = to_json(self._details_unverified())
+        self.assertIsNone(data['signed.tests.']['checks'])
+        self.assertIsNone(data['signed.tests.']['verdict'])
+
+    def _details_unverified(self):
+        manager = Manager(CONFIG)
+        return manager.dnssec_details(['signed.tests.'])
+
+    def test_to_records(self):
+        details = self._details([VERIFY_DS], unsigned_ns2=True)
+        records = to_records(details, True, True)
+        self.assertIn(
+            '''# DS records for signed.tests.
+# Verdict: Broken: Some nameservers serve the zone unsigned while the parent has
+# a DS record (the record in the parent zone that tells validating resolvers
+# which of the zone's keys to trust).
+# Problem: Some nameservers serve the zone unsigned while the parent has a DS
+# record
+# From target signer, key tag 64661.''',
+            records,
+        )
+        # only problems and warnings
+        self.assertNotIn('# Passed', records)
+        # the record's the same
+        self.assertEqual(
+            safe_load(to_records(details, True)), safe_load(records)
+        )
+
+    def _main(self, *args, parent=(), unsigned_ns2=False):
+        out = StringIO()
+        servers, resolve = _verify_servers(parent, unsigned_ns2)
+        with (
+            patch(
+                'sys.argv', ['octodns-dnssec', '--config-file', CONFIG, *args]
+            ),
+            patch('sys.stdout', out),
+            patch('octodns.cmds.dnssec.stdout', out),
+            patch('dns.resolver.resolve', side_effect=resolve),
+            patch('octodns.dnssec_verify.time', return_value=VERIFY_NOW),
+            patch(
+                'helpers.DnssecProvider._dnssec_keys', return_value=VERIFY_KEYS
+            ),
+            servers.patch(),
+        ):
+            try:
+                main()
+            except SystemExit as e:
+                return e.code, out.getvalue()
+        return 0, out.getvalue()
+
+    def test_main(self):
+        # healthy, and signed without a DS yet
+        for parent in ([VERIFY_DS], []):
+            code, out = self._main('--verify', 'signed.tests.', parent=parent)
+            self.assertEqual(0, code)
+            self.assertTrue(out.startswith('Zone signed.tests.\n  Verdict: '))
+            # it implies --check-parent
+            self.assertIn('  Parent DS lookup found ', out)
+            self.assertNotIn('weren\'t checked: add --check-parent', out)
+
+        # a problem exits 1, after the full report
+        code, out = self._main(
+            '--verify', 'signed.tests.', parent=[VERIFY_DS], unsigned_ns2=True
+        )
+        self.assertEqual(1, code)
+        self.assertIn('  Verdict: Broken: ', out)
+        self.assertTrue(out.endswith('has to serve the signed zone.\n'))
+
+        for output_format in ('json', 'records'):
+            code, out = self._main(
+                '--verify',
+                '--output-format',
+                output_format,
+                'signed.tests.',
+                parent=[VERIFY_DS],
+                unsigned_ns2=True,
+            )
+            self.assertEqual(1, code)
+            self.assertIn('Broken: ', out)
+
+        # a warning doesn't
+        code, out = self._main(
+            '--verify', 'signed.tests.', parent=[VERIFY_DS, FOREIGN]
+        )
+        self.assertEqual(0, code)
+        self.assertIn('    Warning: ', out)
+
+        # without --verify the checks aren't made
+        code, out = self._main('signed.tests.', parent=[VERIFY_DS])
+        self.assertEqual(0, code)
+        self.assertNotIn('Verdict', out)
+        self.assertTrue(
+            out.endswith(
+                'The parent and the served zone weren\'t checked: add '
+                '--check-parent to look up each zone\'s DS records at its '
+                'parent, or --verify to also check its delegation, '
+                'nameservers, keys and signatures with live DNS queries.\n'
+            )
+        )

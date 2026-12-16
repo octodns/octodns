@@ -21,6 +21,7 @@ from . import __version__
 from .deprecation import deprecated
 from .dnssec import METHODS as DS_LOOKUP_METHODS
 from .dnssec import parent_ds as lookup_parent_ds
+from .dnssec_verify import verify_zone
 from .idna import IdnaDict, idna_decode, idna_encode
 from .merge import REGISTRY as merger_registry
 from .merge.base import BaseMerger
@@ -1836,7 +1837,9 @@ class Manager(object):
         for violation in violations:
             self.log.warning(violation)
 
-    def dnssec_details(self, eligible_zones=None, check_parent=False):
+    def dnssec_details(
+        self, eligible_zones=None, check_parent=False, verify=False
+    ):
         '''
         Report the DNSSEC state, keys and DS records of zones at their signing
         targets.
@@ -1905,6 +1908,11 @@ class Manager(object):
           immediate parent, ``.`` for a top-level domain.
         - **parent_zone_configured**: Whether ``parent_zone`` is a zone in
           the config, a bool.
+        - **checks**: With ``verify``, the live checks of the zone's
+          delegation, nameservers, keys and signatures, see
+          :func:`octodns.dnssec_verify.verify_zone`, otherwise None.
+        - **verdict**: With ``verify``, the checks' verdict, see
+          :func:`octodns.dnssec_verify.verify_zone`, otherwise None.
 
         The lookup, :func:`octodns.dnssec.parent_ds`, is one resolver's view
         of the parent and may come from its cache, or with ``ds_lookup:
@@ -1923,6 +1931,10 @@ class Manager(object):
         :type eligible_zones: list[str] or None
         :param check_parent: Look up each zone's DS records at its parent.
         :type check_parent: bool
+        :param verify: Check each zone with live DNS queries, see
+                       :func:`octodns.dnssec_verify.verify_zone`. Implies
+                       ``check_parent``.
+        :type verify: bool
 
         :return: The IDNA encoded zone name to the zone's entry, see above.
         :rtype: dict
@@ -1933,10 +1945,12 @@ class Manager(object):
                                   config is invalid.
         '''
         self.log.info(
-            'dnssec_details: eligible_zones=%s, check_parent=%s',
+            'dnssec_details: eligible_zones=%s, check_parent=%s, verify=%s',
             eligible_zones,
             check_parent,
+            verify,
         )
+        check_parent = check_parent or verify
 
         # Expand dynamic zones on a copy, _preprocess_zones rewrites what it's
         # given and the manager's config must keep its dynamic entries so
@@ -1972,6 +1986,8 @@ class Manager(object):
                 details[zone_name] = self._dnssec_zone_details(
                     zone_name, config, check_parent
                 )
+                if verify:
+                    self._dnssec_verify(zone_name, details[zone_name])
             return details
         finally:
             self.config['zones'] = zones_config
@@ -2133,7 +2149,36 @@ class Manager(object):
             'parent_ds_unverified': parent_ds_unverified,
             'parent_zone': parent_zone,
             'parent_zone_configured': parent_zone_configured,
+            'checks': None,
+            'verdict': None,
         }
+
+    def _dnssec_verify(self, zone_name, details):
+        '''
+        Add the live checks and verdict to a zone's :meth:`dnssec_details`
+        entry, with the provider's keys and state when every target's are
+        known.
+        '''
+        targets = details['targets'].values()
+        keys = None
+        signing = None
+        if targets and not any(target['error'] for target in targets):
+            keys = [key for target in targets for key in target['keys']]
+            states = [target['state']['signing'] for target in targets]
+            if True in states:
+                signing = True
+            elif all(state is False for state in states):
+                signing = False
+        details['checks'], details['verdict'] = verify_zone(
+            zone_name,
+            method=self.dnssec_ds_lookup,
+            keys=keys,
+            parent_ds=details['parent_ds'],
+            parent_ds_error=details['parent_ds_error'],
+            signing=signing,
+            enabled=details['enabled'],
+            configured=True,
+        )
 
     def _dnssec_parent_zone(self, zone_name):
         '''

@@ -11,17 +11,8 @@ serve it, and report the zone's signing keys and the DS records to publish for
 them. The provider generates and holds the keys. octoDNS never handles private
 key material.
 
-A few terms used on this page:
-
-- **Parent**: the zone one level up that delegates to your zone, for example
-  ``com.`` for ``example.com.``. You usually change the parent's data for your
-  zone through your registrar.
-- **DS record**: a record in the parent that holds a digest of one of your
-  zone's keys. It's what tells validating resolvers that your zone is signed
-  and which key to trust.
-- **KSK** (key signing key): the key that the DS at the parent refers to. Some
-  providers use a single combined signing key (CSK) instead of a KSK and a
-  separate zone signing key (ZSK).
+New to DNSSEC? `What the words mean`_ explains the terms this page uses, such
+as DS record, DNSKEY, KSK, delegation and bogus.
 
 octoDNS doesn't do the following:
 
@@ -34,6 +25,63 @@ octoDNS doesn't do the following:
 Only providers whose module sets ``SUPPORTS_DNSSEC`` can sign a zone. Provider
 support ships separately in each provider module, so check your provider's
 documentation to see whether it supports DNSSEC.
+
+What the words mean
+-------------------
+
+Parent
+  The zone one level up that delegates to your zone, for example ``com.`` for
+  ``example.com.``. You usually change the parent's data for your zone through
+  your registrar.
+
+Delegation
+  The NS records in the parent that name the nameservers serving your zone.
+  Your zone also has its own NS records at its apex, which should list the
+  same nameservers. Resolvers may use either list.
+
+DNSKEY record
+  One of your zone's public keys. Your zone's own nameservers serve the
+  DNSKEY records, the provider creates them and keeps the private keys.
+
+KSK, ZSK and CSK
+  The key signing key (KSK) signs the zone's set of DNSKEY records, and the
+  DS record at the parent refers to it. The zone signing key (ZSK) signs the
+  rest of the zone's records. Some providers use a single combined signing
+  key (CSK) for both. A KSK or CSK has the SEP (Secure Entry Point) flag set,
+  flags ``257``, a ZSK doesn't, flags ``256``.
+
+Key tag
+  A number computed from a key, used to tell keys apart, for example in a DS
+  record. It isn't unique, two keys can share one.
+
+RRSIG record (signature)
+  A signature over a set of records, made with one of the zone's private
+  keys. Each signature is valid from its inception time to its expiration
+  time, and the provider signs again before it expires.
+
+DS record
+  A record in the parent that holds a digest of one of your zone's keys,
+  usually the KSK. It tells validating resolvers that your zone is signed and
+  which key to trust. The digest type says how the digest was made: SHA-256
+  (2) or SHA-384 (4) should be used, SHA-1 (1) no longer should.
+
+Chain of trust
+  The link a validating resolver follows: the parent's DS record vouches for
+  one of the zone's keys, that key signs the zone's DNSKEY records, and those
+  keys sign the zone's other records.
+
+Validating resolver
+  A DNS resolver that checks DNSSEC signatures. A large share of internet
+  users are behind one.
+
+Secure, insecure and bogus
+  How a validating resolver sees a zone. Secure: the chain of trust from the
+  parent checks out, answers are accepted. Insecure: there's no DS record at
+  the parent, so answers are accepted without checking, which is how every
+  unsigned zone works. Bogus: there's a DS record at the parent but the chain
+  of trust is broken, for example the zone isn't served signed, the
+  signatures don't check out or have expired, so the resolver refuses the
+  answers and the zone stops resolving for its users.
 
 Configuration
 -------------
@@ -164,7 +212,9 @@ error, whatever ``strict`` says.
 ``manager.dnssec.ds_lookup`` sets how octoDNS looks up a zone's DS records at
 its parent, both for the safety checks before signing stops (see
 `Safety checks before stopping signing`_) and for
-``octodns-dnssec --check-parent``. It takes one of these values:
+``octodns-dnssec --check-parent``. ``octodns-dnssec --verify`` uses it to
+find the zone's delegation and nameservers as well, see
+`Checking a zone with --verify`_. It takes one of these values:
 
 ``resolver`` (default)
   Ask the system's recursive resolver. The answer is that resolver's view of
@@ -313,6 +363,14 @@ Enabling DNSSEC on a zone
    signed zone. If a target left out of ``dnssec.targets`` is in either NS
    set, take it out and wait at least the old NS TTL before you go on.
 
+#. Check the served zone before you publish the DS, see
+   `Checking a zone with --verify`_. The verdict should be ``Signed, but not
+   validated yet``, with no problems or warnings. A warning that some
+   nameservers serve the zone unsigned, or that the delegation doesn't match
+   the zone's NS records, means the step above isn't done yet::
+
+     octodns-dnssec --config-file=./config/production.yaml --verify example.com.
+
 #. Publish the DS record at the parent, usually through your registrar. If
    octoDNS manages the parent zone, ``--output-format records`` writes the DS
    records as an octoDNS record to paste into the parent zone's YAML file, see
@@ -329,9 +387,14 @@ Enabling DNSSEC on a zone
    `Safety checks before stopping signing`_.
 
 #. Verify it. The DS line shows ``; published at parent`` once the lookup
-   finds it::
+   finds it, and the verdict is ``Secure`` once the chain of trust checks
+   out::
 
-     octodns-dnssec --config-file=./config/production.yaml --check-parent example.com.
+     octodns-dnssec --config-file=./config/production.yaml --verify example.com.
+
+   A problem here, for example a DS that matches none of the served keys,
+   makes the zone bogus for validating resolvers. Fix it, or remove the DS
+   at the parent, straight away.
 
 ``--check-parent`` makes one live DNS lookup, as set by
 `manager.dnssec.ds_lookup`_. By default it goes through the system's recursive
@@ -351,7 +414,7 @@ it doesn't load any zone's records.
 
    octodns-dnssec --config-file CONFIG_FILE
                   [--output-format {text,json,records}] [--check-parent]
-                  [zone ...]
+                  [--verify] [zone ...]
 
 ``--config-file``
   The main config file. Required.
@@ -362,6 +425,12 @@ it doesn't load any zone's records.
 ``--check-parent``
   Look up each zone's DS records at its parent with a live DNS query and
   compare them to the keys. The lookup uses `manager.dnssec.ds_lookup`_.
+
+``--verify``
+  Check each zone with live DNS queries, its delegation, each of its
+  nameservers, the keys and signatures they serve, and the parent's DS
+  records against all of them, and explain the result, see
+  `Checking a zone with --verify`_. Implies ``--check-parent``.
 
 ``zone``
   The zones to report. Each named zone is reported whether or not it sets
@@ -385,7 +454,7 @@ Here's a trimmed report with ``--check-parent``:
        Signing: yes
        In progress: no
        DS withdrawal requested: no
-       Parent DS seen by the provider: unknown
+       Parent DS seen by the provider: not reported by signer
        Can stop signing: yes
        Provider state: ACTIVE
        Key ksk, key tag 55648, algorithm 13, state active
@@ -406,11 +475,18 @@ Here's a trimmed report with ``--check-parent``:
        Signing: unknown
        In progress: yes
        DS withdrawal requested: no
-       Parent DS seen by the provider: unknown
+       Parent DS seen by the provider: not reported by signer2
        Can stop signing: yes
        No keys reported yet
 
    Publish a DS record at the parent only when its target is signing the zone, its key is active, and only that target's provider's nameservers are in the zone's delegation, since every nameserver there has to serve the signed zone.
+
+``not reported by signer`` means the provider doesn't report whether it sees
+a DS at the parent. A key's state reads ``state not reported by`` its target
+when the provider doesn't report it. ``unknown`` is what the provider
+reported, for example a signing state it can't tell. Without
+``--check-parent`` or ``--verify`` the report ends with a line saying the
+parent and the served zone weren't checked.
 
 With ``ds_lookup: authoritative`` the lookup line ends ``from the parent's
 authoritative servers`` instead of ``one resolver's view, it may be cached``.
@@ -651,15 +727,339 @@ against them. The record is the same either way:
 
 If the lookup failed, a ``Parent DS lookup failed`` comment gives the error.
 
+Checking a zone with --verify
+.............................
+
+``--verify`` checks what the rest of the internet sees: it asks the parent
+for the zone's delegation and DS records, then asks each of the zone's
+nameservers for the zone's keys and signatures, and compares all of it with
+the keys the provider reports. Each zone's report then starts with a verdict
+and a ``Checks`` section. The rest of the report is the same as without it.
+
+Here's the start of the report for a zone whose chain of trust checks out:
+
+.. code-block:: text
+
+   Zone signed.tests.
+     Verdict: Secure: the zone is signed and the chain of trust (the DS record at
+         the parent vouches for one of the zone's keys, and that key signs the
+         zone's other keys) from the parent checks out, so validating resolvers
+         (DNS resolvers that check DNSSEC, used by a large share of internet users)
+         will accept its answers.
+     Checks: 14 passed
+       Passed:
+         The parent has 1 DS record (the record in the parent zone that tells
+           validating resolvers which of the zone's keys to trust) for the zone,
+           found with the system's resolver, which may answer from its cache
+         The parent's delegation (the NS records at the parent that say which
+           nameservers serve the zone) matches the zone's own NS records, 2
+           nameservers
+         All 2 nameserver addresses answered for the zone
+         All 2 nameserver addresses serve the zone signed, with DNSKEY records (the
+           zone's public keys, served by its own nameservers) and signatures (RRSIG
+           records, which let resolvers check that an answer came from the key
+           holder unchanged)
+         Every DS record at the parent matches a key the nameservers serve, so the
+           chain of trust holds
+         The DNSKEY records are validly signed by the key the parent's DS record
+           points at
+         The SOA record is validly signed by one of the zone's keys
+         All of the zone's signatures are in their validity period, the first
+           expires 2026-01-31 00:00 UTC
+         All nameservers serve the same DNSKEY records, key tags 56390, 64661
+         The served DNSKEY records match the keys the provider reports
+         Every DS record at the parent matches a key the provider reports
+         The parent's DS records point at keys the provider has in use
+         Every DS record at the parent uses a suitable digest type, SHA-256 or
+           SHA-384
+         dnssec.enabled (true) is consistent with what the nameservers serve
+
+For a zone that's signed but has no DS record at the parent yet:
+
+.. code-block:: text
+
+   Zone signed.tests.
+     Verdict: Signed, but not validated yet: there's no DS record (the record in
+         the parent zone that tells validating resolvers which of the zone's keys
+         to trust) at the parent, so resolvers treat the zone as insecure
+         (resolvers accept its answers without checking signatures). Next step:
+         publish the DS record at the parent.
+     Checks: 1 info, 9 passed
+       Info: The zone is signed but has no DS record at the parent yet
+         Until the parent publishes a DS record for one of the zone's keys,
+         resolvers treat the zone as insecure. Next step: once there are no
+         problems or warnings here, publish the DS records that octodns-dnssec
+         --output-format records shows, at the parent, usually through your
+         registrar, then run --verify again.
+       Passed:
+         The parent's delegation (the NS records at the parent that say which
+           nameservers serve the zone) matches the zone's own NS records, 2
+           nameservers
+         All 2 nameserver addresses answered for the zone
+         All 2 nameserver addresses serve the zone signed, with DNSKEY records (the
+           zone's public keys, served by its own nameservers) and signatures (RRSIG
+           records, which let resolvers check that an answer came from the key
+           holder unchanged)
+         The DNSKEY records are validly signed by one of the zone's keys
+         The SOA record is validly signed by one of the zone's keys
+         All of the zone's signatures are in their validity period, the first
+           expires 2026-01-31 00:00 UTC
+         All nameservers serve the same DNSKEY records, key tags 56390, 64661
+         The served DNSKEY records match the keys the provider reports
+         dnssec.enabled (true) is consistent with what the nameservers serve
+
+And for a zone where one of its two nameservers serves it unsigned while the
+parent has a DS record:
+
+.. code-block:: text
+
+   Zone signed.tests.
+     Verdict: Broken: Some nameservers serve the zone unsigned while the parent has
+         a DS record (the record in the parent zone that tells validating resolvers
+         which of the zone's keys to trust).
+     Checks: 1 problem, 12 passed
+       Problem: Some nameservers serve the zone unsigned while the parent has a DS
+           record
+         ns2.signed.tests. (10.3.0.2) serves no DNSKEY records. Resolvers that
+         reach them get answers without signatures and treat the zone as bogus
+         (validating resolvers refuse its answers, so it stops resolving for their
+         users), so it fails for some users some of the time. This happens when
+         more than one provider serves the zone but only one signs it. Take the
+         unsigned provider's nameservers out of the zone's delegation (the NS
+         records at the parent that say which nameservers serve the zone), at the
+         parent and in the zone's NS records, or remove the DS until they're gone.
+       Passed:
+         The parent has 1 DS record for the zone, found with the system's resolver,
+           which may answer from its cache
+         The parent's delegation matches the zone's own NS records, 2 nameservers
+         All 2 nameserver addresses answered for the zone
+         Every DS record at the parent matches a key the nameservers serve, so the
+           chain of trust (the DS record at the parent vouches for one of the
+           zone's keys, and that key signs the zone's other keys) holds
+         The DNSKEY records (the zone's public keys, served by its own nameservers)
+           are validly signed by the key the parent's DS record points at
+         The SOA record is validly signed by one of the zone's keys
+         All of the zone's signatures (RRSIG records, which let resolvers check
+           that an answer came from the key holder unchanged) are in their validity
+           period, the first expires 2026-01-31 00:00 UTC
+         The served DNSKEY records match the keys the provider reports
+         Every DS record at the parent matches a key the provider reports
+         The parent's DS records point at keys the provider has in use
+         Every DS record at the parent uses a suitable digest type, SHA-256 or
+           SHA-384
+         dnssec.enabled (true) is consistent with what the nameservers serve
+
+The verdict comes first. Then come the checks that found something, most
+severe first, each with a status, a summary and what it means and what to do,
+then the summaries of the checks that passed, so you can see what was
+covered. The first time a term such as DS record or delegation appears in a
+zone's checks it's explained in brackets.
+
+Verdicts
+  ``Secure``
+    The zone is signed and the chain of trust from the parent checks out,
+    validating resolvers accept its answers. There may still be warnings.
+
+  ``Signed, but not validated yet``
+    The nameservers serve the zone signed but there's no DS record at the
+    parent, so resolvers treat it as insecure. The next step is publishing
+    the DS, see `Enabling DNSSEC on a zone`_.
+
+  ``Not signed and no DS record at the parent``
+    The zone is insecure, as every unsigned zone is. That's fine if you don't
+    want DNSSEC.
+
+  ``Broken``
+    At least one check found a problem, the verdict names the first. With a
+    DS at the parent a problem usually means the zone is bogus, at least for
+    some resolvers, so fix it straight away.
+
+  ``Couldn't be verified`` or ``Not fully verified``
+    Something that decides the verdict couldn't be checked, for example the
+    parent DS lookup failed, no nameserver answered, or signatures couldn't
+    be checked. The verdict names it. octoDNS never calls a zone secure when
+    it couldn't check it.
+
+Statuses
+  ``problem``
+    Something that breaks the zone for validating resolvers, or will as soon
+    as something expected happens. ``octodns-dnssec`` exits with ``1``.
+
+  ``warning``
+    Something to fix or keep an eye on that doesn't break the zone now.
+
+  ``info``
+    A fact or a next step, for example that the zone is signed but has no DS
+    yet.
+
+  ``skipped``
+    The check couldn't run, the detail says why and what to try.
+
+  ``ok``
+    The check passed.
+
+The checks, by their ``id`` in the JSON output:
+
+``parent-ds``
+  The parent DS lookup, see `manager.dnssec.ds_lookup`_. ``ok`` with the
+  number of DS records found, or none for an unsigned zone. ``info`` when the
+  zone is signed but there's no DS yet: publish it next, ``--output-format
+  records`` shows it. ``skipped`` when the lookup failed, and then nothing
+  that depends on the parent's DS records is checked.
+
+``delegation``
+  The nameservers the parent delegates to against the zone's own NS records,
+  as each nameserver serves them. ``warning`` when they differ, listing the
+  names only at the parent and only in the zone, or when the nameservers
+  disagree. Resolvers may use either list, so a stale entry, for example an
+  old provider's nameserver, can send them to servers that don't serve the
+  signed zone. Bring both lists in line, the parent's through your registrar
+  and the zone's in your config. ``info`` when the parent's nameservers serve
+  the zone too, so the parent's side can't be seen on its own. ``skipped``
+  when the delegation can't be found, for example the zone isn't delegated
+  in public DNS, or no nameserver answered.
+
+``nameservers-answer``
+  Each address of each nameserver, in the delegation or the zone's NS
+  records, is asked for the zone's SOA, DNSKEY and NS records. ``warning``
+  when some time out, answer without authority (lame), or have no address.
+  ``info`` when some addresses can't be reached from this host at all, often
+  IPv6, but every nameserver answered at another address. ``skipped`` when
+  none answered: they're down, or this host can't ask them directly.
+
+``nameservers-signed``
+  Whether each nameserver serves the zone signed: DNSKEY records with their
+  signatures and a signed SOA record. With a DS at the parent, any nameserver
+  serving it unsigned is a ``problem``, resolvers that reach it treat the
+  zone as bogus. This is the hazard when more than one provider serves a
+  zone but only one signs it, see `dnssec.targets`_. Without a DS, some
+  unsigned nameservers are a ``warning``, publishing a DS would break them,
+  and a provider that says it's signing while none of the nameservers serve
+  signatures yet is a ``warning`` too. ``info`` when the zone isn't signed.
+
+``chain``
+  Each DS at the parent against the keys each nameserver serves. A DS counts
+  when it matches a zone key that isn't revoked. ``problem`` when none of the
+  DS records match on some or all nameservers, the zone is bogus there.
+  ``warning`` when some of them match no served key, usually left over from
+  an old key, or when the matching key doesn't have the SEP flag, which
+  resolvers accept but usually means the DS is for the ZSK.
+
+``dnskey-signature`` and ``soa-signature``
+  The signatures over the DNSKEY records, which must be made by the key the
+  parent's DS points at, and over the SOA record, which must be made by one
+  of the served keys, checked cryptographically on each nameserver. With a
+  DS a bad signature is a ``problem``, without one a ``warning``.
+  ``skipped`` when cryptography isn't installed, see below, or the key's
+  algorithm can't be checked.
+
+``signature-validity``
+  The validity periods of those signatures. Expired or not valid yet is a
+  ``problem`` with a DS and a ``warning`` without one. Expiring within 3 days
+  while in the last quarter of its validity period is a ``warning``, re-signing
+  may have stopped. Signers that sign answers as they're asked for use
+  periods of a couple of days, so this doesn't flag them.
+
+``dnskey-consistent``
+  Whether every signed nameserver serves the same keys. ``warning`` when they
+  differ, normal for a short while after a key change.
+
+``dnskey-provider``
+  The served keys against the keys the provider reports. ``warning`` when the
+  provider reports a key, other than an ``unpublished`` one, that isn't
+  served, or a key is served that the provider doesn't report: a rollover in
+  progress, another signer, or the provider's API lagging behind.
+  ``skipped`` without the provider's keys.
+
+``parent-ds-keys``
+  The parent's DS records against the provider's keys. ``problem`` when none
+  match, ``warning`` when some don't or can't be checked. ``skipped`` without
+  the provider's keys.
+
+``parent-ds-key-state``
+  The provider's state for the keys the parent's DS records point at.
+  ``warning`` for a DS for a retired or unpublished key while another points
+  at a key in use, ``problem`` when they all point at such keys.
+
+``parent-ds-digest``
+  ``warning`` for a DS at the parent with a SHA-1 or other unsuitable digest
+  type, replace it with a SHA-256 DS.
+
+``config``
+  ``dnssec.enabled`` against what's served. ``problem`` when it's ``false`` or
+  not set, the zone isn't signed and the parent has a DS. ``warning`` when
+  it's ``false`` and the parent still has a DS, remove the DS first. ``info``
+  when it's ``true`` but the zone isn't signed yet, sync next.
+
+How the checks are made
+  The delegation and the nameservers' addresses are found as
+  `manager.dnssec.ds_lookup`_ sets. With ``authoritative`` octoDNS follows
+  referrals from the root servers and never uses the system's resolver. With
+  ``resolver`` the system's resolver finds the parent zone's nameservers and
+  the zone's nameservers' addresses, and the parent's nameservers are then
+  asked for the delegation directly. Either way each of the zone's
+  nameservers is asked directly, without recursion and with DNSSEC records
+  requested, over UDP and over TCP when an answer is truncated, since a
+  recursive resolver can't show differences between nameservers.
+
+Network requirements
+  ``--verify`` needs outbound access to port 53, over UDP and TCP, to the
+  zone's nameservers and, with ``ds_lookup: authoritative``, to servers
+  across the internet. When nameservers can't be reached the checks that need
+  them are ``skipped`` with a message saying so. Run ``--verify`` from a
+  host that can reach nameservers directly, many corporate networks only
+  allow DNS through their own resolvers. Addresses this host can't reach at
+  all, such as IPv6 ones without IPv6, aren't counted as failures.
+
+Checking signatures
+  The signature checks need the optional ``cryptography`` package, which
+  dnspython uses. Install it with::
+
+    pip install 'dnspython[dnssec]'
+
+  Without it the two signature checks are ``skipped``, everything else is
+  still checked, and the verdict for a zone with a DS is ``Not fully
+  verified`` rather than ``Secure``.
+
+With ``--output-format json`` each zone has ``checks``, a list of objects with
+``id``, ``status``, ``summary`` and ``detail``, which is ``null`` for most
+checks that passed, and ``verdict``, an object with ``status``, one of
+``secure``, ``pending``, ``insecure``, ``broken`` or ``unverified``, and
+``summary``. Both are ``null`` without ``--verify``. With ``--output-format
+records`` the verdict and the summaries of any problems and warnings are
+comments at the top of the zone's block:
+
+.. code-block:: yaml
+
+   # DS records for signed.tests.
+   # Verdict: Broken: Some nameservers serve the zone unsigned while the parent has
+   # a DS record (the record in the parent zone that tells validating resolvers
+   # which of the zone's keys to trust).
+   # Problem: Some nameservers serve the zone unsigned while the parent has a DS
+   # record
+   # From target signer, key tag 64661. Publish only once signer's nameservers are
+   # the only ones in the zone's delegation.
+   # Parent DS lookup found 1 DS record(s), one resolver's view, it may be cached
+   # published at parent: 64661 13 2 947d734398f4251b604c90912869b976a74b470846344e5822bec0823cad09a4
+   signed:
+     type: DS
+     value:
+       algorithm: 13
+       digest: 947d734398f4251b604c90912869b976a74b470846344e5822bec0823cad09a4
+       digest_type: 2
+       key_tag: 64661
+
 Exit status
 ...........
 
 ``octodns-dnssec`` exits with ``0`` when it prints the report. With
-``--check-parent``, it prints the report and then exits with ``1`` if any
-zone's parent DS lookup failed, including one with a DS it can't parse. With
-or without ``--check-parent``, it prints the report and then exits with ``1``
-if getting any target's state or keys failed. A config error stops the
-command with a non-zero status. DS records that don't match, or aren't
+``--check-parent`` or ``--verify``, it prints the report and then exits with
+``1`` if any zone's parent DS lookup failed, including one with a DS it can't
+parse. With ``--verify``, it also exits with ``1`` if any zone has a check
+with a ``problem``, warnings don't change the exit status. With or without
+either, it prints the report and then exits with ``1`` if getting any
+target's state or keys failed. A config error stops the command with a
+non-zero status. Without ``--verify``, DS records that don't match, or aren't
 published, don't change the exit status.
 
 Disabling DNSSEC
@@ -678,11 +1078,12 @@ Disabling DNSSEC
 
 #. Confirm they're gone at the parent and wait at least the DS record's TTL.
 
-#. Optional: check the parent. The report shows
-   ``Parent DS lookup found 0 DS record(s)`` once the resolver no longer sees
-   them::
+#. Check the parent and the served zone before you disable signing. The
+   report shows ``Parent DS lookup found 0 DS record(s)`` once the lookup no
+   longer sees them, and the verdict is ``Signed, but not validated yet``. A
+   ``Secure`` verdict means the DS is still there, don't go on::
 
-     octodns-dnssec --config-file=./config/production.yaml --check-parent example.com.
+     octodns-dnssec --config-file=./config/production.yaml --verify example.com.
 
 #. Set ``dnssec.enabled: false`` on the zone.
 
@@ -707,6 +1108,13 @@ Disabling DNSSEC
    provider's view is out of date and has to be resolved with the provider,
    see its module's documentation. A provider without DS withdrawal that
    reports a DS at the parent holds ``stop_signing`` the same way.
+
+#. Once a sync has stopped signing, check again. The verdict is ``Not signed
+   and no DS record at the parent``. A ``Broken`` verdict here means a DS is
+   still published or a nameserver still serves old signatures, see the
+   checks::
+
+     octodns-dnssec --config-file=./config/production.yaml --verify example.com.
 
 Safety checks before stopping signing
 .....................................
@@ -809,7 +1217,11 @@ the zone is unsigned (insecure):
             targets:
               - old
 
-#. Remove the old DS at the parent and wait at least its TTL.
+#. Remove the old DS at the parent and wait at least its TTL. Then check that
+   the verdict is ``Signed, but not validated yet``, see
+   `Checking a zone with --verify`_::
+
+     octodns-dnssec --config-file=./config/production.yaml --verify example.com.
 
 #. Stop signing at the old provider:
 
@@ -834,7 +1246,8 @@ the zone is unsigned (insecure):
    nameservers with the new provider's in the parent's NS records for the
    zone, usually through your registrar, and in the zone's apex NS records.
    If octoDNS manages the zone's root NS record, update it in your config and
-   sync. Wait at least the old NS TTL.
+   sync. Wait at least the old NS TTL. ``--verify``'s ``delegation`` check
+   should pass, with only the new provider's nameservers.
 
 #. Start signing at the new provider:
 
@@ -849,10 +1262,13 @@ the zone is unsigned (insecure):
 
 #. Before you publish the new DS, make sure the old provider's nameservers
    are out of the delegation, at the parent and in the zone's apex NS
-   records, and that the old NS TTL has passed. Then get the new DS and
-   publish it at the parent, as in `Enabling DNSSEC on a zone`_::
+   records, and that the old NS TTL has passed. ``--verify`` should show
+   ``Signed, but not validated yet`` with no problems or warnings. Then get
+   the new DS and publish it at the parent, as in
+   `Enabling DNSSEC on a zone`_, and run ``--verify`` again until the
+   verdict is ``Secure``::
 
-     octodns-dnssec --config-file=./config/production.yaml example.com.
+     octodns-dnssec --config-file=./config/production.yaml --verify example.com.
 
 The config from step 5 on no longer lists ``old`` in ``dnssec.targets``, so
 octoDNS stops managing its signing. It doesn't stop signing there. That's why

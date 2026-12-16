@@ -1,5 +1,5 @@
 #
-# Looks up a zone's DS records at its parent
+# Looks up a zone's DS records and delegation at its parent
 #
 
 from logging import getLogger
@@ -190,20 +190,20 @@ class _IterativeLookup(object):
     following referrals down from the root servers. It never uses the
     system's resolver, not even for the nameservers' addresses.
 
-    One instance makes one DS lookup, :attr:`queries` counts the queries it
+    One instance makes one lookup, :attr:`queries` counts the queries it
     sends so the whole lookup, glueless nameserver lookups included, is
-    capped by :data:`MAX_QUERIES`.
+    capped by :data:`MAX_QUERIES`. ``context`` names the caller in its log
+    lines.
     '''
 
-    def __init__(self, decoded_zone_name):
+    def __init__(self, decoded_zone_name, context='authoritative_parent_ds'):
         self.decoded_zone_name = decoded_zone_name
+        self.context = context
         self.queries = 0
 
     def _log(self, msg, *args):
         log.info(
-            'authoritative_parent_ds: zone=%s, ' + msg,
-            self.decoded_zone_name,
-            *args,
+            '%s: zone=%s, ' + msg, self.context, self.decoded_zone_name, *args
         )
 
     def _send(self, query, address):
@@ -337,15 +337,85 @@ class _IterativeLookup(object):
         :raises dns.exception.DNSException: When no authoritative response
                                             can be had.
         '''
+        zone, response, _ = self._walk(name, rdtype, depth)
+        return zone, response
+
+    def delegation(self, name, start=None):
+        '''
+        Find a zone's delegation, the nameservers its parent's servers refer
+        it to, by following referrals until the referral to ``name`` itself.
+
+        :param name: The zone's name.
+        :type name: dns.name.Name
+        :param start: Where to start instead of the root servers, a zone and
+                      its servers' addresses.
+        :type start: tuple(dns.name.Name, list[str]) or None
+
+        :return: The parent zone, whose servers answered, the nameserver
+                 names, sorted, the addresses of those the referral had glue
+                 for, and whether the parent's servers answered for the zone
+                 themselves, serving it as well as its parent, so that the
+                 parent's side of the delegation can't be seen on its own.
+        :rtype: tuple(dns.name.Name, list[dns.name.Name],
+                dict[dns.name.Name, list[str]], bool)
+
+        :raises dns.exception.DNSException: When no delegation can be found.
+        '''
+        zone, response, ns_names = self._walk(
+            name, dns.rdatatype.NS, start=start, delegation=True
+        )
+        if ns_names is not None:
+            glue = {}
+            for rrset in response.additional:
+                if (
+                    rrset.rdtype in (dns.rdatatype.A, dns.rdatatype.AAAA)
+                    and rrset.name in ns_names
+                    and rrset.name.is_subdomain(zone)
+                ):
+                    glue.setdefault(rrset.name, []).extend(
+                        rdata.address for rdata in rrset
+                    )
+            return zone, ns_names, glue, False
+        if response.rcode() == dns.rcode.NXDOMAIN:
+            raise DsLookupError(
+                f'the authoritative servers for {zone} say {name} doesn\'t '
+                'exist, it isn\'t delegated in public DNS'
+            )
+        rrset = response.get_rrset(
+            response.answer, name, dns.rdataclass.IN, dns.rdatatype.NS
+        )
+        if not rrset:
+            raise DsLookupError(
+                f'the authoritative servers for {zone} have no delegation '
+                f'for {name}, it\'s a name inside {zone} rather than a zone '
+                'of its own'
+            )
+        # the parent's servers serve the zone too and answered from its apex
+        return zone, sorted(rdata.target for rdata in rrset), {}, True
+
+    def _walk(self, name, rdtype, depth=0, start=None, delegation=False):
+        '''
+        Follow referrals from the root servers, or ``start``, to an
+        authoritative response for ``name`` and ``rdtype``, or with
+        ``delegation`` to the referral to ``name`` itself if that comes
+        first.
+
+        :return: The zone whose servers answered, their response and, for
+                 the referral to ``name``, its nameserver names, None for an
+                 authoritative response.
+        '''
         query = dns.message.make_query(
             name, rdtype, use_edns=0, payload=EDNS_PAYLOAD
         )
         query.flags &= ~dns.flags.RD
         type_text = dns.rdatatype.to_text(rdtype)
-        zone = dns.name.root
-        addresses = [server[1] for server in ROOT_SERVERS] + [
-            server[2] for server in ROOT_SERVERS
-        ]
+        if start is None:
+            zone = dns.name.root
+            addresses = [server[1] for server in ROOT_SERVERS] + [
+                server[2] for server in ROOT_SERVERS
+            ]
+        else:
+            zone, addresses = start
         for _ in range(MAX_REFERRALS):
             referral = None
             for address, response in self._responses(query, addresses):
@@ -360,7 +430,7 @@ class _IterativeLookup(object):
                         type_text,
                         dns.rcode.to_text(rcode),
                     )
-                    return zone, response
+                    return zone, response, None
                 if aa:
                     why = f'authoritative {dns.rcode.to_text(rcode)}'
                 else:
@@ -391,6 +461,8 @@ class _IterativeLookup(object):
                 zone,
                 ', '.join(n.to_text() for n in ns_names),
             )
+            if delegation and zone == name:
+                return bailiwick, response, ns_names
             addresses = self._addresses(ns_names, bailiwick, response, depth)
         raise DsLookupError(
             f'gave up on {name} {type_text} after {MAX_REFERRALS} referrals'

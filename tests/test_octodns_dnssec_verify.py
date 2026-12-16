@@ -1,0 +1,1559 @@
+#
+#
+#
+
+from datetime import datetime, timezone
+from types import SimpleNamespace
+from unittest import TestCase
+from unittest.mock import patch
+
+import dns.exception
+import dns.name
+import dns.rcode
+import dns.resolver
+from helpers import (
+    DNSKEY_RRSIG_KSK,
+    DNSKEY_RRSIG_ZSK,
+    KSK_TEXT,
+    SIGNED_SOA,
+    SOA_RRSIG_ZSK,
+    ZSK_TEXT,
+    FakeAuthoritativeServers,
+    dns_referral,
+    fake_resolve,
+    rrset,
+    zone_server_replies,
+)
+
+from octodns.dnssec_verify import (
+    _gloss,
+    _load_dnssec,
+    _resolver_parent_servers,
+    evaluate,
+    observe,
+    verify_zone,
+)
+from octodns.record.dnskey import DnskeyValue
+from octodns.record.ds import DsValue
+
+ZONE = 'signed.tests.'
+
+# the signature with one character of its signature changed
+SOA_RRSIG_BAD = SOA_RRSIG_ZSK.replace('XYjG', 'XYjH')
+
+KSK = DnskeyValue(DnskeyValue.from_rdata_text(KSK_TEXT))
+ZSK = DnskeyValue(DnskeyValue.from_rdata_text(ZSK_TEXT))
+KSK_DS = KSK.ds(ZONE)
+KSK_SHA1 = DsValue(
+    DsValue.from_rdata_text(
+        '64661 13 1 ' + KSK._digest(ZONE, DnskeyValue.MATCH_DS_DIGEST_TYPES[1])
+    )
+)
+ZSK_DS = ZSK.ds(ZONE)
+OTHER_DS = DsValue(DsValue.from_rdata_text(f'12345 13 2 {"ab" * 32}'))
+GOST_DS = DsValue(DsValue.from_rdata_text(f'64661 13 3 {"cd" * 32}'))
+
+# within the signatures' validity period
+NOW = int(datetime(2026, 1, 15, tzinfo=timezone.utc).timestamp())
+DAY = 24 * 60 * 60
+EXPIRATION = int(datetime(2026, 1, 31, tzinfo=timezone.utc).timestamp())
+INCEPTION = int(datetime(2026, 1, 1, tzinfo=timezone.utc).timestamp())
+
+NS = ('ns1.signed.tests.', 'ns2.signed.tests.')
+
+
+def server(
+    name='ns1.signed.tests.',
+    address='10.3.0.1',
+    status='ok',
+    error=None,
+    soa=SIGNED_SOA,
+    soa_rrsigs=(SOA_RRSIG_ZSK,),
+    dnskeys=(KSK_TEXT, ZSK_TEXT),
+    dnskey_rrsigs=(DNSKEY_RRSIG_KSK, DNSKEY_RRSIG_ZSK),
+    ns=NS,
+    in_parent=True,
+):
+    # what observe records for one nameserver address
+    def rr(rdtype, values):
+        if status != 'ok' or not values:
+            return None
+        return rrset(ZONE, rdtype, *values)
+
+    return {
+        'name': name,
+        'address': address,
+        'in_parent': in_parent,
+        'status': status,
+        'error': error,
+        'soa': rr('SOA', [soa] if soa else []),
+        'soa_rrsig': rr('RRSIG', soa_rrsigs),
+        'dnskey': rr('DNSKEY', dnskeys),
+        'dnskey_rrsig': rr('RRSIG', dnskey_rrsigs),
+        'ns': rr('NS', ns),
+    }
+
+
+def unsigned(**kwargs):
+    return server(dnskeys=(), dnskey_rrsigs=(), soa_rrsigs=(), **kwargs)
+
+
+def ns2(**kwargs):
+    return server(name='ns2.signed.tests.', address='10.3.0.2', **kwargs)
+
+
+def observed(
+    *servers, nameservers=NS, error=None, shared=False, nameserver_errors=None
+):
+    if not servers and not error:
+        servers = (server(), ns2())
+    return {
+        'delegation': (
+            None
+            if error
+            else {
+                'parent': 'tests.',
+                'nameservers': list(nameservers),
+                'shared': shared,
+            }
+        ),
+        'delegation_error': error,
+        'nameserver_errors': nameserver_errors or {},
+        'servers': [s for s in servers if s is not None],
+    }
+
+
+def key(value, role, state='active', ds=None):
+    return {
+        'dnskey': value,
+        'key_tag': value.key_tag,
+        'algorithm': value.algorithm,
+        'role': role,
+        'state': state,
+        'ds': [value.ds(ZONE)] if ds is None and value.sep else ds or [],
+    }
+
+
+def keys(ksk_state='active', zsk_state='active'):
+    return [key(KSK, 'ksk', ksk_state), key(ZSK, 'zsk', zsk_state)]
+
+
+def run(obs=None, **kwargs):
+    if obs is None:
+        obs = observed()
+    kwargs.setdefault('now', NOW)
+    checks, verdict = evaluate(ZONE, obs, **kwargs)
+    return {c['id']: c for c in checks}, verdict, checks
+
+
+def statuses(checks):
+    return {id: check['status'] for id, check in checks.items()}
+
+
+class TestGloss(TestCase):
+    def test_gloss(self):
+        seen = set()
+        self.assertIsNone(_gloss(None, seen))
+        self.assertEqual(
+            'A DS record (the record in the parent zone that tells validating '
+            'resolvers which of the zone\'s keys to trust), and DS records',
+            _gloss('A [[ds]], and [[dss]]', seen),
+        )
+        # explained once per zone
+        self.assertEqual('DS records', _gloss('[[dss]]', seen))
+        self.assertEqual({'ds'}, seen)
+
+
+class TestEvaluateSecure(TestCase):
+    def test_secure(self):
+        checks, verdict, ordered = run(
+            parent_ds=[KSK_DS], keys=keys(), signing=True
+        )
+        self.assertEqual(
+            {
+                'parent-ds': 'ok',
+                'delegation': 'ok',
+                'nameservers-answer': 'ok',
+                'nameservers-signed': 'ok',
+                'chain': 'ok',
+                'dnskey-signature': 'ok',
+                'soa-signature': 'ok',
+                'signature-validity': 'ok',
+                'dnskey-consistent': 'ok',
+                'dnskey-provider': 'ok',
+                'parent-ds-keys': 'ok',
+                'parent-ds-key-state': 'ok',
+                'parent-ds-digest': 'ok',
+            },
+            statuses(checks),
+        )
+        self.assertEqual('secure', verdict['status'])
+        # the verdict explains the terms it uses, the checks after it don't
+        # explain them again
+        self.assertEqual(
+            'Secure: the zone is signed and the chain of trust (the DS record '
+            'at the parent vouches for one of the zone\'s keys, and that key '
+            'signs the zone\'s other keys) from the parent checks out, so '
+            'validating resolvers (DNS resolvers that check DNSSEC, used by a '
+            'large share of internet users) will accept its answers.',
+            verdict['summary'],
+        )
+        # the first check to use a term explains it
+        self.assertEqual(
+            'The parent has 1 DS record (the record in the parent zone that '
+            'tells validating resolvers which of the zone\'s keys to trust) '
+            'for the zone, found with the system\'s resolver, which may answer '
+            'from its cache',
+            checks['parent-ds']['summary'],
+        )
+        self.assertEqual(
+            'Every DS record at the parent matches a key the nameservers '
+            'serve, so the chain of trust holds',
+            checks['chain']['summary'],
+        )
+        self.assertEqual(
+            'The parent\'s delegation (the NS records at the parent that say '
+            'which nameservers serve the zone) matches the zone\'s own NS '
+            'records, 2 nameservers',
+            checks['delegation']['summary'],
+        )
+        self.assertIn(
+            'the first expires 2026-01-31 00:00 UTC',
+            checks['signature-validity']['summary'],
+        )
+        self.assertEqual(
+            'All nameservers serve the same DNSKEY records, key tags 56390, '
+            '64661',
+            checks['dnskey-consistent']['summary'],
+        )
+        for check in ordered:
+            self.assertIsNone(check['detail'], check['id'])
+
+        # authoritative, more than one DS, the config check
+        checks, verdict, _ = run(
+            parent_ds=[KSK_DS, KSK.ds(ZONE, 4)],
+            method='authoritative',
+            configured=True,
+            enabled=True,
+        )
+        self.assertEqual(
+            'The parent has 2 DS records for the zone, found with the parent\'s '
+            'nameservers',
+            checks['parent-ds']['summary'],
+        )
+        self.assertEqual(
+            'dnssec.enabled (true) is consistent with what the nameservers '
+            'serve',
+            checks['config']['summary'],
+        )
+        self.assertEqual('secure', verdict['status'])
+        # without keys the comparisons with them are skipped, the verdict
+        # doesn't depend on them
+        self.assertEqual('skipped', checks['parent-ds-keys']['status'])
+        self.assertEqual('skipped', checks['dnskey-provider']['status'])
+        self.assertIn(
+            'The provider\'s keys aren\'t available',
+            checks['dnskey-provider']['detail'],
+        )
+
+    def test_text_parent_ds(self):
+        # parent DS as RDATA text
+        checks, verdict, _ = run(parent_ds=[KSK_DS.to_rdata_text()])
+        self.assertEqual('secure', verdict['status'])
+
+    def test_ordering(self):
+        # most severe first, then the rest in check order
+        _, _, ordered = run(
+            observed(server(), ns2(dnskey_rrsigs=(DNSKEY_RRSIG_ZSK,))),
+            parent_ds=[KSK_DS, OTHER_DS],
+            keys=keys(),
+        )
+        self.assertEqual(
+            [
+                ('dnskey-signature', 'problem'),
+                ('chain', 'warning'),
+                ('parent-ds-keys', 'warning'),
+                ('parent-ds', 'ok'),
+            ],
+            [(c['id'], c['status']) for c in ordered][:4],
+        )
+
+
+class TestEvaluateParentDs(TestCase):
+    def test_lookup_failed(self):
+        for method, hint in (
+            ('resolver', 'set manager.dnssec.ds_lookup to authoritative'),
+            ('authoritative', 'reach nameservers on port 53'),
+        ):
+            checks, verdict, _ = run(parent_ds_error='it broke', method=method)
+            check = checks['parent-ds']
+            self.assertEqual('skipped', check['status'])
+            # the verdict explained the term
+            self.assertEqual(
+                'Couldn\'t look up the zone\'s DS records at the parent',
+                check['summary'],
+            )
+            self.assertIn('The lookup failed: it broke. ', check['detail'])
+            self.assertIn(hint, check['detail'])
+            self.assertEqual('unverified', verdict['status'])
+            self.assertTrue(
+                verdict['summary'].startswith(
+                    'Couldn\'t be verified: Couldn\'t look up the zone\'s DS '
+                    'records (the record'
+                )
+            )
+            # nothing depending on the DS is checked
+            for id in ('chain', 'parent-ds-keys', 'parent-ds-digest'):
+                self.assertNotIn(id, checks)
+
+    def test_no_ds(self):
+        # signed, no DS yet
+        checks, verdict, _ = run(parent_ds=[])
+        check = checks['parent-ds']
+        self.assertEqual('info', check['status'])
+        self.assertIn('--output-format records', check['detail'])
+        self.assertEqual('pending', verdict['status'])
+        self.assertTrue(
+            verdict['summary'].startswith(
+                'Signed, but not validated yet: there\'s no DS record'
+            )
+        )
+        self.assertIn('Next step: publish the DS record', verdict['summary'])
+        for id in ('chain', 'parent-ds-keys', 'parent-ds-digest'):
+            self.assertNotIn(id, checks)
+        self.assertEqual('ok', checks['dnskey-signature']['status'])
+        self.assertIn(
+            'one of the zone\'s keys', checks['dnskey-signature']['summary']
+        )
+
+        # the provider is signing but the nameservers don't serve it yet
+        checks, verdict, _ = run(
+            observed(unsigned(), unsigned(name=NS[1], address='10.3.0.2')),
+            parent_ds=[],
+            signing=True,
+        )
+        self.assertEqual('info', checks['parent-ds']['status'])
+        self.assertEqual('warning', checks['nameservers-signed']['status'])
+        self.assertEqual('insecure', verdict['status'])
+
+        # neither signed nor a DS
+        checks, verdict, _ = run(
+            observed(unsigned(), unsigned(name=NS[1], address='10.3.0.2')),
+            parent_ds=[],
+        )
+        self.assertEqual(
+            {
+                'parent-ds': 'ok',
+                'delegation': 'ok',
+                'nameservers-answer': 'ok',
+                'nameservers-signed': 'info',
+            },
+            statuses(checks),
+        )
+        self.assertIn(
+            'as expected while it isn\'t signed', checks['parent-ds']['summary']
+        )
+        self.assertEqual('insecure', verdict['status'])
+        self.assertEqual(
+            'Not signed and no DS record (the record in the parent zone that '
+            'tells validating resolvers which of the zone\'s keys to trust) at '
+            'the parent: the zone is insecure (resolvers accept its answers '
+            'without checking signatures), which is fine if you don\'t want '
+            'DNSSEC.',
+            verdict['summary'],
+        )
+
+    def test_digest(self):
+        checks, _, _ = run(parent_ds=[KSK_DS, KSK_SHA1])
+        check = checks['parent-ds-digest']
+        self.assertEqual('warning', check['status'])
+        self.assertTrue(
+            check['summary'].startswith('The parent has a DS record'), check
+        )
+        self.assertIn('with a SHA-1 digest', check['summary'])
+        self.assertTrue(
+            check['detail'].startswith(KSK_SHA1.to_rdata_text() + '. SHA-1')
+        )
+
+        checks, _, _ = run(parent_ds=[KSK_DS, KSK_SHA1, GOST_DS])
+        self.assertIn(
+            'with an unsuitable digest type',
+            checks['parent-ds-digest']['summary'],
+        )
+        self.assertIn(
+            GOST_DS.to_rdata_text(), checks['parent-ds-digest']['detail']
+        )
+
+    def test_keys(self):
+        # none of the parent's DS match a reported key
+        checks, verdict, _ = run(parent_ds=[OTHER_DS], keys=keys())
+        check = checks['parent-ds-keys']
+        self.assertEqual('problem', check['status'])
+        self.assertIn('None of the parent\'s DS records', check['summary'])
+        self.assertTrue(check['detail'].startswith(OTHER_DS.to_rdata_text()))
+        self.assertNotIn('parent-ds-key-state', checks)
+        self.assertEqual('broken', verdict['status'])
+        # the chain's the first problem
+        self.assertTrue(
+            verdict['summary'].startswith(
+                'Broken: None of the parent\'s DS records'
+            )
+        )
+
+        # one of them doesn't
+        checks, _, _ = run(parent_ds=[KSK_DS, OTHER_DS], keys=keys())
+        check = checks['parent-ds-keys']
+        self.assertEqual('warning', check['status'])
+        self.assertIn('1 of the parent\'s DS records', check['summary'])
+        self.assertEqual('ok', checks['parent-ds-key-state']['status'])
+
+        # one can't be checked
+        checks, _, _ = run(parent_ds=[KSK_DS, GOST_DS], keys=keys())
+        check = checks['parent-ds-keys']
+        self.assertEqual('warning', check['status'])
+        self.assertIn('can\'t be checked', check['summary'])
+        self.assertTrue(check['detail'].startswith(GOST_DS.to_rdata_text()))
+
+        # a key reported only by its DS records
+        ds_only = [
+            {
+                'dnskey': None,
+                'key_tag': KSK.key_tag,
+                'algorithm': 13,
+                'role': 'ksk',
+                'state': None,
+                'ds': [KSK_DS],
+            }
+        ]
+        checks, _, _ = run(parent_ds=[KSK_DS], keys=ds_only)
+        self.assertEqual('ok', checks['parent-ds-keys']['status'])
+        self.assertEqual('ok', checks['parent-ds-key-state']['status'])
+        # it's matched to the served KSK, the served ZSK isn't reported
+        check = checks['dnskey-provider']
+        self.assertEqual('warning', check['status'])
+        self.assertIn('doesn\'t report, key tags 56390.', check['detail'])
+
+        # no keys reported at all
+        checks, _, _ = run(parent_ds=[KSK_DS], keys=[])
+        self.assertEqual('problem', checks['parent-ds-keys']['status'])
+        self.assertEqual('warning', checks['dnskey-provider']['status'])
+
+    def test_key_state(self):
+        # the only DS is for a retired or unpublished key
+        for state in ('retired', 'unpublished'):
+            checks, _, _ = run(parent_ds=[KSK_DS], keys=keys(ksk_state=state))
+            check = checks['parent-ds-key-state']
+            self.assertEqual('problem', check['status'])
+            self.assertIn('only point at keys', check['summary'])
+            self.assertIn(KSK_DS.to_rdata_text(), check['detail'])
+
+        checks, _, _ = run(parent_ds=[KSK_DS], keys=keys(ksk_state='retired'))
+        self.assertIn(
+            'for retired keys', checks['parent-ds-key-state']['detail']
+        )
+        checks, _, _ = run(
+            parent_ds=[KSK_DS], keys=keys(ksk_state='unpublished')
+        )
+        self.assertIn(
+            'for keys that aren\'t in the zone\'s DNSKEY set',
+            checks['parent-ds-key-state']['detail'],
+        )
+
+        # another DS points at a key in use, a pre-published one counts
+        for zsk_state in ('active', 'published', None):
+            checks, _, _ = run(
+                parent_ds=[KSK_DS, ZSK_DS],
+                keys=[
+                    key(KSK, 'ksk', 'retired'),
+                    key(ZSK, 'zsk', zsk_state, ds=[ZSK_DS]),
+                ],
+            )
+            check = checks['parent-ds-key-state']
+            self.assertEqual('warning', check['status'])
+            self.assertIn('Another DS points at a key in use', check['detail'])
+
+        # a retired and an unpublished one, both listed
+        checks, _, _ = run(
+            parent_ds=[KSK_DS, ZSK_DS],
+            keys=[
+                key(KSK, 'ksk', 'retired'),
+                key(ZSK, 'zsk', 'unpublished', ds=[ZSK_DS]),
+            ],
+        )
+        check = checks['parent-ds-key-state']
+        self.assertEqual('problem', check['status'])
+        self.assertIn('for retired keys', check['detail'])
+        self.assertIn('; for keys that aren\'t in', check['detail'])
+
+
+class TestEvaluateDelegation(TestCase):
+    def test_failed(self):
+        checks, verdict, _ = run(
+            observed(error='no usable response'), parent_ds=[KSK_DS]
+        )
+        check = checks['delegation']
+        self.assertEqual('skipped', check['status'])
+        self.assertIn(
+            'The lookup failed: no usable response. ', check['detail']
+        )
+        self.assertIn('port 53', check['detail'])
+        # nothing about the servers
+        self.assertEqual(
+            {'parent-ds', 'delegation', 'parent-ds-keys', 'parent-ds-digest'},
+            set(checks),
+        )
+        self.assertEqual('unverified', verdict['status'])
+        self.assertTrue(
+            verdict['summary'].startswith(
+                'Couldn\'t be verified: Couldn\'t find the zone\'s delegation'
+            )
+        )
+
+    def test_shared(self):
+        checks, _, _ = run(observed(shared=True), parent_ds=[KSK_DS])
+        check = checks['delegation']
+        self.assertEqual('info', check['status'])
+        self.assertIn(', '.join(NS), check['detail'])
+
+    def test_mismatch(self):
+        # only at the parent, only in the zone
+        checks, _, _ = run(
+            observed(nameservers=(NS[0], 'old.example.')), parent_ds=[KSK_DS]
+        )
+        check = checks['delegation']
+        self.assertEqual('warning', check['status'])
+        self.assertIn('Only at the parent: old.example.', check['detail'])
+        self.assertIn('Only in the zone: ns2.signed.tests.', check['detail'])
+
+        # the nameservers disagree
+        checks, _, _ = run(
+            observed(server(), ns2(ns=NS + ('ns3.signed.tests.',))),
+            parent_ds=[KSK_DS],
+        )
+        check = checks['delegation']
+        self.assertEqual('warning', check['status'])
+        self.assertIn('Only in the zone: ns3.signed.tests.', check['detail'])
+        self.assertIn(
+            'The nameservers disagree about the zone\'s NS records: '
+            'ns1.signed.tests. (10.3.0.1) have ns1.signed.tests., '
+            'ns2.signed.tests.; ns2.signed.tests. (10.3.0.2) have '
+            'ns1.signed.tests., ns2.signed.tests., ns3.signed.tests..',
+            check['detail'],
+        )
+
+    def test_no_apex_ns(self):
+        checks, _, _ = run(
+            observed(server(ns=()), ns2(ns=())), parent_ds=[KSK_DS]
+        )
+        self.assertEqual('skipped', checks['delegation']['status'])
+        self.assertIn(
+            'own NS records from its nameservers',
+            checks['delegation']['summary'],
+        )
+
+
+class TestEvaluateNameservers(TestCase):
+    def test_none_answered(self):
+        obs = observed(
+            server(status='no-answer', error='SOA query: no answer'),
+            ns2(status='unreachable', error='can\'t be reached from here'),
+            nameserver_errors={'ns3.example.': 'it has no addresses'},
+        )
+        checks, verdict, _ = run(obs, parent_ds=[KSK_DS], configured=True)
+        check = checks['nameservers-answer']
+        self.assertEqual('skipped', check['status'])
+        self.assertTrue(
+            check['detail'].startswith(
+                'ns1.signed.tests. (10.3.0.1): SOA query: no answer; '
+                'ns2.signed.tests. (10.3.0.2): can\'t be reached from here; '
+                'ns3.example.: it has no addresses. '
+            )
+        )
+        self.assertIn('port 53', check['detail'])
+        for id in ('nameservers-signed', 'chain', 'config'):
+            self.assertNotIn(id, checks)
+        self.assertEqual('skipped', checks['delegation']['status'])
+        self.assertEqual('unverified', verdict['status'])
+
+    def test_some_failed(self):
+        obs = observed(
+            server(),
+            ns2(status='lame', error='answered with REFUSED'),
+            server(
+                name='ns3.signed.tests.',
+                address='10.3.0.3',
+                status='no-answer',
+                error='SOA query: no answer, timed out',
+            ),
+            # only unreachable addresses, never checked
+            server(
+                name='ns4.signed.tests.',
+                address='fd00::4',
+                status='unreachable',
+                error='can\'t be reached from here',
+            ),
+            # unreachable at one address, answered at another
+            server(address='fd00::1', status='unreachable', error='nope'),
+            nameserver_errors={'ns5.example.': 'it has no addresses'},
+        )
+        checks, _, _ = run(obs, parent_ds=[KSK_DS])
+        check = checks['nameservers-answer']
+        self.assertEqual('warning', check['status'])
+        self.assertEqual(
+            '4 of the zone\'s nameservers didn\'t answer for it properly',
+            check['summary'],
+        )
+        self.assertTrue(
+            check['detail'].startswith(
+                'ns2.signed.tests. (10.3.0.2): answered with REFUSED; '
+                'ns3.signed.tests. (10.3.0.3): SOA query: no answer, timed '
+                'out; ns5.example.: it has no addresses; ns4.signed.tests.: '
+                'none of its addresses can be reached from here, it wasn\'t '
+                'checked. '
+            ),
+            check['detail'],
+        )
+
+    def test_unreachable_addresses(self):
+        obs = observed(
+            server(),
+            ns2(),
+            server(address='fd00::1', status='unreachable', error='nope'),
+        )
+        checks, _, _ = run(obs, parent_ds=[KSK_DS])
+        check = checks['nameservers-answer']
+        self.assertEqual('info', check['status'])
+        self.assertTrue(
+            check['detail'].startswith('ns1.signed.tests. (fd00::1), often'),
+            check['detail'],
+        )
+
+    def test_signed(self):
+        # none signed with a DS at the parent
+        obs = observed(unsigned(), unsigned(name=NS[1], address='10.3.0.2'))
+        checks, verdict, _ = run(obs, parent_ds=[KSK_DS], keys=keys())
+        check = checks['nameservers-signed']
+        self.assertEqual('problem', check['status'])
+        self.assertTrue(
+            check['detail'].startswith(
+                'ns1.signed.tests. (10.3.0.1) serves no DNSKEY records; '
+            )
+        )
+        self.assertEqual('broken', verdict['status'])
+        for id in ('chain', 'dnskey-signature', 'dnskey-provider'):
+            self.assertNotIn(id, checks)
+
+        # some unsigned, each reason
+        obs = observed(
+            server(),
+            ns2(dnskey_rrsigs=()),
+            server(name=NS[1], address='10.3.0.3', soa_rrsigs=()),
+            unsigned(name=NS[1], address='10.3.0.4'),
+        )
+        checks, verdict, _ = run(obs, parent_ds=[KSK_DS])
+        check = checks['nameservers-signed']
+        self.assertEqual('problem', check['status'])
+        self.assertEqual(
+            'ns2.signed.tests. (10.3.0.2) serves DNSKEY records without '
+            'signatures; ns2.signed.tests. (10.3.0.3) serves an SOA record '
+            'without a signature; ns2.signed.tests. (10.3.0.4) serves no '
+            'DNSKEY records. ',
+            check['detail'][: check['detail'].index('Resolvers')],
+        )
+        self.assertIn('more than one provider serves', check['detail'])
+        self.assertEqual('broken', verdict['status'])
+
+        # without a DS it's a warning
+        checks, _, _ = run(obs, parent_ds=[])
+        self.assertEqual('warning', checks['nameservers-signed']['status'])
+        self.assertIn(
+            'before you publish a DS', checks['nameservers-signed']['detail']
+        )
+        # as when the lookup failed
+        checks, _, _ = run(obs, parent_ds_error='nope')
+        self.assertEqual('warning', checks['nameservers-signed']['status'])
+
+    def test_consistent(self):
+        # one signed server, nothing to compare
+        checks, _, _ = run(observed(server()), parent_ds=[KSK_DS])
+        self.assertNotIn('dnskey-consistent', checks)
+
+        obs = observed(server(), ns2(dnskeys=(KSK_TEXT,)))
+        checks, _, _ = run(obs, parent_ds=[KSK_DS])
+        check = checks['dnskey-consistent']
+        self.assertEqual('warning', check['status'])
+        self.assertTrue(
+            check['detail'].startswith(
+                'ns1.signed.tests. (10.3.0.1) serve key tags 56390, 64661; '
+                'ns2.signed.tests. (10.3.0.2) serve key tags 64661. '
+            ),
+            check['detail'],
+        )
+
+    def test_invalid_served_key(self):
+        # a DNSKEY with a protocol other than 3 is ignored
+        obs = observed(server(dnskeys=(KSK_TEXT, ZSK_TEXT, '256 4 13 AQID')))
+        checks, _, _ = run(obs, parent_ds=[KSK_DS], keys=keys())
+        self.assertEqual('ok', checks['dnskey-provider']['status'])
+        self.assertEqual('ok', checks['chain']['status'])
+        # it's in the signed RRset, the signatures don't match it any more
+        self.assertEqual('problem', checks['dnskey-signature']['status'])
+
+
+class TestEvaluateProviderKeys(TestCase):
+    def test_dnskey_provider(self):
+        # not served
+        checks, _, _ = run(
+            observed(server(dnskeys=(KSK_TEXT,))),
+            parent_ds=[KSK_DS],
+            keys=keys(),
+        )
+        check = checks['dnskey-provider']
+        self.assertEqual('warning', check['status'])
+        self.assertTrue(
+            check['detail'].startswith(
+                'The provider reports keys that the nameservers don\'t serve, '
+                'key tags 56390. This is usually a key rollover'
+            ),
+            check['detail'],
+        )
+        # unless it's unpublished
+        checks, _, _ = run(
+            observed(server(dnskeys=(KSK_TEXT,))),
+            parent_ds=[KSK_DS],
+            keys=keys(zsk_state='unpublished'),
+        )
+        self.assertEqual('ok', checks['dnskey-provider']['status'])
+
+        # served but not reported
+        checks, _, _ = run(parent_ds=[KSK_DS], keys=[key(KSK, 'ksk')])
+        check = checks['dnskey-provider']
+        self.assertEqual('warning', check['status'])
+        self.assertTrue(
+            check['detail'].startswith(
+                'The nameservers serve keys the provider doesn\'t report, key '
+                'tags 56390. '
+            )
+        )
+
+        # a key reported only by its DS that isn't served
+        other = {
+            'dnskey': None,
+            'key_tag': 12345,
+            'algorithm': 13,
+            'role': 'ksk',
+            'state': 'active',
+            'ds': [OTHER_DS],
+        }
+        checks, _, _ = run(parent_ds=[KSK_DS], keys=keys() + [other])
+        check = checks['dnskey-provider']
+        self.assertEqual('warning', check['status'])
+        self.assertIn('key tags 12345.', check['detail'])
+
+
+class TestEvaluateChain(TestCase):
+    def test_broken(self):
+        # none of the DS match on any nameserver
+        checks, verdict, _ = run(parent_ds=[OTHER_DS])
+        check = checks['chain']
+        self.assertEqual('problem', check['status'])
+        self.assertIn('the nameservers serve, so', check['detail'])
+        self.assertEqual('problem', checks['dnskey-signature']['status'])
+        self.assertEqual('broken', verdict['status'])
+
+        # on some nameservers
+        checks, _, _ = run(
+            observed(server(), ns2(dnskeys=(ZSK_TEXT,))), parent_ds=[KSK_DS]
+        )
+        check = checks['chain']
+        self.assertEqual('problem', check['status'])
+        self.assertEqual(
+            'Some nameservers don\'t serve a key the parent\'s DS records '
+            'match',
+            check['summary'],
+        )
+        self.assertIn(
+            'these nameservers serve: ns2.signed.tests. (10.3.0.2), so',
+            check['detail'],
+        )
+
+    def test_stale(self):
+        checks, verdict, _ = run(parent_ds=[KSK_DS, OTHER_DS])
+        check = checks['chain']
+        self.assertEqual('warning', check['status'])
+        self.assertTrue(check['detail'].startswith(OTHER_DS.to_rdata_text()))
+        self.assertNotIn('Notes:', check['detail'])
+        self.assertEqual('secure', verdict['status'])
+
+        # with a note, a DS that can't be checked
+        checks, _, _ = run(parent_ds=[KSK_DS, GOST_DS])
+        check = checks['chain']
+        self.assertEqual('warning', check['status'])
+        self.assertIn(
+            f' Notes: {GOST_DS.to_rdata_text()} can\'t be checked',
+            check['detail'],
+        )
+
+    def test_flags(self):
+        # a DS for the ZSK, which doesn't have the SEP flag, still anchors the
+        # chain, with a caveat
+        checks, verdict, _ = run(parent_ds=[ZSK_DS])
+        check = checks['chain']
+        self.assertEqual('warning', check['status'])
+        self.assertEqual(
+            'The parent\'s DS records (the record in the parent zone that '
+            'tells validating resolvers which of the zone\'s keys to trust) '
+            'match served keys, with a caveat',
+            check['summary'],
+        )
+        self.assertIn(
+            'which doesn\'t have the SEP flag (Secure Entry Point',
+            check['detail'],
+        )
+        self.assertEqual('ok', checks['dnskey-signature']['status'])
+        self.assertEqual('secure', verdict['status'])
+
+        # a revoked key and one that isn't a zone key don't
+        public_key = KSK_TEXT.split(' ', 3)[3]
+        for flags, why in ((385, 'which is revoked'), (1, 'isn\'t a zone key')):
+            value = DnskeyValue(
+                DnskeyValue.from_rdata_text(f'{flags} 3 13 {public_key}')
+            )
+            checks, _, _ = run(
+                observed(server(dnskeys=(value.to_rdata_text(), ZSK_TEXT))),
+                parent_ds=[value.ds(ZONE)],
+            )
+            check = checks['chain']
+            self.assertEqual('problem', check['status'])
+            self.assertIn(why, check['detail'])
+
+
+class TestEvaluateSignatures(TestCase):
+    def test_dnskey_signature(self):
+        # the DNSKEY set is only signed by the ZSK, the DS is for the KSK
+        obs = observed(server(dnskey_rrsigs=(DNSKEY_RRSIG_ZSK,)))
+        checks, verdict, _ = run(obs, parent_ds=[KSK_DS])
+        check = checks['dnskey-signature']
+        self.assertEqual('problem', check['status'])
+        self.assertIn(
+            'aren\'t validly signed by the key the parent\'s', check['summary']
+        )
+        self.assertTrue(
+            check['detail'].startswith('On ns1.signed.tests. (10.3.0.1). ')
+        )
+        self.assertEqual('broken', verdict['status'])
+        # without a DS any of the zone's keys will do
+        checks, _, _ = run(obs, parent_ds=[])
+        self.assertEqual('ok', checks['dnskey-signature']['status'])
+
+        # a signature that doesn't verify, without a DS it's a warning
+        obs = observed(server(soa_rrsigs=(SOA_RRSIG_BAD,)))
+        checks, _, _ = run(obs, parent_ds=[])
+        check = checks['soa-signature']
+        self.assertEqual('warning', check['status'])
+        self.assertIn('once a DS record is published', check['detail'])
+        checks, _, _ = run(obs, parent_ds=[KSK_DS])
+        self.assertEqual('problem', checks['soa-signature']['status'])
+
+        # signed by a key that isn't served
+        obs = observed(server(dnskeys=(KSK_TEXT,), soa_rrsigs=(SOA_RRSIG_ZSK,)))
+        checks, _, _ = run(obs, parent_ds=[KSK_DS])
+        self.assertEqual('problem', checks['soa-signature']['status'])
+        # the DNSKEY set it signed had the ZSK in it
+        self.assertEqual('problem', checks['dnskey-signature']['status'])
+
+    def test_no_cryptography(self):
+        # dns.dnssec can't be imported
+        with patch.dict('sys.modules', {'dns.dnssec': None}):
+            self.assertIsNone(_load_dnssec())
+            checks, verdict, _ = run(parent_ds=[KSK_DS])
+        for id in ('dnskey-signature', 'soa-signature'):
+            check = checks[id]
+            self.assertEqual('skipped', check['status'])
+            self.assertIn(
+                'the optional cryptography package isn\'t installed',
+                check['summary'],
+            )
+            self.assertIn('pip install \'dnspython[dnssec]\'', check['detail'])
+        # everything else is still checked
+        self.assertEqual('ok', checks['chain']['status'])
+        self.assertEqual('ok', checks['signature-validity']['status'])
+        self.assertEqual('unverified', verdict['status'])
+        self.assertTrue(
+            verdict['summary'].startswith(
+                'Not fully verified: the parent\'s DS records (the record'
+            )
+        )
+        self.assertIn(
+            'match the served keys, but the signatures (RRSIG records',
+            verdict['summary'],
+        )
+
+        # dns.dnssec imports but can't validate without cryptography
+        def need_cryptography(*args, **kwargs):
+            raise ImportError('DNSSEC validation requires python cryptography')
+
+        fake = SimpleNamespace(
+            validate_rrsig=need_cryptography,
+            UnsupportedAlgorithm=LookupError,
+            ValidationFailure=LookupError,
+        )
+        with patch('octodns.dnssec_verify._load_dnssec', return_value=fake):
+            checks, verdict, _ = run(parent_ds=[])
+        self.assertEqual('skipped', checks['dnskey-signature']['status'])
+        self.assertEqual('skipped', checks['soa-signature']['status'])
+        # without a DS that doesn't stand in the way of the verdict
+        self.assertEqual('pending', verdict['status'])
+
+    def test_unsupported_algorithm(self):
+        dnssec = _load_dnssec()
+
+        class Unsupported(Exception):
+            pass
+
+        def unsupported(*args, **kwargs):
+            raise Unsupported()
+
+        fake = SimpleNamespace(
+            validate_rrsig=unsupported,
+            UnsupportedAlgorithm=Unsupported,
+            ValidationFailure=dnssec.ValidationFailure,
+        )
+        with patch('octodns.dnssec_verify._load_dnssec', return_value=fake):
+            checks, verdict, _ = run(parent_ds=[KSK_DS])
+        for id, summary in (
+            ('dnskey-signature', 'signatures use an algorithm'),
+            ('soa-signature', 'signature uses an algorithm'),
+        ):
+            self.assertEqual('skipped', checks[id]['status'])
+            self.assertIn(summary, checks[id]['summary'])
+            self.assertTrue(
+                checks[id]['detail'].startswith(
+                    'On ns1.signed.tests. (10.3.0.1), ns2.signed.tests. '
+                    '(10.3.0.2).'
+                )
+            )
+        self.assertEqual('unverified', verdict['status'])
+
+        # a policy that won't validate with the keys' algorithm
+        policy = SimpleNamespace(ok_to_validate=lambda key: False)
+        fake = SimpleNamespace(
+            validate_rrsig=dnssec.validate_rrsig,
+            UnsupportedAlgorithm=dnssec.UnsupportedAlgorithm,
+            ValidationFailure=dnssec.ValidationFailure,
+            default_policy=policy,
+        )
+        with patch('octodns.dnssec_verify._load_dnssec', return_value=fake):
+            checks, _, _ = run(parent_ds=[KSK_DS])
+        self.assertEqual('skipped', checks['dnskey-signature']['status'])
+        self.assertEqual('skipped', checks['soa-signature']['status'])
+
+    def test_validity(self):
+        # expired, with and without a DS
+        for parent_ds, status, consequence in (
+            ([KSK_DS], 'problem', 'so the zone is bogus (validating'),
+            ([], 'warning', 'so the zone would be bogus once a DS'),
+        ):
+            checks, _, _ = run(parent_ds=parent_ds, now=EXPIRATION + 1)
+            check = checks['signature-validity']
+            self.assertEqual(status, check['status'])
+            self.assertIn('are expired or not valid yet', check['summary'])
+            self.assertTrue(
+                check['detail'].startswith(
+                    'DNSKEY signature by key tag 56390 expired 2026-01-31 '
+                    '00:00 UTC; DNSKEY signature by key tag 64661 expired '
+                    '2026-01-31 00:00 UTC; SOA signature by key tag 56390 '
+                    'expired 2026-01-31 00:00 UTC. '
+                ),
+                check['detail'],
+            )
+            self.assertIn(consequence, check['detail'])
+            # the signatures themselves are fine
+            self.assertEqual('ok', checks['dnskey-signature']['status'])
+
+        # not valid yet
+        checks, verdict, _ = run(parent_ds=[KSK_DS], now=INCEPTION - 1)
+        check = checks['signature-validity']
+        self.assertEqual('problem', check['status'])
+        self.assertIn(
+            'SOA signature by key tag 56390 only valid from 2026-01-01 00:00 '
+            'UTC',
+            check['detail'],
+        )
+        self.assertEqual('broken', verdict['status'])
+
+        # expiring soon
+        checks, verdict, _ = run(parent_ds=[KSK_DS], now=EXPIRATION - DAY)
+        check = checks['signature-validity']
+        self.assertEqual('warning', check['status'])
+        self.assertIn('expire within 3 days', check['summary'])
+        self.assertIn(
+            'SOA signature by key tag 56390 expires 2026-01-31 00:00 UTC',
+            check['detail'],
+        )
+        self.assertEqual('secure', verdict['status'])
+
+    def test_short_validity(self):
+        # an online signer's signatures, valid for 2 days, halfway through
+        # them isn't expiring soon
+        dnssec = _load_dnssec()
+        fake = SimpleNamespace(
+            validate_rrsig=lambda *args, **kwargs: None,
+            UnsupportedAlgorithm=dnssec.UnsupportedAlgorithm,
+            ValidationFailure=dnssec.ValidationFailure,
+        )
+
+        def rrsig(text):
+            return text.replace('20260131000000', '20260116000000').replace(
+                '20260101000000', '20260114000000'
+            )
+
+        obs = observed(
+            server(
+                soa_rrsigs=(rrsig(SOA_RRSIG_ZSK),),
+                dnskey_rrsigs=(rrsig(DNSKEY_RRSIG_KSK),),
+            )
+        )
+        with patch('octodns.dnssec_verify._load_dnssec', return_value=fake):
+            checks, _, _ = run(obs, parent_ds=[KSK_DS])
+            self.assertEqual('ok', checks['signature-validity']['status'])
+            # in its last quarter it is
+            checks, _, _ = run(obs, parent_ds=[KSK_DS], now=NOW + DAY - 3600)
+            self.assertEqual('warning', checks['signature-validity']['status'])
+
+
+class TestEvaluateConfig(TestCase):
+    def test_config(self):
+        unsigned_zone = observed(
+            unsigned(), unsigned(name=NS[1], address='10.3.0.2')
+        )
+        # not configured, no config check
+        checks, _, _ = run(parent_ds=[KSK_DS])
+        self.assertNotIn('config', checks)
+
+        # disabled or unset, a DS and unsigned
+        for enabled, value in ((False, 'false'), (None, 'not set')):
+            checks, _, _ = run(
+                unsigned_zone,
+                parent_ds=[KSK_DS],
+                configured=True,
+                enabled=enabled,
+            )
+            check = checks['config']
+            self.assertEqual('problem', check['status'])
+            self.assertTrue(
+                check['summary'].startswith(
+                    f'dnssec.enabled is {value} and the zone isn\'t signed'
+                )
+            )
+            self.assertIn('set dnssec.enabled: true', check['detail'])
+
+        # disabled, still signed and the DS still there
+        checks, _, _ = run(parent_ds=[KSK_DS], configured=True, enabled=False)
+        check = checks['config']
+        self.assertEqual('warning', check['status'])
+        self.assertIn('octodns-sync refuses', check['detail'])
+        # unset, signed and a DS, octoDNS leaves it alone
+        checks, _, _ = run(parent_ds=[KSK_DS], configured=True, enabled=None)
+        self.assertEqual('ok', checks['config']['status'])
+        self.assertIn('(not set)', checks['config']['summary'])
+
+        # enabled but not signed yet
+        for signing in (False, None):
+            checks, _, _ = run(
+                unsigned_zone,
+                parent_ds=[],
+                configured=True,
+                enabled=True,
+                signing=signing,
+            )
+            check = checks['config']
+            self.assertEqual('info', check['status'])
+            self.assertIn('run octodns-sync', check['detail'])
+        # the provider says it is, the nameservers-signed warning covers it
+        checks, _, _ = run(
+            unsigned_zone,
+            parent_ds=[],
+            configured=True,
+            enabled=True,
+            signing=True,
+        )
+        self.assertEqual('ok', checks['config']['status'])
+
+        # nothing answered, nothing to compare with
+        checks, _, _ = run(
+            observed(error='nope'), parent_ds=[], configured=True
+        )
+        self.assertNotIn('config', checks)
+
+
+# two root servers, the tests. TLD's and a server for example.
+ROOTS = (('a.root.', '10.0.0.1', 'fd00::1'), ('b.root.', '10.0.0.2', 'fd00::2'))
+TLD = '10.1.0.1'
+EXAMPLE = '10.4.0.1'
+NS1 = '10.3.0.1'
+NS2 = '10.3.0.2'
+DNSKEYS = (KSK_TEXT, ZSK_TEXT)
+DNSKEY_RRSIGS = (DNSKEY_RRSIG_KSK, DNSKEY_RRSIG_ZSK)
+
+
+def signed_server(address, ns=(NS[0], 'ns2.elsewhere.example.'), **kwargs):
+    return zone_server_replies(
+        address,
+        ZONE,
+        ns=ns,
+        soa=SIGNED_SOA,
+        soa_rrsigs=(SOA_RRSIG_ZSK,),
+        dnskeys=DNSKEYS,
+        dnskey_rrsigs=DNSKEY_RRSIGS,
+        **kwargs,
+    )
+
+
+def delegation_replies(start=('10.0.0.1',)):
+    # the root refers signed.tests. to the tests. TLD, which delegates it to
+    # ns1.signed.tests., with glue, and ns2.elsewhere.example., without
+    replies = {}
+    for address in start:
+        replies[(address, ZONE, 'NS')] = dns_referral(
+            'tests.', ['ns.tests.'], {'ns.tests.': [TLD]}
+        )
+    replies[(TLD, ZONE, 'NS')] = dns_referral(
+        ZONE, [NS[0], 'ns2.elsewhere.example.'], {NS[0]: [NS1, 'fd00::3:1']}
+    )
+    return replies
+
+
+def elsewhere_replies():
+    # ns2.elsewhere.example.'s address, from the root
+    replies = {}
+    for rdtype in ('A', 'AAAA'):
+        replies[('10.0.0.1', 'ns2.elsewhere.example.', rdtype)] = dns_referral(
+            'example.', ['ns.example.'], {'ns.example.': [EXAMPLE]}
+        )
+    replies[(EXAMPLE, 'ns2.elsewhere.example.', 'A')] = {
+        'aa': True,
+        'answer': [rrset('ns2.elsewhere.example.', 'A', NS2)],
+    }
+    replies[(EXAMPLE, 'ns2.elsewhere.example.', 'AAAA')] = {'aa': True}
+    return replies
+
+
+@patch('octodns.dnssec.ROOT_SERVERS', ROOTS)
+class TestObserve(TestCase):
+    def observe(self, replies, method='authoritative', resolve=None):
+        servers = FakeAuthoritativeServers(replies)
+        with (
+            servers.patch(),
+            patch(
+                'dns.resolver.resolve', side_effect=resolve or fake_resolve({})
+            ) as resolve_mock,
+        ):
+            with self.assertLogs('DnssecVerify', level='INFO') as logs:
+                obs = observe(ZONE, method)
+        return obs, servers, resolve_mock, logs.output
+
+    def test_authoritative(self):
+        replies = {
+            **delegation_replies(),
+            **elsewhere_replies(),
+            **signed_server(NS1),
+            # its UDP response is truncated, it answers over TCP
+            **signed_server(NS2, tc=True),
+            # the IPv6 address can't be reached from here
+            ('fd00::3:1', ZONE, 'SOA'): OSError(101, 'Network is unreachable'),
+        }
+        obs, servers, resolve_mock, logs = self.observe(replies)
+        # the system's resolver isn't used at all
+        resolve_mock.assert_not_called()
+        self.assertEqual(
+            {
+                'parent': 'tests.',
+                # in DNSSEC's name order, by the labels from the right
+                'nameservers': ['ns2.elsewhere.example.', NS[0]],
+                'shared': False,
+            },
+            obs['delegation'],
+        )
+        self.assertIsNone(obs['delegation_error'])
+        self.assertEqual({}, obs['nameserver_errors'])
+        self.assertEqual(
+            [
+                ('ns2.elsewhere.example.', NS2, 'ok', True),
+                (NS[0], NS1, 'ok', True),
+                (NS[0], 'fd00::3:1', 'unreachable', True),
+            ],
+            [
+                (s['name'], s['address'], s['status'], s['in_parent'])
+                for s in obs['servers']
+            ],
+        )
+        self.assertEqual(
+            'can\'t be reached from here: [Errno 101] Network is unreachable',
+            obs['servers'][2]['error'],
+        )
+        ns1 = obs['servers'][1]
+        self.assertEqual(SIGNED_SOA, ns1['soa'][0].to_text())
+        self.assertEqual(2, len(ns1['dnskey']))
+        self.assertEqual(2, len(ns1['dnskey_rrsig']))
+        self.assertEqual(1, len(ns1['soa_rrsig']))
+        self.assertEqual(
+            sorted([NS[0], 'ns2.elsewhere.example.']),
+            sorted(r.target.to_text() for r in ns1['ns']),
+        )
+        # the zone's nameservers are asked directly, with the DO bit and
+        # without recursion
+        query = next(
+            q
+            for (_, address, qname, _), q in zip(servers.asked, servers.queries)
+            if address == NS1 and qname == ZONE
+        )
+        self.assertFalse(query.flags & dns.flags.RD)
+        self.assertTrue(query.ednsflags & dns.flags.DO)
+        self.assertIn(('tcp', NS2, ZONE, 'DNSKEY'), servers.asked)
+        self.assertIn(
+            'INFO:DnssecVerify:verify: zone=signed.tests., ns1.signed.tests. '
+            '(10.3.0.1): ok',
+            logs,
+        )
+        self.assertIn(
+            'INFO:DnssecVerify:verify: zone=signed.tests., ns1.signed.tests. '
+            '(fd00::3:1): unreachable, can\'t be reached from here: [Errno '
+            '101] Network is unreachable',
+            logs,
+        )
+
+        # and the result checks out
+        checks, verdict = evaluate(
+            ZONE, obs, parent_ds=[KSK_DS], method='authoritative', now=NOW
+        )
+        self.assertEqual('secure', verdict['status'])
+
+    def test_problems(self):
+        replies = {
+            **delegation_replies(),
+            **elsewhere_replies(),
+            # lame
+            **signed_server(NS1, aa=False, rcode=dns.rcode.REFUSED),
+            # answers SOA, then times out
+            **{k: v for k, v in signed_server(NS2).items() if k[2] == 'SOA'},
+            # authoritative but SERVFAIL
+            ('fd00::3:1', ZONE, 'SOA'): {
+                'aa': True,
+                'rcode': dns.rcode.SERVFAIL,
+            },
+        }
+        obs, _, _, _ = self.observe(replies)
+        self.assertEqual(
+            [
+                ('no-answer', 'DNSKEY query: no answer, timed out'),
+                (
+                    'lame',
+                    'answered the SOA query with REFUSED without authority, '
+                    'it doesn\'t serve the zone',
+                ),
+                (
+                    'lame',
+                    'answered the SOA query with SERVFAIL, it doesn\'t serve '
+                    'the zone',
+                ),
+            ],
+            [(s['status'], s['error']) for s in obs['servers']],
+        )
+        # the one that answered SOA keeps what it answered
+        self.assertIsNotNone(obs['servers'][0]['soa'])
+
+    def test_apex_only_nameserver(self):
+        # the zone's own NS records name ns3.signed.tests. too, which the
+        # parent doesn't delegate to, its address lookup fails
+        ns = (NS[0], 'ns2.elsewhere.example.', 'ns3.signed.tests.')
+        replies = {
+            **delegation_replies(),
+            **elsewhere_replies(),
+            **signed_server(NS1, ns=ns),
+            **signed_server(NS2, ns=ns),
+        }
+        obs, _, _, _ = self.observe(replies)
+        self.assertEqual(
+            {
+                'ns3.signed.tests.': 'couldn\'t look up its addresses: no '
+                'usable response from the servers for . to ns3.signed.tests. '
+                'AAAA'
+            },
+            obs['nameserver_errors'],
+        )
+
+        # it has no addresses, its lookups say so
+        replies[(TLD, 'ns3.signed.tests.', 'A')] = {
+            'aa': True,
+            'authority': [rrset('tests.', 'SOA', SIGNED_SOA)],
+        }
+        for rdtype in ('A', 'AAAA'):
+            replies[('10.0.0.1', 'ns3.signed.tests.', rdtype)] = dns_referral(
+                'tests.', ['ns.tests.'], {'ns.tests.': [TLD]}
+            )
+            replies[(TLD, 'ns3.signed.tests.', rdtype)] = {'aa': True}
+        obs, _, _, _ = self.observe(replies)
+        self.assertEqual(
+            {'ns3.signed.tests.': 'it has no addresses'},
+            obs['nameserver_errors'],
+        )
+
+        # it has one, it's asked too
+        replies[(TLD, 'ns3.signed.tests.', 'A')] = {
+            'aa': True,
+            'answer': [rrset('ns3.signed.tests.', 'A', '10.3.0.3')],
+        }
+        replies.update(signed_server('10.3.0.3', ns=ns))
+        obs, _, _, _ = self.observe(replies)
+        self.assertEqual({}, obs['nameserver_errors'])
+        self.assertEqual(
+            ('ns3.signed.tests.', '10.3.0.3', 'ok', False),
+            tuple(
+                obs['servers'][-1][k]
+                for k in ('name', 'address', 'status', 'in_parent')
+            ),
+        )
+
+    def test_delegation_failures(self):
+        # nothing answers
+        obs, _, _, logs = self.observe({})
+        self.assertIsNone(obs['delegation'])
+        self.assertEqual(
+            'no usable response from the servers for . to signed.tests. NS',
+            obs['delegation_error'],
+        )
+        self.assertEqual([], obs['servers'])
+        self.assertEqual(
+            'INFO:DnssecVerify:verify: zone=signed.tests., couldn\'t find the '
+            'delegation: no usable response from the servers for . to '
+            'signed.tests. NS',
+            logs[-1],
+        )
+
+        root = {
+            ('10.0.0.1', ZONE, 'NS'): dns_referral(
+                'tests.', ['ns.tests.'], {'ns.tests.': [TLD]}
+            )
+        }
+        # the parent says it doesn't exist
+        obs, _, _, _ = self.observe(
+            {
+                **root,
+                (TLD, ZONE, 'NS'): {'aa': True, 'rcode': dns.rcode.NXDOMAIN},
+            }
+        )
+        self.assertEqual(
+            'the authoritative servers for tests. say signed.tests. doesn\'t '
+            'exist, it isn\'t delegated in public DNS',
+            obs['delegation_error'],
+        )
+
+        # it's a name in the parent zone
+        obs, _, _, _ = self.observe({**root, (TLD, ZONE, 'NS'): {'aa': True}})
+        self.assertEqual(
+            'the authoritative servers for tests. have no delegation for '
+            'signed.tests., it\'s a name inside tests. rather than a zone of '
+            'its own',
+            obs['delegation_error'],
+        )
+
+    def test_shared(self):
+        # the parent's servers serve the zone too and answer for its apex
+        replies = {
+            ('10.0.0.1', ZONE, 'NS'): dns_referral(
+                'tests.', ['ns.tests.'], {'ns.tests.': [TLD]}
+            ),
+            (TLD, ZONE, 'NS'): {
+                'aa': True,
+                'answer': [rrset(ZONE, 'NS', 'ns.tests.')],
+            },
+            ('10.0.0.1', 'ns.tests.', 'A'): dns_referral(
+                'tests.', ['ns.tests.'], {'ns.tests.': [TLD]}
+            ),
+            (TLD, 'ns.tests.', 'A'): {
+                'aa': True,
+                'answer': [rrset('ns.tests.', 'A', TLD)],
+            },
+            **signed_server(TLD, ns=('ns.tests.',)),
+        }
+        obs, _, _, _ = self.observe(replies)
+        self.assertEqual(
+            {'parent': 'tests.', 'nameservers': ['ns.tests.'], 'shared': True},
+            obs['delegation'],
+        )
+        self.assertEqual(['ok'], [s['status'] for s in obs['servers']])
+
+    def test_resolver(self):
+        # the system's resolver finds the parent's servers and the glueless
+        # nameserver's addresses, the parent's servers are asked directly
+        resolve = fake_resolve(
+            {
+                ('tests.', 'NS'): ['ns.tests.'],
+                ('ns.tests.', 'A'): [TLD],
+                ('ns2.elsewhere.example.', 'A'): [NS2],
+                ('ns2.elsewhere.example.', 'AAAA'): dns.resolver.NoAnswer(),
+            }
+        )
+        replies = {
+            **delegation_replies(start=()),
+            **signed_server(NS1),
+            **signed_server(NS2),
+        }
+        obs, servers, resolve_mock, _ = self.observe(
+            replies, method='resolver', resolve=resolve
+        )
+        self.assertEqual('tests.', obs['delegation']['parent'])
+        self.assertEqual(
+            [
+                ('ns2.elsewhere.example.', NS2),
+                (NS[0], NS1),
+                (NS[0], 'fd00::3:1'),
+            ],
+            [(s['name'], s['address']) for s in obs['servers']],
+        )
+        # the root servers weren't asked
+        self.assertNotIn('10.0.0.1', [a[1] for a in servers.asked])
+        self.assertEqual(TLD, servers.asked[0][1])
+
+        # a nameserver whose address lookups fail
+        resolve = fake_resolve(
+            {
+                ('tests.', 'NS'): ['ns.tests.'],
+                ('ns.tests.', 'A'): [TLD],
+                ('ns2.elsewhere.example.', 'A'): dns.resolver.NoNameservers(),
+                ('ns2.elsewhere.example.', 'AAAA'): dns.exception.Timeout(),
+            }
+        )
+        obs, _, _, _ = self.observe(replies, method='resolver', resolve=resolve)
+        self.assertEqual(
+            {
+                'ns2.elsewhere.example.': 'couldn\'t look up its addresses: '
+                'no answer, timed out'
+            },
+            obs['nameserver_errors'],
+        )
+
+        # the parent's servers can't be found
+        obs, _, _, _ = self.observe(
+            replies,
+            method='resolver',
+            resolve=fake_resolve({('tests.', 'NS'): dns.exception.Timeout()}),
+        )
+        self.assertEqual('no answer, timed out', obs['delegation_error'])
+
+    def test_resolver_parent_servers(self):
+        name = dns.name.from_text('a.b.tests.')
+        resolve = fake_resolve(
+            {
+                ('b.tests.', 'NS'): dns.resolver.NoAnswer(),
+                ('tests.', 'NS'): ['ns1.tests.', 'ns2.tests.', 'ns3.tests.'],
+                ('ns1.tests.', 'A'): ['10.1.0.1'],
+                ('ns1.tests.', 'AAAA'): ['fd00::1:1'],
+                ('ns2.tests.', 'A'): dns.resolver.NoNameservers(),
+            }
+        )
+        with patch('dns.resolver.resolve', side_effect=resolve):
+            with self.assertLogs('DnssecVerify', level='INFO') as logs:
+                parent, addresses = _resolver_parent_servers(name)
+        self.assertEqual('tests.', parent.to_text())
+        self.assertEqual(['10.1.0.1', 'fd00::1:1'], addresses)
+        self.assertEqual(
+            [
+                'INFO:DnssecVerify:verify: couldn\'t look up the addresses of '
+                'ns2.tests.: All nameservers failed to answer the query.'
+            ],
+            logs.output,
+        )
+
+        # none of them have addresses
+        resolve = fake_resolve({('tests.', 'NS'): ['ns1.tests.']})
+        with patch('dns.resolver.resolve', side_effect=resolve):
+            with self.assertRaises(dns.exception.DNSException) as ctx:
+                _resolver_parent_servers(name)
+        self.assertEqual(
+            'the system\'s resolver found no addresses for the nameservers of '
+            'the parent zone tests.',
+            str(ctx.exception),
+        )
+
+
+@patch('octodns.dnssec.ROOT_SERVERS', ROOTS)
+class TestVerifyZone(TestCase):
+    def test_unknown_method(self):
+        with self.assertRaises(ValueError) as ctx:
+            verify_zone(ZONE, method='nope')
+        self.assertEqual('Unknown DS lookup method: nope', str(ctx.exception))
+
+    def verify(self, ds_reply, **kwargs):
+        replies = {
+            **delegation_replies(),
+            **elsewhere_replies(),
+            **signed_server(NS1),
+            **signed_server(NS2),
+            ('fd00::3:1', ZONE, 'SOA'): OSError(101, 'Network is unreachable'),
+            ('10.0.0.1', ZONE, 'DS'): dns_referral(
+                'tests.', ['ns.tests.'], {'ns.tests.': [TLD]}
+            ),
+            (TLD, ZONE, 'DS'): ds_reply,
+        }
+        servers = FakeAuthoritativeServers(replies)
+        with servers.patch():
+            with self.assertLogs('DnssecVerify', level='INFO') as logs:
+                checks, verdict = verify_zone(
+                    ZONE, method='authoritative', now=NOW, **kwargs
+                )
+        return {c['id']: c for c in checks}, verdict, logs.output
+
+    def test_looks_up_parent_ds(self):
+        checks, verdict, logs = self.verify(
+            {'aa': True, 'answer': [rrset(ZONE, 'DS', KSK_DS.to_rdata_text())]}
+        )
+        self.assertEqual('secure', verdict['status'])
+        self.assertEqual(
+            'INFO:DnssecVerify:verify_zone: zone=signed.tests., '
+            'method=authoritative, making live DNS queries',
+            logs[0],
+        )
+        self.assertEqual('info', checks['nameservers-answer']['status'])
+
+        # the lookup fails
+        checks, verdict, _ = self.verify({'aa': True, 'rcode': 3})
+        self.assertEqual('skipped', checks['parent-ds']['status'])
+        self.assertIn('doesn\'t exist', checks['parent-ds']['detail'])
+        self.assertEqual('unverified', verdict['status'])
+
+        # a DS that can't be parsed
+        with patch(
+            'octodns.dnssec_verify.parent_ds_lookup', return_value=['1 13 2']
+        ):
+            checks, verdict, _ = self.verify({})
+        self.assertIn(
+            'The lookup failed: unparseable DS at the parent: invalid DS',
+            checks['parent-ds']['detail'],
+        )
+
+    def test_given_parent_ds(self):
+        # the lookup isn't made again
+        with patch('octodns.dnssec_verify.parent_ds_lookup') as lookup:
+            checks, verdict, _ = self.verify({}, parent_ds=[])
+            self.assertEqual('pending', verdict['status'])
+            checks, verdict, _ = self.verify({}, parent_ds_error='it broke')
+            self.assertEqual('unverified', verdict['status'])
+        lookup.assert_not_called()
+
+    def test_now(self):
+        # by default it's the current time
+        with patch('octodns.dnssec_verify.time', return_value=NOW):
+            replies = {
+                **delegation_replies(),
+                **elsewhere_replies(),
+                **signed_server(NS1),
+                **signed_server(NS2),
+            }
+            servers = FakeAuthoritativeServers(replies)
+            with servers.patch():
+                _, verdict = verify_zone(
+                    ZONE, method='authoritative', parent_ds=[KSK_DS]
+                )
+        self.assertEqual('secure', verdict['status'])

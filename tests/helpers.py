@@ -26,6 +26,40 @@ from octodns.secret.base import BaseSecrets
 from octodns.zone import Zone
 from octodns.zone.validator import ValidationReason, ZoneValidator
 
+# A signed zone, signed.tests., generated once with a throwaway script using
+# dnspython 2.9.2 and cryptography: two new ECDSA P-256 (algorithm 13) keys
+# made with dns.dnssec.make_dnskey, a KSK (flags 257) and a ZSK (256), and
+# dns.dnssec.sign signing the DNSKEY RRset with each of them and the SOA RRset
+# below with the ZSK, all with the TTL 3600, inception 2026-01-01 00:00 and
+# expiration 2026-01-31 00:00 UTC. The private keys were thrown away. Pass a
+# time in between as the checks' now so tests don't age.
+KSK_TEXT = (
+    '257 3 13 jBG87dYueqkMwk/UP9ELGx5KCm4K3l5T '
+    'VKCF6Uv/y4MMl/xRWfiJelKGGC5/96fx lKJpK11hjBWdlNciEc9Gcg=='
+)
+ZSK_TEXT = (
+    '256 3 13 uHiS+2QQ8ttkUZGQGkazEpAX9+hWhh0w '
+    'm801UVFaVP0NEI8+8P5t8B7pqyqEm/oM RPCWmgL2Njio7hZLjDVbTg=='
+)
+SIGNED_SOA = (
+    'ns1.signed.tests. hostmaster.signed.tests. 1 7200 900 1209600 3600'
+)
+DNSKEY_RRSIG_KSK = (
+    'DNSKEY 13 2 3600 20260131000000 20260101000000 64661 signed.tests. '
+    '2pu75Kf9UKwnQCtVpbqs5O/vaYTC5Ggj Yb77hbg4Z92QgYARvGZ1d7jn7g88/nTB '
+    '9Q/7MJXaMn0tv8DUgbe40g=='
+)
+DNSKEY_RRSIG_ZSK = (
+    'DNSKEY 13 2 3600 20260131000000 20260101000000 56390 signed.tests. '
+    'veLN3t/h0h2SQc3NdM7TepLI+xnoaeu7 0GKRz2BeKDPbWzxFWyhA9z3rzihICI0P '
+    'UkOaQpx+OXeU1KdVGNU3oQ=='
+)
+SOA_RRSIG_ZSK = (
+    'SOA 13 2 3600 20260131000000 20260101000000 56390 signed.tests. '
+    'XYjGHIp2BXPmgQgqUrXP1z9Vt3TefkXX IchsN17EDdZwanXHXPpE2jBUrKY4PFot '
+    'tGp7EwcQio4AHLw9pHVBPg=='
+)
+
 
 def ds_no_answer(zone_name, soa_owner=None, nxdomain=False):
     '''
@@ -158,6 +192,70 @@ class FakeAuthoritativeServers(object):
             patch('dns.query.tcp', side_effect=self.tcp),
         ):
             yield self
+
+
+def zone_server_replies(
+    address,
+    zone_name,
+    ns=(),
+    soa=True,
+    soa_rrsigs=(),
+    dnskeys=(),
+    dnskey_rrsigs=(),
+    **kwargs,
+):
+    '''
+    The replies, for :class:`FakeAuthoritativeServers`, of one of a zone's
+    nameservers at ``address`` to the SOA, DNSKEY and NS queries about the
+    zone: authoritative answers with the given records and signatures, RDATA
+    text. ``soa`` is True for a made up SOA, or its RDATA text, or False for
+    none. ``kwargs`` are added to every reply, e.g. ``aa=False``.
+    '''
+
+    def reply(*rrsets):
+        return {
+            'aa': True,
+            'answer': [r for r in rrsets if r is not None],
+            **kwargs,
+        }
+
+    def maybe(rdtype, values):
+        return rrset(zone_name, rdtype, *values) if values else None
+
+    if soa is True:
+        soa_rrset = dns_soa(zone_name)
+    else:
+        soa_rrset = maybe('SOA', [soa] if soa else [])
+    return {
+        (address, zone_name, 'SOA'): reply(
+            soa_rrset, maybe('RRSIG', soa_rrsigs)
+        ),
+        (address, zone_name, 'DNSKEY'): reply(
+            maybe('DNSKEY', dnskeys), maybe('RRSIG', dnskey_rrsigs)
+        ),
+        (address, zone_name, 'NS'): reply(maybe('NS', ns)),
+    }
+
+
+def fake_resolve(answers):
+    '''
+    A dns.resolver.resolve side_effect answering from ``answers``, a dict of
+    ``(qname, rdtype)`` to a list of RDATA text, or an exception to raise. A
+    question without an answer gets NXDOMAIN. The rdtype may be given as text
+    or a dns.rdatatype.
+    '''
+
+    def resolve(qname, rdtype):
+        qname = str(qname).lower()
+        rdtype = dns.rdatatype.to_text(dns.rdatatype.RdataType.make(rdtype))
+        answer = answers.get((qname, rdtype))
+        if answer is None:
+            raise dns.resolver.NXDOMAIN(qnames=[dns.name.from_text(qname)])
+        if isinstance(answer, BaseException):
+            raise answer
+        return list(rrset(qname, rdtype, *answer))
+
+    return resolve
 
 
 @contextmanager
