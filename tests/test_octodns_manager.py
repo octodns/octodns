@@ -2602,8 +2602,9 @@ zones:
                 'validating resolvers will treat the zone as bogus', msg
             )
             self.assertIn(
-                "The DS lookup is one resolver's view, an empty answer doesn't "
-                'prove removal: remove the DS records at the registrar/parent, '
+                "An empty DS lookup doesn't prove removal, resolvers may still "
+                'have the records cached: remove the DS records at the '
+                'registrar/parent, '
                 'confirm they are gone there, and wait for their TTL to expire '
                 'before signing stops',
                 msg,

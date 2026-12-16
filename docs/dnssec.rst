@@ -581,7 +581,7 @@ true:
 These checks also run without ``--doit``, so a dry run shows the refusal. The
 error looks like this::
 
-  octodns.provider.plan.DnssecDisableUnsafe: [example.tests.] Stopping DNSSEC signing is unsafe, a DS lookup still finds DS records for it at its parent: 55648 13 2 939f3308fb288dfbb03dc47f03b7848bb7884acc6edb53d5a6ebbea168564fb9. Signing must stay enabled while a DS record exists at the parent or validating resolvers will treat the zone as bogus. The DS lookup is one resolver's view, an empty answer doesn't prove removal: remove the DS records at the registrar/parent, confirm they are gone there, and wait for their TTL to expire before signing stops. Pass --force-dnssec-disable (force_dnssec_disable=True) to skip these checks
+  octodns.provider.plan.DnssecDisableUnsafe: [example.tests.] Stopping DNSSEC signing is unsafe, a DS lookup still finds DS records for it at its parent: 55648 13 2 939f3308fb288dfbb03dc47f03b7848bb7884acc6edb53d5a6ebbea168564fb9. Signing must stay enabled while a DS record exists at the parent or validating resolvers will treat the zone as bogus. An empty DS lookup doesn't prove removal, resolvers may still have the records cached: remove the DS records at the registrar/parent, confirm they are gone there, and wait for their TTL to expire before signing stops. Pass --force-dnssec-disable (force_dnssec_disable=True) to skip these checks
 
 The checks have limits. By default the DNS query uses the system's recursive
 resolver, so an empty answer is one resolver's view and may come from its

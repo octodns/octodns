@@ -65,9 +65,10 @@ class DnssecDisableUnsafe(UnsafePlan):
         msg = (
             f'[{name}] Stopping DNSSEC signing is unsafe, {why}. Signing must '
             'stay enabled while a DS record exists at the parent or validating '
-            'resolvers will treat the zone as bogus. The DS lookup is one '
-            'resolver\'s view, an empty answer doesn\'t prove removal: remove '
-            'the DS records at the registrar/parent, confirm they are gone '
+            'resolvers will treat the zone as bogus. An empty DS lookup '
+            'doesn\'t prove removal, resolvers may still have the records '
+            'cached: remove the DS records at the registrar/parent, confirm '
+            'they are gone '
             'there, and wait for their TTL to expire before signing stops. '
             'Pass --force-dnssec-disable (force_dnssec_disable=True) to skip '
             'these checks'
