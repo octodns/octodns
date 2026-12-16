@@ -1533,12 +1533,13 @@ class Manager(object):
 
     def _dnssec_ds_change(self, plans, zone_name):
         '''
-        Find a plan in the batch that changes a zone's DS records in its
-        parent, either publishing them (a create or update) or removing them
-        (a delete).
+        Find a plan in the batch that changes ``zone_name``'s DS records in
+        its parent, either publishing them (a create or update) or removing
+        them (a delete). The batch can hold plans for many zones, DS changes
+        for any other zone are ignored.
 
-        A plan that publishes DS records is preferred over one that removes
-        them.
+        A plan that publishes ``zone_name``'s DS records is preferred over one
+        that removes them.
 
         :param plans: The (target, plan) pairs being synced.
         :type plans: list[tuple]
@@ -1546,7 +1547,7 @@ class Manager(object):
         :type zone_name: str
 
         :return: The (target, plan, publishes) of the first plan that
-                 publishes DS records for the zone, ``publishes`` True, or
+                 publishes DS records for ``zone_name``, ``publishes`` True, or
                  failing that of the first plan that removes them,
                  ``publishes`` False, None if there isn't one.
         :rtype: tuple or None
