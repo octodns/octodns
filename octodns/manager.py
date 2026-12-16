@@ -15,10 +15,10 @@ from re import compile as re_compile
 from sys import stdout
 
 import dns.exception
-import dns.resolver
 
 from . import __version__
 from .deprecation import deprecated
+from .dnssec import parent_ds
 from .idna import IdnaDict, idna_decode, idna_encode
 from .merge import REGISTRY as merger_registry
 from .merge.base import BaseMerger
@@ -1482,55 +1482,6 @@ class Manager(object):
                     f'Zone {decoded_zone_name}, unknown processor: {processor}'
                 )
 
-    def _dnssec_parent_ds(self, zone_name):
-        '''
-        Look up the DS records for a zone with a live DNS query.
-
-        Uses the system's recursive resolver, which answers DS queries from
-        the parent side of the delegation. This is a safety check with a
-        limited view: the answer is one resolver's view of the parent, and
-        may come from its cache. Finding no DS records doesn't prove the
-        parent has removed them, or that the old records' TTL has expired.
-
-        :param zone_name: The zone's (IDNA encoded) name.
-        :type zone_name: str
-
-        :return: The text form of each DS record found, empty if this
-                 resolver found none.
-        :rtype: list[str]
-
-        :raises dns.exception.DNSException: When the lookup fails and can't
-                                            establish whether DS records exist.
-        '''
-        decoded_zone_name = idna_decode(zone_name)
-        self.log.info(
-            '_dnssec_parent_ds: zone=%s, making a live DNS query for its DS records as a safety check before DNSSEC signing stops',
-            decoded_zone_name,
-        )
-        try:
-            answer = dns.resolver.resolve(zone_name, 'DS')
-        except (dns.resolver.NXDOMAIN, dns.resolver.NoAnswer) as e:
-            self.log.info(
-                '_dnssec_parent_ds: zone=%s, no DS records found (%s), this is one resolver\'s view, confirm removal at the parent and let the old DS TTL expire before signing stops',
-                decoded_zone_name,
-                e.__class__.__name__,
-            )
-            return []
-        except dns.exception.DNSException as e:
-            self.log.info(
-                '_dnssec_parent_ds: zone=%s, DS lookup failed: %s',
-                decoded_zone_name,
-                e,
-            )
-            raise
-        ds = [rdata.to_text() for rdata in answer]
-        self.log.info(
-            '_dnssec_parent_ds: zone=%s, found DS records: %s',
-            decoded_zone_name,
-            ds,
-        )
-        return ds
-
     def _dnssec_ds_change(self, plans, zone_name):
         '''
         Find a plan in the batch that changes ``zone_name``'s DS records in
@@ -1590,8 +1541,11 @@ class Manager(object):
           :attr:`DnssecOperation.STOP_SIGNING <octodns.provider.base.DnssecOperation.STOP_SIGNING>` while it's True, it
           holds the disable with a warning instead, so this only refuses a
           provider whose own override plans it.
-        - Otherwise one live DS lookup is made, shared across the zone's
-          targets. A failed lookup, or one that finds DS records, is refused.
+        - Otherwise one live DS lookup, :func:`octodns.dnssec.parent_ds`, is
+          made, shared across the zone's targets. A failed lookup, or one that
+          finds DS records, is refused. A "no DS" answer from the child side
+          of the delegation, e.g. a server authoritative for the zone with
+          split DNS, counts as a failed lookup.
 
         These are safety checks with a limited view. A negative lookup is one
         resolver's view of the parent, it doesn't prove the DS records have
@@ -1669,7 +1623,7 @@ class Manager(object):
                     )
 
             try:
-                ds = self._dnssec_parent_ds(zone_name)
+                ds = parent_ds(zone_name)
             except dns.exception.DNSException as e:
                 raise DnssecDisableUnsafe(decoded_zone_name, error=e)
             if ds:
