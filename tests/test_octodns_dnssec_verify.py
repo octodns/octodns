@@ -594,13 +594,21 @@ class TestEvaluateNameservers(TestCase):
             ),
             # unreachable at one address, answered at another
             server(address='fd00::1', status='unreachable', error='nope'),
+            # unreachable at one address, timed out at another, only listed
+            # for the time out
+            server(
+                name='ns3.signed.tests.',
+                address='fd00::3',
+                status='unreachable',
+                error='nope',
+            ),
             nameserver_errors={'ns5.example.': 'it has no addresses'},
         )
         checks, _, _ = run(obs, parent_ds=[KSK_DS])
         check = checks['nameservers-answer']
         self.assertEqual('warning', check['status'])
         self.assertEqual(
-            '4 of the zone\'s nameservers didn\'t answer for it properly',
+            'Some of the zone\'s nameservers didn\'t answer for it properly',
             check['summary'],
         )
         self.assertTrue(

@@ -809,13 +809,13 @@ def _check_nameservers_answer(zone):
         f'{name}: {error}'
         for name, error in observed['nameserver_errors'].items()
     )
-    checked = {s['name'] for s in zone.answered}
+    # nameservers none of whose addresses can be reached from here at all,
+    # one that also timed out or answered badly is listed above
+    statuses = {}
+    for server in servers:
+        statuses.setdefault(server['name'], set()).add(server['status'])
     unchecked = sorted(
-        {
-            s['name']
-            for s in servers
-            if s['status'] == 'unreachable' and s['name'] not in checked
-        }
+        name for name, found in statuses.items() if found == {'unreachable'}
     )
     failed.extend(
         f'{name}: none of its addresses can be reached from here, it wasn\'t '
@@ -826,8 +826,7 @@ def _check_nameservers_answer(zone):
         return _check(
             'nameservers-answer',
             'warning',
-            f'{len(failed)} of the zone\'s nameservers didn\'t answer for it '
-            'properly',
+            'Some of the zone\'s nameservers didn\'t answer for it properly',
             f'{"; ".join(failed)}. Resolvers that try these waste time '
             'before trying the others, and if none of the others work the '
             'zone stops resolving. Fix them, or take them out of the zone\'s '
@@ -841,10 +840,9 @@ def _check_nameservers_answer(zone):
             'Some nameserver addresses can\'t be reached from here and '
             'weren\'t checked',
             f'{_list(sorted(_label(s) for s in unreachable))}, often IPv6 '
-            'addresses '
-            'on a host without IPv6. Every nameserver answered at another '
-            'address. Run --verify from a host that can reach them to check '
-            'those too.',
+            'addresses on a host without IPv6. Every nameserver answered at '
+            'another address. Run --verify from a host that can reach them to '
+            'check those too.',
         )
     return _check(
         'nameservers-answer',
