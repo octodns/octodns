@@ -408,7 +408,11 @@ def authoritative_parent_ds(zone_name):
     system's resolver.
 
     Finding no DS records is the parent's current answer. Resolvers may
-    still have the old DS records cached until their TTL expires.
+    still have the old DS records cached until their TTL expires. Only a
+    NOERROR answer with no DS records counts as that. An NXDOMAIN for the
+    zone always fails the lookup, whatever its authority section holds: the
+    public parent says the zone isn't delegated in public DNS, which is how a
+    zone whose parent only exists in internal DNS looks.
 
     Limits:
 
@@ -417,7 +421,8 @@ def authoritative_parent_ds(zone_name):
     - It needs outbound access to port 53, UDP and TCP, on servers across
       the internet.
     - A zone whose parent only exists in internal DNS can't be checked this
-      way, the public servers don't know about it.
+      way, the public servers don't know about it and answer NXDOMAIN, which
+      fails the lookup.
 
     :param zone_name: The zone's (IDNA encoded) name.
     :type zone_name: str
@@ -452,17 +457,26 @@ def authoritative_parent_ds(zone_name):
                 f'the servers for {zone} answered with records other than '
                 'the DS records asked for'
             )
-        if rcode == dns.rcode.NOERROR:
-            reason = _not_from_parent(name, response)
-            if reason:
-                raise DsLookupError(reason)
-            for other in response.authority:
-                if not other.name.is_subdomain(zone):
-                    raise DsLookupError(
-                        'the answer with no DS records from the servers for '
-                        f'{zone} has records for {other.name} in its '
-                        'authority section, outside of their zone'
-                    )
+        if rcode == dns.rcode.NXDOMAIN:
+            # the public parent says the zone isn't delegated, which is how a
+            # zone whose parent only exists in internal DNS looks, never "no
+            # DS"
+            raise DsLookupError(
+                f'the authoritative servers for {zone} say {name} doesn\'t '
+                'exist, it isn\'t delegated in public DNS, a zone whose '
+                'parent only exists in internal DNS can\'t be checked with '
+                'the authoritative lookup'
+            )
+        reason = _not_from_parent(name, response)
+        if reason:
+            raise DsLookupError(reason)
+        for other in response.authority:
+            if not other.name.is_subdomain(zone):
+                raise DsLookupError(
+                    'the answer with no DS records from the servers for '
+                    f'{zone} has records for {other.name} in its '
+                    'authority section, outside of their zone'
+                )
     except dns.exception.DNSException as e:
         log.info(
             'authoritative_parent_ds: zone=%s, DS lookup failed: %s',
@@ -471,9 +485,8 @@ def authoritative_parent_ds(zone_name):
         )
         raise
     log.info(
-        'authoritative_parent_ds: zone=%s, no DS records found (%s) by the authoritative servers for %s, resolvers may still have the old DS cached, let its TTL expire before signing stops',
+        'authoritative_parent_ds: zone=%s, no DS records found by the authoritative servers for %s, resolvers may still have the old DS cached, let its TTL expire before signing stops',
         decoded_zone_name,
-        dns.rcode.to_text(rcode),
         zone,
     )
     return []

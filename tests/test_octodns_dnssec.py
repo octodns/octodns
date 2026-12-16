@@ -386,25 +386,145 @@ class TestAuthoritativeParentDs(TestCase):
         self.assertEqual([], ds)
         self.assertEqual(
             'INFO:Dnssec:authoritative_parent_ds: zone=unit.tests., no DS '
-            'records found (NOERROR) by the authoritative servers for tests., '
+            'records found by the authoritative servers for tests., '
             'resolvers may still have the old DS cached, let its TTL expire '
             'before signing stops',
             logs[-1],
         )
 
     def test_nxdomain(self):
-        ds, _, logs = self.lookup(
+        # an authoritative NXDOMAIN from the public parent means the zone
+        # isn't delegated in public DNS, e.g. its parent only exists in
+        # internal DNS, it's never "no DS"
+        for authority in (
+            [dns_soa('tests.')],
+            [],  # no SOA
+            [dns_soa('unit.tests.')],  # the child's own
+            [dns_soa('other.tests.')],  # unrelated
+            [dns_soa('.')],  # the root's
+        ):
+            _, logs = self.assert_fails(
+                {
+                    **to_tests('unit.tests.'),
+                    (TLD, 'unit.tests.', 'DS'): {
+                        'aa': True,
+                        'rcode': dns.rcode.NXDOMAIN,
+                        'authority': authority,
+                    },
+                },
+                'the authoritative servers for tests. say unit.tests. '
+                "doesn't exist, it isn't delegated in public DNS, a zone "
+                "whose parent only exists in internal DNS can't be checked "
+                'with the authoritative lookup',
+            )
+            self.assertFalse(
+                [line for line in logs if 'no DS records found' in line]
+            )
+
+        # the root says a TLD doesn't exist
+        self.assert_fails(
             {
-                **to_tests('unit.tests.'),
-                (TLD, 'unit.tests.', 'DS'): {
+                ('10.0.0.1', 'nonexistent.', 'DS'): {
                     'aa': True,
                     'rcode': dns.rcode.NXDOMAIN,
-                    'authority': [dns_soa('tests.')],
-                },
-            }
+                    'authority': [dns_soa('.')],
+                }
+            },
+            'the authoritative servers for . say nonexistent. doesn\'t exist',
+            'nonexistent.',
         )
-        self.assertEqual([], ds)
-        self.assertIn('no DS records found (NXDOMAIN) by the', logs[-1])
+
+    def test_nxdomain_nameserver_address(self):
+        # a nameserver whose name doesn't exist has no addresses, it isn't
+        # an error in itself
+        nxdomain = {
+            'aa': True,
+            'rcode': dns.rcode.NXDOMAIN,
+            'authority': [dns_soa('.')],
+        }
+        servers, logs = self.assert_fails(
+            {
+                **to_tests('sub.unit.tests.'),
+                (TLD, 'sub.unit.tests.', 'DS'): dns_referral(
+                    'unit.tests.',
+                    ['ns.unit.tests.', 'ns1.gone.'],
+                    {'ns.unit.tests.': ['10.9.9.9']},
+                ),
+                ('10.0.0.1', 'ns1.gone.', 'A'): nxdomain,
+                ('10.0.0.1', 'ns1.gone.', 'AAAA'): nxdomain,
+            },
+            'no usable response from the servers for unit.tests. to '
+            'sub.unit.tests. DS',
+            'sub.unit.tests.',
+        )
+        self.assertEqual(
+            [
+                ('udp', '10.9.9.9', 'sub.unit.tests.', 'DS'),
+                ('udp', '10.0.0.1', 'ns1.gone.', 'A'),
+                ('udp', '10.0.0.1', 'ns1.gone.', 'AAAA'),
+            ],
+            servers.asked[2:],
+        )
+
+    def test_glue_must_be_for_referral_nameservers(self):
+        # glue for an in bailiwick name that isn't one of the referral's
+        # nameservers is ignored
+        replies = {
+            **to_tests('sub.unit.tests.'),
+            (TLD, 'sub.unit.tests.', 'DS'): dns_referral(
+                'unit.tests.',
+                ['ns.unit.tests.'],
+                {'evil.unit.tests.': ['10.6.6.6'], 'ns.unit.tests.': [UNIT]},
+            ),
+            ('10.6.6.6', 'sub.unit.tests.', 'DS'): nodata('unit.tests.'),
+            (UNIT, 'sub.unit.tests.', 'DS'): {
+                'aa': True,
+                'answer': [rrset('sub.unit.tests.', 'DS', DS)],
+            },
+        }
+        ds, servers, _ = self.lookup(replies, 'sub.unit.tests.')
+        self.assertEqual([DS], ds)
+        self.assertNotIn('10.6.6.6', [a for _, a, _, _ in servers.asked])
+
+    def test_referral_needs_noerror_and_no_answer(self):
+        # an otherwise valid referral isn't followed from a non-authoritative
+        # NXDOMAIN, or one with an answer section
+        for reply in (
+            {
+                'rcode': dns.rcode.NXDOMAIN,
+                **dns_referral(
+                    'unit.tests.',
+                    ['ns.unit.tests.'],
+                    {'ns.unit.tests.': [UNIT]},
+                ),
+            },
+            {
+                'answer': [rrset('unit.tests.', 'DS', DS2)],
+                **dns_referral(
+                    'unit.tests.',
+                    ['ns.unit.tests.'],
+                    {'ns.unit.tests.': [UNIT]},
+                ),
+            },
+        ):
+            servers, logs = self.assert_fails(
+                {
+                    **to_tests('sub.unit.tests.'),
+                    (TLD, 'sub.unit.tests.', 'DS'): reply,
+                    (UNIT, 'sub.unit.tests.', 'DS'): {
+                        'aa': True,
+                        'answer': [rrset('sub.unit.tests.', 'DS', DS)],
+                    },
+                },
+                'no usable response from the servers for tests.',
+                'sub.unit.tests.',
+            )
+            self.assertNotIn(UNIT, [a for _, a, _, _ in servers.asked])
+            self.assertIn(
+                f'unusable response from {TLD}, for tests., to '
+                'sub.unit.tests. DS: not a referral',
+                '\n'.join(logs),
+            )
 
     def test_two_referrals(self):
         replies = {

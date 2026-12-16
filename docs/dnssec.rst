@@ -194,12 +194,17 @@ parent with split DNS, or when you don't want a cached answer.
   internet. Many corporate networks only allow DNS through their own
   resolvers.
 - It can't check a zone whose parent only exists in internal DNS, because the
-  public servers don't know about it.
+  public servers don't know about it. For example, ``corp.example.com.`` may
+  be delegated, with a DS, only by an internal ``example.com.``. The public
+  servers answer NXDOMAIN, and an NXDOMAIN from the public parent always
+  fails the lookup rather than counting as "no DS". This is how that case
+  shows up. Use ``ds_lookup: resolver`` there, or, once you've confirmed the
+  DS is gone and its TTL has expired, sync with ``--force-dnssec-disable``.
 - It doesn't validate the responses with DNSSEC. It trusts the servers that
   it's referred to.
 - It only accepts an answer from a server that's authoritative for one of the
-  zone's ancestors. Unreachable servers, timeouts, broken referrals, and
-  answers it can't trust all fail the lookup.
+  zone's ancestors. Unreachable servers, timeouts, broken referrals, NXDOMAIN
+  answers, and answers it can't trust all fail the lookup.
 
 There's no fallback to the system's resolver. A failed lookup refuses to stop
 signing, and ``--check-parent`` reports it as failed. A "no DS" answer is the

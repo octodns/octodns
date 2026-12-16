@@ -1559,7 +1559,9 @@ class Manager(object):
           across the zone's targets. A failed lookup, or one that finds DS
           records, is refused. A "no DS" answer from the child side
           of the delegation, e.g. a server authoritative for the zone with
-          split DNS, counts as a failed lookup.
+          split DNS, counts as a failed lookup, as does an NXDOMAIN from the
+          public parent with ``ds_lookup: authoritative``, e.g. a zone whose
+          parent only exists in internal DNS.
 
         These are safety checks with a limited view. A negative lookup is one
         resolver's view of the parent, or with ``ds_lookup: authoritative``
@@ -1903,7 +1905,8 @@ class Manager(object):
         authoritative`` the current answer of the parent's authoritative
         servers. A "no DS" answer from the child side of the delegation, e.g.
         a server authoritative for the zone with split DNS, is a failed
-        lookup, reported in ``parent_ds_error``.
+        lookup, reported in ``parent_ds_error``, and so is an NXDOMAIN from
+        the public parent with ``ds_lookup: authoritative``.
 
         Errors from a target's state or keys, e.g. an invalid state or keys
         or a provider API error, don't raise, they're reported in the
