@@ -3,6 +3,7 @@
 #
 
 from copy import deepcopy
+from hashlib import sha1
 from io import StringIO
 from json import dumps, loads
 from os.path import dirname, join
@@ -10,7 +11,6 @@ from unittest import TestCase
 from unittest.mock import patch
 
 import dns.resolver
-from dns.dnssec import allow_all_policy, make_ds
 from dns.rdata import from_text as Rdata_from_text
 from helpers import ds_no_answer
 
@@ -557,7 +557,24 @@ Publish a DS record at the parent only when its target is signing the zone, its 
 RECORDS_CONFIG = join(dirname(__file__), 'config', 'dnssec-records.yaml')
 
 # the whole records output for the dnssec-records.yaml fixture
-RECORDS = '''# a.b.example.com.: DS records for the parent zone, example.com.
+RECORDS = '''---
+# Records for the parent zone ., not in this config
+
+# DS records for test.
+# From target signer, key tag 55648. Publish only once signer's nameservers are
+# the only ones in the zone's delegation.
+test:
+  type: DS
+  value:
+    algorithm: 13
+    digest: 42e64a6ab40092792e49a2c2352d837aa79a51e02d4ba93860d1088878563631
+    digest_type: 2
+    key_tag: 55648
+
+---
+# Records for the parent zone example.com.
+
+# DS records for a.b.example.com.
 # From target signer, key tags 3000, 55648. Publish only once signer's
 # nameservers are the only ones in the zone's delegation.
 # not included: 2000 13 2 3333333333333333333333333333333333333333333333333333333333333333 don't publish, the key is retired
@@ -574,8 +591,7 @@ a.b:
     digest_type: 2
     key_tag: 55648
 
-# xn--dj-kia8a.example.com. (déjà.example.com.): DS records for the parent zone,
-# example.com.
+# DS records for xn--dj-kia8a.example.com. (déjà.example.com.)
 # From target signer, key tag 55648. Publish only once signer's nameservers are
 # the only ones in the zone's delegation.
 déjà:
@@ -586,7 +602,7 @@ déjà:
     digest_type: 2
     key_tag: 55648
 
-# dnssec.example.com.: DS records for the parent zone, example.com.
+# DS records for dnssec.example.com.
 # From target signer, key tag 55648. Publish only once signer's nameservers are
 # the only ones in the zone's delegation.
 dnssec:
@@ -597,23 +613,18 @@ dnssec:
     digest_type: 2
     key_tag: 55648
 
-# dynamic.tests.: DS records for the parent zone, tests.
-# From target signer, key tag 55648. Publish only once signer's nameservers are
-# the only ones in the zone's delegation.
-dynamic:
-  type: DS
-  value:
-    algorithm: 13
-    digest: 6e67c29c6f0a37fbdb2453dc288ac8041048fb62eb1bc4e855f85f02456306c8
-    digest_type: 2
-    key_tag: 55648
-
-# nosigner.example.com.: DS records for the parent zone, example.com.
+# DS records for nosigner.example.com.
 # Nothing to publish.
 # No signing targets.
 
-# orphan.example.net.: DS records for the parent zone, example.net., not in this
-# config
+# DS records for pending.example.com.
+# Nothing to publish.
+# not included: 55648 13 2 6f3a1b9f543d62f724f068084f4fe6cc8f4398a3bc39201ca63c11b693883667 don't publish, the target isn't signing
+
+---
+# Records for the parent zone example.net., not in this config
+
+# DS records for orphan.example.net.
 # From target signer, key tag 55648. Publish only once signer's nameservers are
 # the only ones in the zone's delegation.
 orphan:
@@ -624,32 +635,27 @@ orphan:
     digest_type: 2
     key_tag: 55648
 
-# pending.example.com.: DS records for the parent zone, example.com.
-# Nothing to publish.
-# not included: 55648 13 2 6f3a1b9f543d62f724f068084f4fe6cc8f4398a3bc39201ca63c11b693883667 don't publish, the target isn't signing
+---
+# Records for the parent zone tests.
 
-# test.: DS records for the parent zone, ., not in this config
+# DS records for dynamic.tests.
 # From target signer, key tag 55648. Publish only once signer's nameservers are
 # the only ones in the zone's delegation.
-test:
+dynamic:
   type: DS
   value:
     algorithm: 13
-    digest: 42e64a6ab40092792e49a2c2352d837aa79a51e02d4ba93860d1088878563631
+    digest: 6e67c29c6f0a37fbdb2453dc288ac8041048fb62eb1bc4e855f85f02456306c8
     digest_type: 2
     key_tag: 55648
 '''
 
 DNSSEC_SHA256 = KSK.ds('dnssec.example.com.')
-# the KSK's real SHA-1 DS for dnssec.example.com.
+# the KSK's real SHA-1 DS for dnssec.example.com., DnskeyValue.ds refuses
+# to compute one
 DNSSEC_SHA1 = DsValue(
     DsValue.from_rdata_text(
-        make_ds(
-            'dnssec.example.com.',
-            Rdata_from_text('IN', 'DNSKEY', KSK.to_rdata_text()),
-            'SHA1',
-            policy=allow_all_policy,
-        ).to_text()
+        f'55648 13 1 {KSK._digest("dnssec.example.com.", sha1)}'
     )
 )
 DNSSEC_UNVERIFIED = DsValue(DsValue.from_rdata_text(f'55648 13 3 {"ef" * 32}'))
@@ -676,7 +682,7 @@ def _fragment(output, zone_name):
     return next(
         fragment
         for fragment in output.split('\n\n')
-        if fragment.startswith(f'# {zone_name}')
+        if fragment.startswith(f'# DS records for {zone_name}')
     )
 
 
@@ -697,24 +703,32 @@ class TestCmdDnssecRecords(TestCase):
         # nothing to publish and no signing targets
         self.assertEqual(RECORDS, to_records(self._details(), False))
 
-        # in natural name order whatever order the zones were asked for in
-        details = self._details(('test.', 'dnssec.example.com.'))
+        # grouped by parent, in natural name order within a group, whatever
+        # order the zones were asked for in
+        details = self._details(
+            ('test.', 'dnssec.example.com.', 'a.b.example.com.')
+        )
         output = to_records(details, False)
-        self.assertTrue(output.startswith('# dnssec.example.com.:'))
-        self.assertIn('\n\n# test.:', output)
-
-    def test_to_records_loads_and_validates(self):
-        manager = Manager(RECORDS_CONFIG)
-        details = manager.dnssec_details()
-        output = to_records(details, False)
-
-        # the whole output is one valid zone file's worth of YAML, keys in
-        # order
-        data = safe_load(output)
-        self.assertEqual(
-            ['a.b', 'déjà', 'dnssec', 'dynamic', 'orphan', 'test'], list(data)
+        self.assertTrue(
+            output.startswith(
+                '---\n# Records for the parent zone ., not in this config\n\n'
+                '# DS records for test.\n'
+            )
+        )
+        self.assertIn(
+            '\n---\n# Records for the parent zone example.com.\n\n'
+            '# DS records for a.b.example.com.\n',
+            output,
+        )
+        self.assertLess(
+            output.index('# DS records for a.b.'),
+            output.index('# DS records for dnssec.'),
         )
 
+    def _validate(self, manager, details, output):
+        # each parent's group of the output is a valid zone file's worth of
+        # YAML, keys in order, its records valid in the parent zone; returns
+        # the names of the records in each group
         names = {}
         for zone_name, zone in details.items():
             parent = zone['parent_zone']
@@ -722,36 +736,112 @@ class TestCmdDnssecRecords(TestCase):
                 name = zone_name[:-1]
             else:
                 name = zone_name[: -len(parent) - 1]
-            names[idna_decode(name)] = (zone_name, zone)
+            names[(parent, idna_decode(name))] = (zone_name, zone)
 
-        validated = 0
-        for name, record_data in data.items():
-            zone_name, zone = names[name]
-            parent = zone['parent_zone']
+        groups = {}
+        for document in output.split('---\n')[1:]:
+            header = document.split('\n', 1)[0]
+            parent = header.split(' ')[6].rstrip(',')
+            data = safe_load(f'---\n{document}') or {}
+            groups[parent] = list(data)
             if parent == '.':
                 # octoDNS doesn't manage the root zone
                 continue
-            if zone['parent_zone_configured']:
-                # with its configured sub-zones, a DS is allowed at their
-                # delegation points
-                parent_zone = manager.get_zone(parent)
-            else:
-                parent_zone = Zone(parent, [])
-            # YamlProvider fills in its default TTL
-            record = Record.new(parent_zone, name, {**record_data, 'ttl': 3600})
-            parent_zone.add_record(record)
-            self.assertEqual('DS', record._type)
-            self.assertEqual(zone_name, record.fqdn)
-            published = sorted(
-                ds
-                for key in zone['targets']['signer']['keys']
-                for ds in key['ds']
-                if publish_blocker(zone['targets']['signer']['state'], key, ds)
-                is None
-            )
-            self.assertEqual(published, record.values)
-            validated += 1
-        self.assertEqual(5, validated)
+            parent_zone = None
+            for name, record_data in data.items():
+                zone_name, zone = names[(parent, name)]
+                self.assertEqual(parent, zone['parent_zone'])
+                if parent_zone is None:
+                    if zone['parent_zone_configured']:
+                        # with its configured sub-zones, a DS is allowed at
+                        # their delegation points
+                        parent_zone = manager.get_zone(parent)
+                    else:
+                        parent_zone = Zone(parent, [])
+                # YamlProvider fills in its default TTL
+                record = Record.new(
+                    parent_zone, name, {**record_data, 'ttl': 3600}
+                )
+                parent_zone.add_record(record)
+                self.assertEqual('DS', record._type)
+                self.assertEqual(zone_name, record.fqdn)
+                target = zone['targets']['signer']
+                published = sorted(
+                    ds
+                    for key in target['keys']
+                    for ds in key['ds']
+                    if publish_blocker(target['state'], key, ds) is None
+                )
+                self.assertEqual(published, record.values)
+        return groups
+
+    def test_to_records_loads_and_validates(self):
+        manager = Manager(RECORDS_CONFIG)
+        details = manager.dnssec_details()
+        groups = self._validate(manager, details, to_records(details, False))
+        self.assertEqual(
+            {
+                '.': ['test'],
+                'example.com.': ['a.b', 'déjà', 'dnssec'],
+                'example.net.': ['orphan'],
+                'tests.': ['dynamic'],
+            },
+            groups,
+        )
+
+    def test_to_records_same_name(self):
+        # zones with the same name relative to different parents go in their
+        # own parent's group
+        manager = Manager(RECORDS_CONFIG)
+        manager.config['zones']['dnssec.example.net.'] = {
+            'dnssec': {'enabled': True},
+            'sources': ['in'],
+            'targets': ['signer'],
+        }
+        signer = manager.providers['signer']
+        signer.dnssec_state['dnssec.example.net.'] = {'signing': True}
+        signer.dnssec_keys_data['dnssec.example.net.'] = (
+            signer.dnssec_keys_data['dnssec.example.com.']
+        )
+        details = manager.dnssec_details(
+            ['dnssec.example.com.', 'dnssec.example.net.']
+        )
+        output = to_records(details, False)
+        self.assertEqual(
+            f'''---
+# Records for the parent zone example.com.
+
+# DS records for dnssec.example.com.
+# From target signer, key tag 55648. Publish only once signer's nameservers are
+# the only ones in the zone's delegation.
+dnssec:
+  type: DS
+  value:
+    algorithm: 13
+    digest: {DNSSEC_SHA256.digest}
+    digest_type: 2
+    key_tag: 55648
+
+---
+# Records for the parent zone example.net., not in this config
+
+# DS records for dnssec.example.net.
+# From target signer, key tag 55648. Publish only once signer's nameservers are
+# the only ones in the zone's delegation.
+dnssec:
+  type: DS
+  value:
+    algorithm: 13
+    digest: {KSK.ds('dnssec.example.net.').digest}
+    digest_type: 2
+    key_tag: 55648
+''',
+            output,
+        )
+        self.assertEqual(
+            {'example.com.': ['dnssec'], 'example.net.': ['dnssec']},
+            self._validate(manager, details, output),
+        )
 
     def test_to_records_held_back(self):
         def output(**state):
@@ -778,7 +868,10 @@ class TestCmdDnssecRecords(TestCase):
         ):
             details, _ = output(**state)
             self.assertEqual(
-                f'''# dnssec.example.com.: DS records for the parent zone, example.com.
+                f'''---
+# Records for the parent zone example.com.
+
+# DS records for dnssec.example.com.
 # Nothing to publish.
 # not included: {ds} {reason}
 ''',
@@ -835,7 +928,10 @@ class TestCmdDnssecRecords(TestCase):
         ):
             details = self._details(('dnssec.example.com.',))
         self.assertEqual(
-            '''# dnssec.example.com.: DS records for the parent zone, example.com.
+            '''---
+# Records for the parent zone example.com.
+
+# DS records for dnssec.example.com.
 # Nothing to publish.
 # Target signer: unable to get its DNSSEC details: forbidden
 ''',
@@ -846,7 +942,10 @@ class TestCmdDnssecRecords(TestCase):
         details = self._details(('dnssec.example.com.',))
         details['dnssec.example.com.']['targets']['signer']['keys'] = []
         self.assertEqual(
-            '''# dnssec.example.com.: DS records for the parent zone, example.com.
+            '''---
+# Records for the parent zone example.com.
+
+# DS records for dnssec.example.com.
 # Nothing to publish.
 # Target signer: no keys reported yet.
 ''',
@@ -879,7 +978,10 @@ class TestCmdDnssecRecords(TestCase):
         targets['unsigned'] = deepcopy(signer)
         targets['unsigned']['state']['signing'] = False
         self.assertEqual(
-            f'''# dnssec.example.com.: DS records for the parent zone, example.com.
+            f'''---
+# Records for the parent zone example.com.
+
+# DS records for dnssec.example.com.
 # From target signer, key tag 55648; target second, key tag 55648; target third,
 # key tag 4000. Publish only once the nameservers of signer, second and third
 # are the only ones in the zone's delegation.
@@ -935,10 +1037,17 @@ dnssec:
 
         # the record's the same with or without the parent's findings
         unchecked = to_records(self._details(zones), False)
-        self.assertEqual(safe_load(unchecked), safe_load(output))
+
+        def documents(records):
+            return [
+                safe_load(f'---\n{document}')
+                for document in records.split('---\n')[1:]
+            ]
+
+        self.assertEqual(documents(unchecked), documents(output))
 
         self.assertEqual(
-            f'''# dnssec.example.com.: DS records for the parent zone, example.com.
+            f'''# DS records for dnssec.example.com.
 # From target signer, key tag 55648. Publish only once signer's nameservers are
 # the only ones in the zone's delegation.
 # Parent DS lookup found 4 DS record(s), one resolver's view, it may be cached

@@ -240,12 +240,9 @@ def _zone_records(zone_name, zone, check_parent):
     name = idna_decode(name)
 
     decoded = idna_decode(zone_name)
-    header = zone_name
+    header = f'DS records for {zone_name}'
     if decoded != zone_name:
         header += f' ({decoded})'
-    header += f': DS records for the parent zone, {idna_decode(parent)}'
-    if not zone['parent_zone_configured']:
-        header += ', not in this config'
     lines = _comment(header)
 
     # the DS records to publish, by target, and every other one's reason
@@ -368,25 +365,38 @@ def to_records(details, check_parent):
     DS records for each zone's parent zone, ready to paste into its YAML
     file.
 
-    Each zone gets comments naming its parent zone and where its DS records
-    come from, followed by a record holding the DS records that are fine to
-    publish, see :func:`publish_blocker`. Every other DS is listed in a
-    comment with its reason, a zone with none to publish gets only
-    comments. With ``check_parent`` the parent lookup's findings are added
-    as comments, the record is the same either way.
+    Zones are grouped by parent zone, in parent name order. Each group is a
+    YAML document, it starts with ``---`` and a comment naming the parent
+    zone, saying so when the parent isn't in the config, and its records are
+    in the natural order the YAML zone files use, so each group loads as the
+    parent's zone file.
 
-    Zones are separated by a blank line and ordered by their record's name,
-    in the natural order the YAML zone files use, so the whole output loads
-    as one zone file.
+    Each zone gets comments saying where its DS records come from, followed
+    by a record holding the DS records that are fine to publish, see
+    :func:`publish_blocker`. Every other DS is listed in a comment with its
+    reason, a zone with none to publish gets only comments. With
+    ``check_parent`` the parent lookup's findings are added as comments, the
+    record is the same either way. Zones are separated by a blank line.
     '''
-    fragments = sorted(
-        (
+    groups = {}
+    for zone_name, zone in details.items():
+        parent = (zone['parent_zone'], zone['parent_zone_configured'])
+        groups.setdefault(parent, []).append(
             _zone_records(zone_name, zone, check_parent)
-            for zone_name, zone in details.items()
-        ),
-        key=lambda f: _natural(f[0]),
-    )
-    return '\n'.join('\n'.join(lines) + '\n' for _, lines in fragments)
+        )
+
+    documents = []
+    for (parent, configured), fragments in sorted(groups.items()):
+        header = f'Records for the parent zone {idna_decode(parent)}'
+        if not configured:
+            header += ', not in this config'
+        fragments.sort(key=lambda f: _natural(f[0]))
+        lines = ['---', *_comment(header)]
+        for _, fragment in fragments:
+            lines.append('')
+            lines.extend(fragment)
+        documents.append('\n'.join(lines) + '\n')
+    return '\n'.join(documents)
 
 
 def main():

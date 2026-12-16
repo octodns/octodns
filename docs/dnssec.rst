@@ -530,11 +530,17 @@ Records output
 ..............
 
 ``--output-format records`` writes each zone's DS records as an octoDNS DS
-record, ready to paste into the parent zone's YAML file. For example:
+record, ready to paste into the parent zone's YAML file. Zones are grouped by
+parent zone, and each group is a YAML document that starts with ``---`` and a
+comment naming the parent zone. Paste each group into that parent zone's YAML
+file. Here's the output for two zones with different parents:
 
 .. code-block:: yaml
 
-   # dnssec.example.com.: DS records for the parent zone, example.com.
+   ---
+   # Records for the parent zone example.com.
+
+   # DS records for dnssec.example.com.
    # From target signer, key tag 55648. Publish only once signer's nameservers are
    # the only ones in the zone's delegation.
    dnssec:
@@ -545,14 +551,32 @@ record, ready to paste into the parent zone's YAML file. For example:
        digest_type: 2
        key_tag: 55648
 
+   ---
+   # Records for the parent zone example.net., not in this config
+
+   # DS records for orphan.example.net.
+   # From target signer, key tag 55648. Publish only once signer's nameservers are
+   # the only ones in the zone's delegation.
+   orphan:
+     type: DS
+     value:
+       algorithm: 13
+       digest: 730f222c844b6764f272cae4826beb44b07fc22edfec0f7ce901065412eb3e85
+       digest_type: 2
+       key_tag: 55648
+
 The record's name is the zone's name relative to its parent zone. The parent
 zone is the closest enclosing zone in the config, after dynamic zone configs
 are expanded, so ``a.b.example.com.`` gets the name ``a.b`` when
 ``example.com.`` is configured and ``b.example.com.`` isn't. When no enclosing
 zone is configured, the parent zone is the zone's immediate parent, ``.`` for
-a top-level domain, and the first comment ends ``not in this config``. An
+a top-level domain, and the group's comment ends ``not in this config``. An
 internationalized name is written in its UTF-8 form, as ``YamlProvider``
 writes record names.
+
+Groups are in parent zone name order, and within a group the records are in
+the order the YAML zone files use, so each group loads as a zone file on its
+own. A group always starts with ``---``, even when the output has only one.
 
 The record has a ``value`` for one DS and ``values`` for several, in the
 order a zone file has them. It has no ``ttl``, so the parent zone's default
@@ -564,7 +588,7 @@ its reason, using the same wording as the text output:
 
 .. code-block:: yaml
 
-   # a.b.example.com.: DS records for the parent zone, example.com.
+   # DS records for a.b.example.com.
    # From target signer, key tags 3000, 55648. Publish only once signer's
    # nameservers are the only ones in the zone's delegation.
    # not included: 2000 13 2 3333333333333333333333333333333333333333333333333333333333333333 don't publish, the key is retired
@@ -581,17 +605,17 @@ its reason, using the same wording as the text output:
        digest_type: 2
        key_tag: 55648
 
-A zone with nothing to publish gets comments only, saying why: no signing
-targets, a target whose details couldn't be had, with the error, a target
-with no keys yet, or the reason for each DS:
+A zone with nothing to publish gets comments only, in its parent's group,
+saying why: no signing targets, a target whose details couldn't be had, with
+the error, a target with no keys yet, or the reason for each DS:
 
 .. code-block:: yaml
 
-   # nosigner.example.com.: DS records for the parent zone, example.com.
+   # DS records for nosigner.example.com.
    # Nothing to publish.
    # No signing targets.
 
-   # pending.example.com.: DS records for the parent zone, example.com.
+   # DS records for pending.example.com.
    # Nothing to publish.
    # not included: 55648 13 2 6f3a1b9f543d62f724f068084f4fe6cc8f4398a3bc39201ca63c11b693883667 don't publish, the target isn't signing
 
@@ -607,7 +631,7 @@ against them. The record is the same either way:
 
 .. code-block:: yaml
 
-   # dnssec.example.com.: DS records for the parent zone, example.com.
+   # DS records for dnssec.example.com.
    # From target signer, key tag 55648. Publish only once signer's nameservers are
    # the only ones in the zone's delegation.
    # Parent DS lookup found 4 DS record(s), one resolver's view, it may be cached
@@ -626,10 +650,6 @@ against them. The record is the same either way:
        key_tag: 55648
 
 If the lookup failed, a ``Parent DS lookup failed`` comment gives the error.
-
-Zones are separated by a blank line and ordered by their record's name, so
-the output for several zones loads as one YAML file. Paste each record into
-its own parent zone's file.
 
 Exit status
 ...........
