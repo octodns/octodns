@@ -412,7 +412,7 @@ def authoritative_parent_ds(zone_name):
     NOERROR answer with no DS records counts as that. An NXDOMAIN for the
     zone always fails the lookup, whatever its authority section holds: the
     public parent says the zone isn't delegated in public DNS, which is how a
-    zone whose parent only exists in internal DNS looks.
+    zone that's only delegated in internal DNS usually looks.
 
     Limits:
 
@@ -420,9 +420,11 @@ def authoritative_parent_ds(zone_name):
       it's referred to.
     - It needs outbound access to port 53, UDP and TCP, on servers across
       the internet.
-    - A zone whose parent only exists in internal DNS can't be checked this
-      way, the public servers don't know about it and answer NXDOMAIN, which
-      fails the lookup.
+    - A zone that's only delegated in internal DNS can't be checked this
+      way, the public servers don't know about the delegation. They usually
+      answer NXDOMAIN, which fails the lookup, but when public DNS has a name
+      at or below the zone they answer with no DS records, which this lookup
+      can't tell from a public delegation without a DS.
 
     :param zone_name: The zone's (IDNA encoded) name.
     :type zone_name: str
