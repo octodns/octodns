@@ -263,7 +263,9 @@ Enabling DNSSEC on a zone
 
 ``--check-parent`` makes one live DNS query through the system's recursive
 resolver. The answer is that resolver's view of the parent and may come from
-its cache, so a recent change may not show yet.
+its cache, so a recent change may not show yet. A "no DS" answer that comes
+from the zone's own side of the delegation instead of the parent's is
+reported as a failed lookup, see the limits under the disable checks below.
 
 The octodns-dnssec command
 --------------------------
@@ -519,7 +521,9 @@ true:
   ``stop_signing`` at all, it holds it with a warning, see the runbook above,
   so this only refuses a provider module that plans its own sequence.
 - A live DNS query for the zone's DS records finds one, or fails. A failed
-  lookup is refused because it can't rule out a DS at the parent.
+  lookup is refused because it can't rule out a DS at the parent. A "no DS"
+  answer that didn't come from the parent's side of the delegation counts as
+  a failed lookup, see the limits below.
 
 These checks also run without ``--doit``, so a dry run shows the refusal. The
 error looks like this::
@@ -532,6 +536,21 @@ doesn't prove that the parent removed the DS or that the old DS TTL has
 expired for other resolvers. You still need to confirm the removal at the
 parent and wait out the TTL. ``enable`` and ``withdraw_ds`` aren't checked.
 
+octoDNS only accepts a "no DS" answer when its authority section holds the
+SOA record of one of the zone's ancestors, which shows the answer came from
+the parent's side of the delegation. With split DNS, the system's resolver
+may send the query to an internal server that's authoritative for the zone
+itself. That server answers from the zone's own side, with no DS and the
+zone's own SOA record, whatever the public parent publishes. octoDNS treats
+that answer, or one without an SOA record, as a failed lookup and refuses to
+stop signing::
+
+  octodns.provider.plan.DnssecDisableUnsafe: [example.tests.] Stopping DNSSEC signing is unsafe, the safety check couldn't look for DS records at its parent, the DS lookup failed: the answer with no DS records came from the child side of the delegation, its authority section has the SOA of example.tests. rather than the parent's, e.g. from a server authoritative for the zone with split DNS. ...
+
+Check the parent from a resolver that sees the public DNS. Once you've
+confirmed that the DS is gone there and its TTL has expired, sync with
+``--force-dnssec-disable``.
+
 ``--force-dnssec-disable``
 ..........................
 
@@ -542,7 +561,8 @@ the parent, since the provider itself reports the DS.
 
 Use it only when you've confirmed that no DS exists at the parent and the
 check still refuses, for example when the system's resolver can't answer DS
-queries for the zone. If a DS is still published, or still cached, the zone
+queries for the zone, or answers them from the zone's own side with split
+DNS. If a DS is still published, or still cached, the zone
 fails validation as soon as signing stops.
 
 Re-enabling later
