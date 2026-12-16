@@ -2638,7 +2638,7 @@ zones:
     def test_sync_dnssec_disable_no_ds(self, resolve_mock):
         for exc in (
             ds_no_answer('disable.tests.'),
-            dns.resolver.NXDOMAIN(qnames=['disable.tests.']),
+            ds_no_answer('disable.tests.', nxdomain=True),
         ):
             manager, signer, signer2 = self._dnssec_disable_manager()
             resolve_mock.reset_mock()

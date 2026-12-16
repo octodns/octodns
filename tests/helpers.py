@@ -27,15 +27,19 @@ from octodns.zone import Zone
 from octodns.zone.validator import ValidationReason, ZoneValidator
 
 
-def ds_no_answer(zone_name, soa_owner=None):
+def ds_no_answer(zone_name, soa_owner=None, nxdomain=False):
     '''
     The NoAnswer dnspython raises for a DS query that found no records, with
     a real response like a recursive resolver's: NOERROR and an SOA in the
     authority section. ``soa_owner`` defaults to the zone's parent, the
     parent side of the delegation. Pass False for a response without an SOA.
+    With ``nxdomain`` it's the NXDOMAIN raised for a name that doesn't exist,
+    with the same authority section.
     '''
     query = dns.message.make_query(zone_name, 'DS')
     response = dns.message.make_response(query, recursion_available=True)
+    if nxdomain:
+        response.set_rcode(dns.rcode.NXDOMAIN)
     if soa_owner is None:
         soa_owner = dns.name.from_text(zone_name).parent().to_text()
     if soa_owner is not False:
@@ -47,6 +51,11 @@ def ds_no_answer(zone_name, soa_owner=None):
                 'SOA',
                 'ns.example. hostmaster.example. 1 7200 900 1209600 86400',
             )
+        )
+    if nxdomain:
+        qname = dns.name.from_text(zone_name)
+        return dns.resolver.NXDOMAIN(
+            qnames=[qname], responses={qname: response}
         )
     return dns.resolver.NoAnswer(response=response)
 
