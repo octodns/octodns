@@ -1347,14 +1347,19 @@ Publish a DS record at the parent only when its target is signing the zone, its 
 '''
 
 
-def _verify_servers(parent, unsigned_ns2=False):
+def _verify_servers(parent, unsigned_ns2=False, undelegated=False):
     # the tests. TLD delegates signed.tests. to its two nameservers, which
-    # serve it signed, unless unsigned_ns2
+    # serve it signed, unless unsigned_ns2, or with undelegated answers for
+    # it itself without NS records, it's a name inside tests.
     replies = {
-        (VERIFY_TLD, 'signed.tests.', 'NS'): dns_referral(
-            'signed.tests.',
-            list(VERIFY_NS),
-            {VERIFY_NS[0]: ['10.3.0.1'], VERIFY_NS[1]: ['10.3.0.2']},
+        (VERIFY_TLD, 'signed.tests.', 'NS'): (
+            {'aa': True}
+            if undelegated
+            else dns_referral(
+                'signed.tests.',
+                list(VERIFY_NS),
+                {VERIFY_NS[0]: ['10.3.0.1'], VERIFY_NS[1]: ['10.3.0.2']},
+            )
         )
     }
     for address in ('10.3.0.1', '10.3.0.2'):
@@ -1384,11 +1389,66 @@ def _verify_servers(parent, unsigned_ns2=False):
     return FakeAuthoritativeServers(replies), fake_resolve(answers)
 
 
+VERIFY_UNDELEGATED = '''Zone signed.tests.
+  Verdict: Not delegated: the parent zone has no NS records for the zone, so
+      resolvers don't use it. The DS record (the record in the parent zone that
+      tells validating resolvers which of the zone's keys to trust) at the
+      parent has no effect until it's delegated. Next step: add the NS records
+      at the parent.
+  Checks: 1 warning, 3 skipped, 4 passed
+    Warning: The parent has a DS record for the zone but doesn't delegate it
+      The nameservers for tests. answer for signed.tests. themselves and have no
+      NS records for it, so resolvers never reach the zone's nameservers and
+      answer from tests. instead. A DS record only means something alongside a
+      delegation (the NS records at the parent that say which nameservers serve
+      the zone), so this one has no effect yet. Next step: add NS records for
+      signed.tests. to tests., pointing at the signing provider's nameservers.
+      If tests. is managed with octoDNS, they go in its zone config as an NS
+      record named signed, next to the DS record. If the zone isn't meant to be
+      delegated, remove the DS record instead.
+    Skipped: The zone's nameservers weren't checked
+      The zone isn't delegated, so there are no nameservers to check from the
+      parent's side. Run --verify again once it is.
+    Skipped: Whether the nameservers serve the zone signed wasn't checked
+      The zone isn't delegated, so there are no nameservers to check from the
+      parent's side. Run --verify again once it is.
+    Skipped: The parent's DS records weren't checked against the keys the
+        nameservers serve
+      The zone isn't delegated, so there are no nameservers to check from the
+      parent's side. Run --verify again once it is.
+    Passed:
+      The parent has 1 DS record for the zone, found with the system's resolver,
+        which may answer from its cache
+      Every DS record at the parent matches a key the provider reports
+      The parent's DS records point at keys the provider has in use
+      Every DS record at the parent uses a suitable digest type, SHA-256 or
+        SHA-384
+  dnssec.enabled: true
+  Parent DS lookup found 1 DS record(s), one resolver's view, it may be cached
+  Target signer
+    Signing: yes
+    In progress: no
+    DS withdrawal requested: no
+    Parent DS seen by the provider: not reported by signer
+    Can stop signing: yes
+    Provider state: ACTIVE
+    Key ksk, key tag 64661, algorithm 13, state active
+      DNSKEY 257 3 13 jBG87dYueqkMwk/UP9ELGx5KCm4K3l5TVKCF6Uv/y4MMl/xRWfiJelKGGC5/96fxlKJpK11hjBWdlNciEc9Gcg==
+      signed.tests. IN DS 64661 13 2 947d734398f4251b604c90912869b976a74b470846344e5822bec0823cad09a4 ; published at parent
+    Key zsk, key tag 56390, algorithm 13, state active
+      DNSKEY 256 3 13 uHiS+2QQ8ttkUZGQGkazEpAX9+hWhh0wm801UVFaVP0NEI8+8P5t8B7pqyqEm/oMRPCWmgL2Njio7hZLjDVbTg==
+
+Publish a DS record at the parent only when its target is signing the zone, its key is active, and only that target's provider's nameservers are in the zone's delegation, since every nameserver there has to serve the signed zone.
+'''
+
+
 class TestCmdDnssecVerify(TestCase):
-    def _details(self, parent, unsigned_ns2=False, keys=VERIFY_KEYS):
+    def _details(
+        self, parent, unsigned_ns2=False, keys=VERIFY_KEYS, undelegated=False
+    ):
         manager = Manager(CONFIG)
         manager.providers['signer'].dnssec_keys_data['signed.tests.'] = keys
-        servers, resolve = _verify_servers(parent, unsigned_ns2)
+        servers, resolve = _verify_servers(parent, unsigned_ns2, undelegated)
         with (
             servers.patch(),
             patch('dns.resolver.resolve', side_effect=resolve),
@@ -1450,9 +1510,64 @@ class TestCmdDnssecVerify(TestCase):
             safe_load(to_records(details, True)), safe_load(records)
         )
 
-    def _main(self, *args, parent=(), unsigned_ns2=False):
+    def test_undelegated(self):
+        # a DS at the parent but no delegation, the sample in docs/dnssec.rst
+        details = self._details([VERIFY_DS], undelegated=True)
+        self.assertEqual(
+            'undelegated', details['signed.tests.']['verdict']['status']
+        )
+        self.assertEqual(VERIFY_UNDELEGATED, to_text(details, True, True))
+        data = to_json(details)
+        self.assertEqual(
+            'undelegated', data['signed.tests.']['verdict']['status']
+        )
+        self.assertEqual(
+            ('delegation', 'warning'),
+            tuple(
+                data['signed.tests.']['checks'][0][k] for k in ('id', 'status')
+            ),
+        )
+        records = to_records(details, True, True)
+        self.assertIn(
+            '''# DS records for signed.tests.
+# Verdict: Not delegated: the parent zone has no NS records for the zone, so
+''',
+            records,
+        )
+        self.assertIn(
+            '''# Warning: The parent has a DS record for the zone but doesn't delegate it
+''',
+            records,
+        )
+
+        # without a DS it's info, the provider's still signing
+        details = self._details([], undelegated=True)
+        zone = details['signed.tests.']
+        self.assertEqual('undelegated', zone['verdict']['status'])
+        self.assertEqual(
+            'Not delegated: the parent zone has no NS records for the zone, '
+            'so resolvers don\'t use it. Next step: add the NS records at the '
+            'parent.',
+            zone['verdict']['summary'],
+        )
+        checks = {check['id']: check for check in zone['checks']}
+        self.assertEqual('info', checks['delegation']['status'])
+        self.assertEqual(
+            'The zone isn\'t delegated from its parent',
+            checks['delegation']['summary'],
+        )
+
+        # neither changes the exit status
+        for parent in ([VERIFY_DS], []):
+            code, out = self._main(
+                '--verify', 'signed.tests.', parent=parent, undelegated=True
+            )
+            self.assertEqual(0, code)
+            self.assertIn('  Verdict: Not delegated: ', out)
+
+    def _main(self, *args, parent=(), unsigned_ns2=False, undelegated=False):
         out = StringIO()
-        servers, resolve = _verify_servers(parent, unsigned_ns2)
+        servers, resolve = _verify_servers(parent, unsigned_ns2, undelegated)
         with (
             patch(
                 'sys.argv', ['octodns-dnssec', '--config-file', CONFIG, *args]

@@ -357,15 +357,18 @@ Enabling DNSSEC on a zone
 
      octodns-dnssec --config-file=./config/production.yaml example.com.
 
-#. Make sure only the signing target's provider's nameservers are in the
-   zone's delegation, in the parent's NS records for the zone and in the
-   zone's apex NS records. Every nameserver in the delegation has to serve the
+#. Make sure the zone is delegated: the parent zone has NS records for it,
+   and only the signing target's provider's nameservers are in the zone's
+   delegation, in the parent's NS records for the zone and in the zone's apex
+   NS records. A zone that's a subdomain of another zone you manage needs
+   those NS records in the parent zone too, add them before anything else. Every nameserver in the delegation has to serve the
    signed zone. If a target left out of ``dnssec.targets`` is in either NS
    set, take it out and wait at least the old NS TTL before you go on.
 
 #. Check the served zone before you publish the DS, see
    `Checking a zone with --verify`_. The verdict should be ``Signed, but not
-   validated yet``, with no problems or warnings. A warning that some
+   validated yet``, with no problems or warnings. ``Not delegated`` means
+   the parent has no NS records for the zone yet. A warning that some
    nameservers serve the zone unsigned, or that the delegation doesn't match
    the zone's NS records, means the step above isn't done yet::
 
@@ -380,9 +383,9 @@ Enabling DNSSEC on a zone
 
    The same cautions apply as for any DS. Only publish it once the signing
    target's nameservers are the only ones in the zone's delegation, see the
-   step above. A DS belongs at a delegation point, so the parent zone also
-   needs the zone's NS records. If the parent zone doesn't have them yet,
-   add them along with the DS. Don't publish the DS in the same sync that
+   step above. A DS belongs at a delegation point: the NS records for the
+   zone must be in the parent zone first, next to where the DS goes, or the
+   DS has no effect and resolvers keep answering from the parent zone. Don't publish the DS in the same sync that
    stops signing the zone, octoDNS refuses that sync, see
    `Safety checks before stopping signing`_.
 
@@ -849,6 +852,45 @@ parent has a DS record:
            SHA-384
          dnssec.enabled (true) is consistent with what the nameservers serve
 
+And for a zone that has a DS record at the parent but no NS records there:
+
+.. code-block:: text
+
+   Zone signed.tests.
+     Verdict: Not delegated: the parent zone has no NS records for the zone, so
+         resolvers don't use it. The DS record (the record in the parent zone that
+         tells validating resolvers which of the zone's keys to trust) at the
+         parent has no effect until it's delegated. Next step: add the NS records
+         at the parent.
+     Checks: 1 warning, 3 skipped, 4 passed
+       Warning: The parent has a DS record for the zone but doesn't delegate it
+         The nameservers for tests. answer for signed.tests. themselves and have no
+         NS records for it, so resolvers never reach the zone's nameservers and
+         answer from tests. instead. A DS record only means something alongside a
+         delegation (the NS records at the parent that say which nameservers serve
+         the zone), so this one has no effect yet. Next step: add NS records for
+         signed.tests. to tests., pointing at the signing provider's nameservers.
+         If tests. is managed with octoDNS, they go in its zone config as an NS
+         record named signed, next to the DS record. If the zone isn't meant to be
+         delegated, remove the DS record instead.
+       Skipped: The zone's nameservers weren't checked
+         The zone isn't delegated, so there are no nameservers to check from the
+         parent's side. Run --verify again once it is.
+       Skipped: Whether the nameservers serve the zone signed wasn't checked
+         The zone isn't delegated, so there are no nameservers to check from the
+         parent's side. Run --verify again once it is.
+       Skipped: The parent's DS records weren't checked against the keys the
+           nameservers serve
+         The zone isn't delegated, so there are no nameservers to check from the
+         parent's side. Run --verify again once it is.
+       Passed:
+         The parent has 1 DS record for the zone, found with the system's resolver,
+           which may answer from its cache
+         Every DS record at the parent matches a key the provider reports
+         The parent's DS records point at keys the provider has in use
+         Every DS record at the parent uses a suitable digest type, SHA-256 or
+           SHA-384
+
 The verdict comes first. Then come the checks that found something, most
 severe first, each with a status, a summary and what it means and what to do,
 then the summaries of the checks that passed, so you can see what was
@@ -873,6 +915,16 @@ Verdicts
     At least one check found a problem, the verdict names the first. With a
     DS at the parent a problem usually means the zone is bogus, at least for
     some resolvers, so fix it straight away.
+
+  ``Not delegated``
+    The parent zone has no NS records for the zone, or says it doesn't
+    exist, so resolvers never reach the zone's nameservers and don't use it.
+    A DS at the parent has no effect until the zone is delegated. Add the
+    zone's NS records to the parent zone, pointing at the signing provider's
+    nameservers, then run ``--verify`` again. The nameserver checks are
+    skipped until then. Checks that don't need the delegation, such as the
+    parent's DS records against the provider's keys, still run, and a
+    problem among them still sets the exit status.
 
   ``Couldn't be verified`` or ``Not fully verified``
     Something that decides the verdict couldn't be checked, for example the
@@ -915,9 +967,14 @@ The checks, by their ``id`` in the JSON output:
   old provider's nameserver, can send them to servers that don't serve the
   signed zone. Bring both lists in line, the parent's through your registrar
   and the zone's in your config. ``info`` when the parent's nameservers serve
-  the zone too, so the parent's side can't be seen on its own. ``skipped``
-  when the delegation can't be found, for example the zone isn't delegated
-  in public DNS, or no nameserver answered.
+  the zone too, so the parent's side can't be seen on its own. When the
+  parent's nameservers answer that the zone isn't delegated, it has no NS
+  records there or doesn't exist, it's a ``warning`` if the parent has a DS
+  for the zone, the DS has no effect without the delegation, and ``info``
+  otherwise. Either way the next step is adding the NS records to the parent
+  zone, and the verdict is ``Not delegated``. ``skipped`` when the delegation
+  can't be found, for example the parent's nameservers can't be reached, or
+  when no nameserver answered.
 
 ``nameservers-answer``
   Each address of each nameserver, in the delegation or the zone's NS
@@ -925,7 +982,9 @@ The checks, by their ``id`` in the JSON output:
   when some time out, answer without authority (lame), or have no address.
   ``info`` when some addresses can't be reached from this host at all, often
   IPv6, but every nameserver answered at another address. ``skipped`` when
-  none answered: they're down, or this host can't ask them directly.
+  none answered: they're down, or this host can't ask them directly. Also
+  ``skipped`` when the zone isn't delegated, as are ``nameservers-signed``
+  and, with a DS at the parent, ``chain``.
 
 ``nameservers-signed``
   Whether each nameserver serves the zone signed: DNSKEY records with their
@@ -1024,7 +1083,8 @@ Checking signatures
 With ``--output-format json`` each zone has ``checks``, a list of objects with
 ``id``, ``status``, ``summary`` and ``detail``, which is ``null`` for most
 checks that passed, and ``verdict``, an object with ``status``, one of
-``secure``, ``pending``, ``insecure``, ``broken`` or ``unverified``, and
+``secure``, ``pending``, ``insecure``, ``broken``, ``unverified`` or
+``undelegated``, and
 ``summary``. Both are ``null`` without ``--verify``. With ``--output-format
 records`` the verdict and the summaries of any problems and warnings are
 comments at the top of the zone's block:

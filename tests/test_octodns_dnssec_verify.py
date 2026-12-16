@@ -118,6 +118,7 @@ def observed(
             }
         ),
         'delegation_error': error,
+        'not_delegated': None,
         'nameserver_errors': nameserver_errors or {},
         'servers': [s for s in servers if s is not None],
     }
@@ -506,6 +507,130 @@ class TestEvaluateDelegation(TestCase):
         self.assertTrue(
             verdict['summary'].startswith(
                 'Couldn\'t be verified: Couldn\'t find the zone\'s delegation'
+            )
+        )
+
+    def test_undelegated(self):
+        def undelegated(exists=True):
+            obs = observed(error='not delegated')
+            obs['not_delegated'] = {'parent': 'tests.', 'exists': exists}
+            return obs
+
+        skipped = {
+            'nameservers-answer': 'The zone\'s nameservers weren\'t checked',
+            'nameservers-signed': 'Whether the nameservers serve the zone '
+            'signed wasn\'t checked',
+        }
+
+        # a DS at the parent, a name inside it
+        checks, verdict, _ = run(
+            undelegated(), parent_ds=[KSK_DS], keys=keys(), signing=True
+        )
+        self.assertEqual(
+            {
+                'parent-ds': 'ok',
+                'delegation': 'warning',
+                'nameservers-answer': 'skipped',
+                'nameservers-signed': 'skipped',
+                'chain': 'skipped',
+                'parent-ds-keys': 'ok',
+                'parent-ds-key-state': 'ok',
+                'parent-ds-digest': 'ok',
+            },
+            statuses(checks),
+        )
+        check = checks['delegation']
+        self.assertEqual(
+            # the verdict explains what a DS record is, it's first
+            'The parent has a DS record for the zone but doesn\'t delegate it',
+            check['summary'],
+        )
+        self.assertTrue(
+            check['detail'].startswith(
+                'The nameservers for tests. answer for signed.tests. '
+                'themselves and have no NS records for it, so resolvers never '
+                'reach the zone\'s nameservers and answer from tests. instead.'
+            )
+        )
+        self.assertIn(
+            'If tests. is managed with octoDNS, they go in its zone config as '
+            'an NS record named signed, next to the DS record.',
+            check['detail'],
+        )
+        self.assertIn('remove the DS record instead', check['detail'])
+        self.assertNotIn('port 53', check['detail'])
+        for id, summary in skipped.items():
+            self.assertEqual(summary, checks[id]['summary'])
+            self.assertEqual(
+                'The zone isn\'t delegated, so there are no nameservers to '
+                'check from the parent\'s side. Run --verify again once it is.',
+                checks[id]['detail'],
+            )
+        self.assertEqual('undelegated', verdict['status'])
+        self.assertEqual(
+            'Not delegated: the parent zone has no NS records for the zone, '
+            'so resolvers don\'t use it. The DS record (the record in the '
+            'parent zone that tells validating resolvers which of the zone\'s '
+            'keys to trust) at the parent has no effect until it\'s delegated. '
+            'Next step: add the NS records at the parent.',
+            verdict['summary'],
+        )
+
+        # without a DS, the provider's signing
+        checks, verdict, _ = run(
+            undelegated(), parent_ds=[], keys=keys(), signing=True
+        )
+        self.assertEqual(
+            {
+                'parent-ds': 'ok',
+                'delegation': 'info',
+                'nameservers-answer': 'skipped',
+                'nameservers-signed': 'skipped',
+            },
+            statuses(checks),
+        )
+        self.assertEqual(
+            'The parent has no DS record (the record in the parent zone that '
+            'tells validating resolvers which of the zone\'s keys to trust) '
+            'for the zone, as expected while it isn\'t delegated',
+            checks['parent-ds']['summary'],
+        )
+        check = checks['delegation']
+        self.assertEqual(
+            'The zone isn\'t delegated from its parent', check['summary']
+        )
+        self.assertIn(
+            'Publish a DS record only once the delegation', check['detail']
+        )
+        self.assertNotIn('port 53', check['detail'])
+        self.assertEqual('undelegated', verdict['status'])
+
+        # the parent says it doesn't exist, so it has no DS for it either,
+        # even though the DS lookup failed
+        checks, verdict, _ = run(
+            undelegated(exists=False),
+            parent_ds_error='the authoritative servers say it doesn\'t exist',
+        )
+        self.assertEqual('ok', checks['parent-ds']['status'])
+        self.assertEqual('info', checks['delegation']['status'])
+        self.assertTrue(
+            checks['delegation']['detail'].startswith(
+                'The nameservers for tests. say signed.tests. doesn\'t exist, '
+                'there are no NS records for it, so resolvers don\'t use'
+            )
+        )
+        self.assertEqual('undelegated', verdict['status'])
+
+        # a problem that doesn't need the delegation is still reported
+        checks, verdict, _ = run(
+            undelegated(), parent_ds=[OTHER_DS], keys=keys(), signing=True
+        )
+        self.assertEqual('problem', checks['parent-ds-keys']['status'])
+        self.assertEqual('undelegated', verdict['status'])
+        self.assertTrue(
+            verdict['summary'].endswith(
+                'Next step: add the NS records at the parent. Fix the '
+                'problems below first.'
             )
         )
 
@@ -1344,27 +1469,56 @@ class TestObserve(TestCase):
                 'tests.', ['ns.tests.'], {'ns.tests.': [TLD]}
             )
         }
-        # the parent says it doesn't exist
-        obs, _, _, _ = self.observe(
-            {
-                **root,
-                (TLD, ZONE, 'NS'): {'aa': True, 'rcode': dns.rcode.NXDOMAIN},
-            }
-        )
-        self.assertEqual(
-            'the authoritative servers for tests. say signed.tests. doesn\'t '
-            'exist, it isn\'t delegated in public DNS',
-            obs['delegation_error'],
-        )
+        self.assertIsNone(obs['not_delegated'])
 
-        # it's a name in the parent zone
-        obs, _, _, _ = self.observe({**root, (TLD, ZONE, 'NS'): {'aa': True}})
-        self.assertEqual(
-            'the authoritative servers for tests. have no delegation for '
-            'signed.tests., it\'s a name inside tests. rather than a zone of '
-            'its own',
-            obs['delegation_error'],
+        resolve = fake_resolve(
+            {('tests.', 'NS'): ['ns.tests.'], ('ns.tests.', 'A'): [TLD]}
         )
+        for method in ('authoritative', 'resolver'):
+            # the parent says it doesn't exist
+            obs, _, _, logs = self.observe(
+                {
+                    **root,
+                    (TLD, ZONE, 'NS'): {
+                        'aa': True,
+                        'rcode': dns.rcode.NXDOMAIN,
+                    },
+                },
+                method=method,
+                resolve=resolve,
+            )
+            self.assertEqual(
+                'the authoritative servers for tests. say signed.tests. '
+                'doesn\'t exist, it isn\'t delegated in public DNS',
+                obs['delegation_error'],
+            )
+            self.assertEqual(
+                {'parent': 'tests.', 'exists': False}, obs['not_delegated']
+            )
+            self.assertIsNone(obs['delegation'])
+            self.assertEqual([], obs['servers'])
+            self.assertEqual(
+                'INFO:DnssecVerify:verify: zone=signed.tests., not delegated: '
+                'the authoritative servers for tests. say signed.tests. '
+                'doesn\'t exist, it isn\'t delegated in public DNS',
+                logs[-1],
+            )
+
+            # it's a name in the parent zone
+            obs, _, _, _ = self.observe(
+                {**root, (TLD, ZONE, 'NS'): {'aa': True}},
+                method=method,
+                resolve=resolve,
+            )
+            self.assertEqual(
+                'the authoritative servers for tests. have no delegation for '
+                'signed.tests., it\'s a name inside tests. rather than a zone '
+                'of its own',
+                obs['delegation_error'],
+            )
+            self.assertEqual(
+                {'parent': 'tests.', 'exists': True}, obs['not_delegated']
+            )
 
     def test_shared(self):
         # the parent's servers serve the zone too and answer for its apex

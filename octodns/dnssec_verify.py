@@ -18,7 +18,7 @@ import dns.rdataclass
 import dns.rdatatype
 import dns.resolver
 
-from .dnssec import EDNS_PAYLOAD, METHODS, _IterativeLookup
+from .dnssec import EDNS_PAYLOAD, METHODS, NotDelegatedError, _IterativeLookup
 from .dnssec import parent_ds as parent_ds_lookup
 from .idna import idna_decode
 from .record.dnskey import DnskeyValue, parse_ds
@@ -35,7 +35,20 @@ SIGNATURE_EXPIRY_WARNING = 3 * 24 * 60 * 60
 STATUSES = ('problem', 'warning', 'skipped', 'info', 'ok')
 
 # Each verdict's status.
-VERDICTS = ('broken', 'unverified', 'secure', 'pending', 'insecure')
+VERDICTS = (
+    'broken',
+    'unverified',
+    'undelegated',
+    'secure',
+    'pending',
+    'insecure',
+)
+
+# Why the nameserver checks don't run for a zone that isn't delegated.
+_UNDELEGATED_REASON = (
+    'The zone isn\'t delegated, so there are no nameservers to check from '
+    'the parent\'s side. Run --verify again once it is.'
+)
 
 # What to try when nameservers can't be asked directly.
 _DIRECT_HINT = (
@@ -301,6 +314,11 @@ def observe(zone_name, method='resolver'):
                servers serve the zone as well and answered from its apex.
              - **delegation_error**: Why the delegation couldn't be found, a
                str, otherwise None.
+             - **not_delegated**: None, unless the parent's authoritative
+               servers answered that the zone isn't delegated, then a dict
+               with **parent**, the name of the zone whose servers answered,
+               and **exists**, False when they said the name doesn't exist
+               at all.
              - **nameserver_errors**: Nameserver name to why its addresses
                couldn't be found.
              - **servers**: One dict per nameserver address asked, with
@@ -319,6 +337,7 @@ def observe(zone_name, method='resolver'):
     observed = {
         'delegation': None,
         'delegation_error': None,
+        'not_delegated': None,
         'nameserver_errors': {},
         'servers': [],
     }
@@ -328,6 +347,16 @@ def observe(zone_name, method='resolver'):
             start = _resolver_parent_servers(name)
         lookup = _IterativeLookup(decoded_zone_name, context='verify')
         parent, ns_names, glue, shared = lookup.delegation(name, start=start)
+    except NotDelegatedError as e:
+        observed['delegation_error'] = str(e)
+        observed['not_delegated'] = {
+            'parent': e.parent.to_text(),
+            'exists': e.exists,
+        }
+        log.info(
+            'verify: zone=%s, not delegated: %s', decoded_zone_name, str(e)
+        )
+        return observed
     except dns.exception.DNSException as e:
         observed['delegation_error'] = _error(e)
         log.info(
@@ -522,6 +551,13 @@ def _check_parent_ds(zone, parent_ds_error, method):
             f'The parent has {_count(zone.parent_ds, "[[ds]]", "[[dss]]")} '
             f'for the zone, found with {where}',
         )
+    if zone.observed['not_delegated']:
+        return _check(
+            'parent-ds',
+            'ok',
+            'The parent has no [[ds]] for the zone, as expected while it '
+            'isn\'t delegated',
+        )
     if zone.signed or zone.signing:
         return _check(
             'parent-ds',
@@ -708,9 +744,59 @@ def _check_parent_ds_key_state(matched):
     )
 
 
+def _check_undelegated(zone):
+    not_delegated = zone.observed['not_delegated']
+    parent = not_delegated['parent']
+    zone_name = zone.zone_name
+    label = dns.name.from_text(zone_name).relativize(dns.name.from_text(parent))
+    if not_delegated['exists']:
+        found = (
+            f'The nameservers for {parent} answer for {zone_name} themselves '
+            f'and have no NS records for it'
+        )
+    else:
+        found = (
+            f'The nameservers for {parent} say {zone_name} doesn\'t exist, '
+            'there are no NS records for it'
+        )
+    octodns = (
+        f'If {parent} is managed with octoDNS, they go in its zone config as '
+        f'an NS record named {label}'
+    )
+    if zone.has_ds:
+        return _check(
+            'delegation',
+            'warning',
+            'The parent has a [[ds]] for the zone but doesn\'t delegate it',
+            f'{found}, so resolvers never reach the zone\'s nameservers and '
+            f'answer from {parent} instead. A DS record only means something '
+            'alongside a [[delegation]], so this one has no effect yet. Next '
+            f'step: add NS records for {zone_name} to {parent}, pointing at '
+            f'the signing provider\'s nameservers. {octodns}, next to the DS '
+            'record. If the zone isn\'t meant to be delegated, remove the DS '
+            'record instead.',
+        )
+    return _check(
+        'delegation',
+        'info',
+        'The zone isn\'t delegated from its parent',
+        f'{found}, so resolvers don\'t use the zone or its nameservers yet. '
+        f'Next step: add NS records for {zone_name} to {parent}, pointing at '
+        f'the provider\'s nameservers. {octodns}. Publish a DS record only '
+        'once the [[delegation]] is in place and --verify shows the zone '
+        'served signed.',
+    )
+
+
+def _undelegated_skip(id, summary):
+    return _check(id, 'skipped', summary, _UNDELEGATED_REASON)
+
+
 def _check_delegation(zone):
     observed = zone.observed
     delegation = observed['delegation']
+    if observed['not_delegated']:
+        return _check_undelegated(zone)
     if delegation is None:
         return _check(
             'delegation',
@@ -783,6 +869,10 @@ def _check_delegation(zone):
 
 def _check_nameservers_answer(zone):
     observed = zone.observed
+    if observed['not_delegated']:
+        return _undelegated_skip(
+            'nameservers-answer', 'The zone\'s nameservers weren\'t checked'
+        )
     if observed['delegation'] is None:
         return None
     servers = observed['servers']
@@ -853,6 +943,11 @@ def _check_nameservers_answer(zone):
 
 
 def _check_nameservers_signed(zone):
+    if zone.observed['not_delegated']:
+        return _undelegated_skip(
+            'nameservers-signed',
+            'Whether the nameservers serve the zone signed wasn\'t checked',
+        )
     if not zone.answered:
         return None
     unsigned = [
@@ -1049,6 +1144,12 @@ def _ds_matches(zone, server):
 
 
 def _check_chain(zone):
+    if zone.has_ds and zone.observed['not_delegated']:
+        return _undelegated_skip(
+            'chain',
+            'The parent\'s [[dss]] weren\'t checked against the keys the '
+            'nameservers serve',
+        )
     if not zone.has_ds or not zone.signed:
         return None
     broken = []
@@ -1379,6 +1480,20 @@ def _check_config(zone, enabled):
 
 def _verdict(zone, checks):
     by_id = {check['id']: check for check in checks}
+    if zone.observed['not_delegated']:
+        summary = (
+            'Not delegated: the parent zone has no NS records for the zone, '
+            'so resolvers don\'t use it.'
+        )
+        if zone.has_ds:
+            summary += (
+                ' The [[ds]] at the parent has no effect until it\'s '
+                'delegated.'
+            )
+        summary += ' Next step: add the NS records at the parent.'
+        if any(check['status'] == 'problem' for check in checks):
+            summary += ' Fix the problems below first.'
+        return 'undelegated', summary
     for check in checks:
         if check['status'] == 'problem':
             return 'broken', f'Broken: {check["summary"]}.'
@@ -1434,6 +1549,11 @@ def evaluate(
     '''
     if now is None:
         now = time()
+    not_delegated = observed['not_delegated']
+    if parent_ds is None and not_delegated and not not_delegated['exists']:
+        # the parent's servers said the name doesn't exist, so there's no DS
+        # for it there either, whatever made the DS lookup fail
+        parent_ds = []
     if parent_ds is not None:
         parent_ds = [parse_ds(ds, strict=False) for ds in parent_ds]
     zone = _Zone(zone_name, observed, keys, parent_ds, signing)
@@ -1520,8 +1640,8 @@ def verify_zone(
              line, and **detail**, what it means and what to do, None for
              most that passed. Checks are ordered most severe first. The
              verdict is a dict with **status**, one of ``broken``,
-             ``unverified``, ``secure``, ``pending`` or ``insecure``, and
-             **summary**. See the DNSSEC docs for every check.
+             ``unverified``, ``undelegated``, ``secure``, ``pending`` or
+             ``insecure``, and **summary**. See the DNSSEC docs for every check.
     :rtype: tuple(list[dict], dict)
 
     :raises ValueError: When ``method`` isn't a known lookup method.

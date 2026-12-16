@@ -64,6 +64,21 @@ class DsLookupError(dns.exception.DNSException):
     msg = 'The DS lookup answer can\'t be trusted'
 
 
+class NotDelegatedError(DsLookupError):
+    '''
+    The authoritative servers for the zone that would be a name's parent
+    answered that the name isn't delegated: there are no NS records for it
+    there, or it doesn't exist at all.
+    '''
+
+    def __init__(self, message, parent, exists):
+        super().__init__(message)
+        #: The zone whose servers answered, a :class:`dns.name.Name`.
+        self.parent = parent
+        #: False when they said the name doesn't exist (NXDOMAIN).
+        self.exists = exists
+
+
 def _not_from_parent(name, response):
     '''
     Explain why a response without DS records can't be trusted to have come
@@ -359,6 +374,8 @@ class _IterativeLookup(object):
         :rtype: tuple(dns.name.Name, list[dns.name.Name],
                 dict[dns.name.Name, list[str]], bool)
 
+        :raises NotDelegatedError: When the authoritative servers say
+                 ``name`` isn't delegated.
         :raises dns.exception.DNSException: When no delegation can be found.
         '''
         zone, response, ns_names = self._walk(
@@ -377,18 +394,22 @@ class _IterativeLookup(object):
                     )
             return zone, ns_names, glue, False
         if response.rcode() == dns.rcode.NXDOMAIN:
-            raise DsLookupError(
+            raise NotDelegatedError(
                 f'the authoritative servers for {zone} say {name} doesn\'t '
-                'exist, it isn\'t delegated in public DNS'
+                'exist, it isn\'t delegated in public DNS',
+                zone,
+                False,
             )
         rrset = response.get_rrset(
             response.answer, name, dns.rdataclass.IN, dns.rdatatype.NS
         )
         if not rrset:
-            raise DsLookupError(
+            raise NotDelegatedError(
                 f'the authoritative servers for {zone} have no delegation '
                 f'for {name}, it\'s a name inside {zone} rather than a zone '
-                'of its own'
+                'of its own',
+                zone,
+                True,
             )
         # the parent's servers serve the zone too and answered from its apex
         return zone, sorted(rdata.target for rdata in rrset), {}, True
