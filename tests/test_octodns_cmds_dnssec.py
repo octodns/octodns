@@ -428,21 +428,53 @@ Publish a DS record at the parent only when its target is signing the zone, its 
             to_text(details, False),
         )
 
-    def _main(self, *args):
+    def _main(self, *args, resolve=None):
         out = StringIO()
+        if resolve is None:
+            resolve = _resolve([SHA256])
         with (
             patch(
                 'sys.argv', ['octodns-dnssec', '--config-file', CONFIG, *args]
             ),
             patch('sys.stdout', out),
             patch('octodns.cmds.dnssec.stdout', out),
-            patch('dns.resolver.resolve', side_effect=_resolve([SHA256])),
+            patch('dns.resolver.resolve', side_effect=resolve),
         ):
             try:
                 main()
             except SystemExit as e:
                 return e.code, out.getvalue()
         return 0, out.getvalue()
+
+    def test_main_child_side_answer(self):
+        # split DNS, a server authoritative for the zone answers the DS query
+        # from the child side, no DS and the zone's own SOA
+        def resolve(zone_name, _type):
+            raise ds_no_answer(zone_name, soa_owner=zone_name)
+
+        why = (
+            'the answer with no DS records came from the child side of the '
+            'delegation, its authority section has the SOA of signed.tests. '
+            "rather than the parent's"
+        )
+        code, out = self._main(
+            '--check-parent', 'signed.tests.', resolve=resolve
+        )
+        self.assertEqual(1, code)
+        self.assertIn(f'  Parent DS lookup failed: {why}', out)
+        self.assertNotIn('Parent DS lookup found', out)
+
+        code, out = self._main(
+            '--check-parent',
+            '--output-format',
+            'json',
+            'signed.tests.',
+            resolve=resolve,
+        )
+        self.assertEqual(1, code)
+        zone = loads(out)['signed.tests.']
+        self.assertIn(why, zone['parent_ds_error'])
+        self.assertIsNone(zone['parent_ds'])
 
     def test_main_exit_status(self):
         # a lookup that worked

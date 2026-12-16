@@ -1881,8 +1881,10 @@ class Manager(object):
           type it has no DS for, and all of them when a target has an
           ``error``, since its keys aren't known. None when ``parent_ds`` is.
 
-        The lookup is one resolver's view of the parent and may come from its
-        cache, see :meth:`_dnssec_parent_ds`.
+        The lookup, :func:`octodns.dnssec.parent_ds`, is one resolver's view
+        of the parent and may come from its cache. A "no DS" answer from the
+        child side of the delegation, e.g. a server authoritative for the zone
+        with split DNS, is a failed lookup, reported in ``parent_ds_error``.
 
         Errors from a target's state or keys, e.g. an invalid state or keys
         or a provider API error, don't raise, they're reported in the

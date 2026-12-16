@@ -4293,6 +4293,39 @@ zones:
         )
 
     @patch('dns.resolver.resolve')
+    def test_dnssec_details_check_parent_child_side(self, resolve_mock):
+        manager = Manager(get_config_filename('dnssec-details.yaml'))
+
+        def resolve(zone_name, _type):
+            if zone_name == 'signed.tests.':
+                # split DNS, the zone's own SOA, from the child side
+                raise ds_no_answer(zone_name, soa_owner=zone_name)
+            raise ds_no_answer(zone_name)
+
+        resolve_mock.side_effect = resolve
+        details = manager.dnssec_details(check_parent=True)
+
+        # reported as a failed lookup, not raised
+        signed = details['signed.tests.']
+        self.assertIsNone(signed['parent_ds'])
+        self.assertTrue(
+            signed['parent_ds_error'].startswith(
+                'the answer with no DS records came from the child side of '
+                'the delegation'
+            ),
+            signed['parent_ds_error'],
+        )
+        self.assertIsNone(signed['parent_ds_unmatched'])
+        self.assertIsNone(signed['parent_ds_unverified'])
+        for key in signed['targets']['signer']['keys']:
+            self.assertIsNone(key['parent_ds'])
+
+        # the parent side's answer for the others is no DS
+        alias = details['signed-alias.tests.']
+        self.assertEqual([], alias['parent_ds'])
+        self.assertIsNone(alias['parent_ds_error'])
+
+    @patch('dns.resolver.resolve')
     def test_dnssec_details_check_parent_ds_only(self, resolve_mock):
         manager = Manager(get_config_filename('dnssec-details.yaml'))
         signer = manager.providers['signer']
