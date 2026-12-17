@@ -18,6 +18,8 @@ from .plan import Plan
 class DnssecOperation(str, Enum):
     '''
     A DNSSEC operation planned in ``plan.meta['dnssec']['operations']``.
+    Providers read them in ``_apply`` from :attr:`Plan.dnssec_meta
+    <octodns.provider.plan.Plan.dnssec_meta>`, see :meth:`_plan_dnssec_meta`.
 
     Chosen by :meth:`BaseProvider._dnssec_operations`. Members are ``str``
     subclasses that compare, hash, print and serialize as their plain string
@@ -581,7 +583,7 @@ class BaseProvider(BaseSource):
           :attr:`DnssecOperation.STOP_SIGNING <octodns.provider.base.DnssecOperation.STOP_SIGNING>` while ``parent_ds_seen`` is True.
           Signing stops in a later sync, once the provider no longer sees a
           DS for the zone at its parent. :attr:`DnssecOperation.WITHDRAW_DS <octodns.provider.base.DnssecOperation.WITHDRAW_DS>` is
-          still planned while it's True. ``--force-dnssec-disable`` doesn't
+          still planned while it's True. ``--dnssec-force-disable`` doesn't
           override this hold, the provider itself reports the DS.
 
         Providers may override this to plan their own sequence. A
@@ -652,13 +654,19 @@ class BaseProvider(BaseSource):
 
         DNSSEC signing state is a zone-level setting, not a record, so changes
         to it are reported through :meth:`_plan_meta` rather than as record
-        changes. Providers act on ``plan.meta['dnssec']['operations']``, in
-        order, in their :meth:`_apply`. Apply the record changes, and any
-        provider side effects that go with them such as notifying
-        secondaries, before the DNSSEC operations, since a failed operation
-        leaves the record changes applied. An operation the provider declines
-        at apply time may be skipped with a warning, the next sync plans it
-        again.
+        changes. In :meth:`_apply`, providers read the operations from
+        :attr:`Plan.dnssec_meta <octodns.provider.plan.Plan.dnssec_meta>`,
+        e.g. ``dnssec_meta = getattr(plan, 'dnssec_meta', None)``, and when it
+        isn't None act on ``dnssec_meta['dnssec']['operations']``, in order.
+        The ``getattr`` keeps the provider working on octoDNS releases without
+        the property, which never plan DNSSEC. ``dnssec_meta`` is None unless
+        the desired zone has a boolean ``dnssec.enabled`` and there are
+        operations, so the provider acts on exactly what the rest of core
+        sees. Apply the record changes, and any provider side effects that go
+        with them such as notifying secondaries, before the DNSSEC
+        operations, since a failed operation leaves the record changes
+        applied. An operation the provider declines at apply time may be
+        skipped with a warning, the next sync plans it again.
 
         :param desired: The desired zone state.
         :type desired: octodns.zone.Zone
