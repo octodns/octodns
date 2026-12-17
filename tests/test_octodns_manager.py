@@ -32,6 +32,9 @@ from octodns.manager import (
 )
 from octodns.merge import CaaMerger, TxtMerger
 from octodns.processor.base import BaseProcessor
+from octodns.processor.meta import MetaProcessor
+from octodns.processor.ownership import OwnershipProcessor
+from octodns.provider.plan import Plan
 from octodns.provider.yaml import YamlProvider
 from octodns.record import Create, Delete, Record, Update
 from octodns.record.exception import ValidationError as RecordValidationError
@@ -2464,6 +2467,178 @@ zones:
                     manager.validate_configs()
                 self.assertEqual(msg, str(ctx.exception))
 
+    def test_sync_dnssec(self):
+        manager = Manager(get_config_filename('zone-dnssec-sync.yaml'))
+        signer = manager.providers['signer']
+        self.assertEqual({}, signer.dnssec_state)
+
+        # dry-run plans the signing change as meta, without record changes
+        with self.assertLogs('Plan', level='INFO') as logs:
+            self.assertEqual(0, manager.sync())
+        self.assertEqual({}, signer.dnssec_state)
+        output = '\n'.join(logs.output)
+        self.assertIn('* dnssec.tests.', output)
+        self.assertIn("'operations': ['enable']", output)
+        self.assertIn(
+            'Creates=0, Updates=0, Deletes=0, Existing=0, Meta=True', output
+        )
+
+        plans, _ = manager._populate_and_plan(
+            'dnssec.tests.', [], [manager.providers['in']], [signer]
+        )
+        self.assertEqual(1, len(plans))
+        self.assertEqual([], plans[0][1].changes)
+        dnssec = plans[0][1].meta['dnssec']
+        self.assertTrue(dnssec['enabled'])
+        self.assertFalse(dnssec['state']['signing'])
+        self.assertEqual(['enable'], dnssec['operations'])
+
+        # applying signs the zone, no record changes to count
+        self.assertEqual(0, manager.sync(dry_run=False))
+        self.assertEqual(
+            {'dnssec.tests.': {'signing': True}}, signer.dnssec_state
+        )
+
+        # and now there's nothing left to do
+        with self.assertLogs('Plan', level='INFO') as logs:
+            manager.sync()
+        self.assertIn('No changes were planned', '\n'.join(logs.output))
+
+    def _dnssec_sync_with_processor(self, processor, existing_records):
+        manager = Manager(get_config_filename('zone-dnssec-sync.yaml'))
+        manager.processors[processor.id] = processor
+        manager.config['zones']['dnssec.tests.']['processors'] = [processor.id]
+        signer = manager.providers['signer']
+
+        # the target already has these records
+        def populate(zone, source=False, target=False, lenient=False):
+            for name, data in existing_records.items():
+                zone.add_record(
+                    Record.new(zone, name, data, lenient=True), lenient=True
+                )
+            return True
+
+        signer.populate = populate
+
+        manager.sync(dry_run=False)
+        return signer
+
+    def test_sync_dnssec_meta_processor(self):
+        # zone-level MetaProcessor at its defaults, the meta record is
+        # already there with the same keys so its update isn't meaningful,
+        # the signing change must still be applied
+        signer = self._dnssec_sync_with_processor(
+            MetaProcessor('meta'),
+            {'meta': {'type': 'TXT', 'ttl': 60, 'value': 'time=earlier'}},
+        )
+        self.assertEqual([('dnssec.tests.', 'enable')], signer.dnssec_applied)
+        self.assertEqual(
+            {'dnssec.tests.': {'signing': True}}, signer.dnssec_state
+        )
+
+    def test_sync_dnssec_ownership_processor(self):
+        # nothing but the signing change
+        signer = self._dnssec_sync_with_processor(
+            OwnershipProcessor('ownership'), {}
+        )
+        self.assertEqual([('dnssec.tests.', 'enable')], signer.dnssec_applied)
+
+        # an unowned record that'd be deleted is filtered out of the plan,
+        # the signing change must survive the rebuilt plan
+        signer = self._dnssec_sync_with_processor(
+            OwnershipProcessor('ownership'),
+            {'unowned': {'type': 'A', 'ttl': 30, 'value': '1.2.3.4'}},
+        )
+        self.assertEqual([('dnssec.tests.', 'enable')], signer.dnssec_applied)
+
+    def test_plan_keyer(self):
+        parent = Zone('unit.tests.', [])
+        ds = Record.new(
+            parent,
+            'sub',
+            {
+                'type': 'DS',
+                'ttl': 3600,
+                'value': {
+                    'key_tag': 60485,
+                    'algorithm': 13,
+                    'digest_type': 2,
+                    'digest': '2bb183af5f22588179a53b0a98631fad1a292118',
+                },
+            },
+        )
+        parent.add_record(ds)
+        parent_plan = Plan(parent, parent, [Create(ds)], True)
+
+        # a child that only starts signing, no record changes
+        child = Zone('sub.unit.tests.', [], dnssec={'enabled': True})
+        child_plan = Plan(
+            child, child, [], True, meta={'dnssec': {'operations': ['enable']}}
+        )
+
+        target = SimpleProvider()
+        plans = [(target, parent_plan), (target, child_plan)]
+        plans.sort(key=Manager._plan_keyer, reverse=True)
+        # child first so it's signing before the parent publishes its DS
+        self.assertEqual([child_plan, parent_plan], [p[1] for p in plans])
+        self.assertEqual(
+            len('sub.unit.tests.'), Manager._plan_keyer((target, child_plan))
+        )
+
+        # record plans key on their first change's zone, as before, whether
+        # or not they have a desired zone or meta
+        self.assertEqual(
+            len('unit.tests.'), Manager._plan_keyer((target, parent_plan))
+        )
+        self.assertEqual(
+            len('unit.tests.'),
+            Manager._plan_keyer((target, Plan(None, None, [Create(ds)], True))),
+        )
+        self.assertEqual(
+            len('unit.tests.'),
+            Manager._plan_keyer(
+                (
+                    target,
+                    Plan(
+                        child,
+                        child,
+                        [Create(ds)],
+                        True,
+                        meta={'dnssec': {'operations': ['enable']}},
+                    ),
+                )
+            ),
+        )
+
+        # plans without record changes or DNSSEC operations key 0, as
+        # before, including ones with only provider meta
+        self.assertEqual(
+            0, Manager._plan_keyer((target, Plan(None, None, [], True)))
+        )
+        self.assertEqual(
+            0,
+            Manager._plan_keyer(
+                (target, Plan(child, child, [], True, meta={'tier': 'gold'}))
+            ),
+        )
+        # a provider's own dnssec meta on a zone without the setting
+        unconfigured = Zone('sub.unit.tests.', [])
+        self.assertEqual(
+            0,
+            Manager._plan_keyer(
+                (
+                    target,
+                    Plan(
+                        unconfigured,
+                        unconfigured,
+                        [],
+                        True,
+                        meta={'dnssec': {'operations': ['enable']}},
+                    ),
+                )
+            ),
+        )
+
     def test_zone_ignore_subzone_adds(self):
         with TemporaryDirectory() as tmpdir:
             environ['YAML_TMP_DIR'] = tmpdir.dirname
@@ -2747,6 +2922,38 @@ zones:
             },
             got,
         )
+
+    def test_preprocess_zones_dynamic_sorted(self):
+        # these will be unused
+        environ['YAML_TMP_DIR'] = '/tmp'
+        environ['YAML_TMP_DIR2'] = '/tmp'
+        manager = Manager(get_config_filename('simple.yaml'))
+
+        mock_source = MagicMock()
+        mock_source.id = 'mm'
+        manager._get_sources = MagicMock()
+        manager._get_sources.return_value = [mock_source]
+
+        static = {'foo': 42}
+        config = {'bar': 43, 'glob': r'*'}
+        zones = {'static.com.': static, '*': config}
+        mock_source.list_zones.return_value = [
+            'c.com.',
+            'a.com.',
+            'static.com.',
+            'bb.com.',
+            'b.com.',
+            'aa.com.',
+        ]
+        got = manager._preprocess_zones(zones, sources=[])
+        # static zones stay first, dynamic matches are inserted in sorted
+        # order whatever order the source lists them in
+        self.assertEqual(
+            ['static.com.', 'a.com.', 'aa.com.', 'b.com.', 'bb.com.', 'c.com.'],
+            list(got.keys()),
+        )
+        self.assertEqual(static, got['static.com.'])
+        self.assertEqual(config, got['a.com.'])
 
     def test_preprocess_zones_regex(self):
         # these will be unused
