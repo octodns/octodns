@@ -210,3 +210,10 @@ class TestCaaZoneValidator(TestCase):
             Zone.enable_zone_validators({'best-practice'})
             active_ids = [v.id for v in Zone.validators.registered()]
             self.assertIn('caa-best-practices', active_ids)
+
+
+class TestRequiresCompleteZoneCaaZoneValidator(TestCase):
+    def test_requires_complete_zone(self):
+        # also checks the tags of CAA records that are present, so it must
+        # keep running on partially populated zones
+        self.assertFalse(CaaZoneValidator.requires_complete_zone)
