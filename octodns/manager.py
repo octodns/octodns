@@ -273,7 +273,7 @@ class Manager(object):
             raise ManagerException(
                 'Invalid manager dnssec config, strict must be a boolean'
             )
-        self.log.info('_config_dnssec: strict=%s', strict)
+        self.log.debug('_config_dnssec: strict=%s', strict)
         return strict
 
     def _config_auto_arpa(self, manager_config, auto_arpa=False):
@@ -1008,15 +1008,15 @@ class Manager(object):
         force_dnssec_disable=False,
     ):
         self.log.info(
-            'sync: eligible_zones=%s, eligible_targets=%s, dry_run=%s, force=%s, plan_output_fh=%s, checksum=%s, force_dnssec_disable=%s',
+            'sync: eligible_zones=%s, eligible_targets=%s, dry_run=%s, force=%s, plan_output_fh=%s, checksum=%s',
             eligible_zones,
             eligible_targets,
             dry_run,
             force,
             getattr(plan_output_fh, 'name', plan_output_fh.__class__.__name__),
             checksum,
-            force_dnssec_disable,
         )
+        self.log.debug('sync: force_dnssec_disable=%s', force_dnssec_disable)
 
         zones = self.config['zones']
 
