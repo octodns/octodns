@@ -1,0 +1,21 @@
+manager:
+  validators:
+    enabled:
+    - best-practice
+providers:
+  in:
+    class: octodns.provider.yaml.YamlProvider
+    directory: tests/config/sub-zone-delegation-partial
+  simple:
+    class: helpers.SimpleProvider
+zones:
+  unit.tests.:
+    sources:
+    - simple
+    targets:
+    - dump
+  sub.unit.tests.:
+    sources:
+    - in
+    targets:
+    - dump
