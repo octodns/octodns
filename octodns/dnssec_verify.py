@@ -1076,7 +1076,8 @@ def _check_dnskey_provider(zone):
                 ):
                     reported.add(value.to_rdata_text())
                     found = True
-        if not found and key['state'] != 'unpublished':
+        # a retired key may or may not still be in the DNSKEY RRset
+        if not found and key['state'] not in ('retired', 'unpublished'):
             missing.append(key['key_tag'])
     extra = sorted(
         value.key_tag for text, value in served.items() if text not in reported

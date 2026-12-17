@@ -850,13 +850,15 @@ class TestEvaluateProviderKeys(TestCase):
             ),
             check['detail'],
         )
-        # unless it's unpublished
-        checks, _, _ = run(
-            observed(server(dnskeys=(KSK_TEXT,))),
-            parent_ds=[KSK_DS],
-            keys=keys(zsk_state='unpublished'),
-        )
-        self.assertEqual('ok', checks['dnskey-provider']['status'])
+        # unless it's unpublished, or retired, which may or may not still
+        # be in the DNSKEY RRset
+        for state in ('unpublished', 'retired'):
+            checks, _, _ = run(
+                observed(server(dnskeys=(KSK_TEXT,))),
+                parent_ds=[KSK_DS],
+                keys=keys(zsk_state=state),
+            )
+            self.assertEqual('ok', checks['dnskey-provider']['status'], state)
 
         # served but not reported
         checks, _, _ = run(parent_ds=[KSK_DS], keys=[key(KSK, 'ksk')])

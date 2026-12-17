@@ -1025,7 +1025,7 @@ The checks, by their ``id`` in the JSON output:
 
 ``dnskey-provider``
   The served keys against the keys the provider reports. ``warning`` when the
-  provider reports a key, other than an ``unpublished`` one, that isn't
+  provider reports a key, other than a ``retired`` or ``unpublished`` one, that isn't
   served, or a key is served that the provider doesn't report: a rollover in
   progress, another signer, or the provider's API lagging behind.
   ``skipped`` without the provider's keys.
