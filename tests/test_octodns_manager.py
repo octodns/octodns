@@ -2608,7 +2608,7 @@ zones:
                 'before signing stops',
                 msg,
             )
-            self.assertIn('--force-dnssec-disable', msg)
+            self.assertIn('--dnssec-force-disable', msg)
             self.assertIn('force_dnssec_disable=True', msg)
             # it's an UnsafePlan like the other safety checks
             self.assertIsInstance(ctx.exception, UnsafePlan)
@@ -2689,7 +2689,7 @@ zones:
                 msg,
             )
             self.assertIn(text, msg)
-            self.assertIn('--force-dnssec-disable', msg)
+            self.assertIn('--dnssec-force-disable', msg)
             resolve_mock.assert_called_once_with('disable.tests.', 'DS')
             self.assertEqual(
                 {'disable.tests.': {'signing': True}}, signer.dnssec_state
@@ -2840,7 +2840,7 @@ zones:
                 ),
                 msg,
             )
-            self.assertIn('--force-dnssec-disable', msg)
+            self.assertIn('--dnssec-force-disable', msg)
             # refused before the lookup and before anything was applied
             resolve_mock.assert_not_called()
             apply_mock.assert_not_called()
@@ -2940,7 +2940,7 @@ zones:
         )
         self.assertTrue(
             msg.endswith(
-                'Pass --force-dnssec-disable (force_dnssec_disable=True) to '
+                'Pass --dnssec-force-disable (force_dnssec_disable=True) to '
                 'skip these checks'
             ),
             msg,
@@ -3043,7 +3043,7 @@ zones:
             )
             self.assertTrue(
                 msg.endswith(
-                    'Pass --force-dnssec-disable (force_dnssec_disable=True) '
+                    'Pass --dnssec-force-disable (force_dnssec_disable=True) '
                     'to skip these checks'
                 ),
                 msg,
