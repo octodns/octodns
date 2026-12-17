@@ -722,6 +722,15 @@ class TestManager(TestCase):
             self.assertIn('sub-zone-delegation', Zone.validators.active)
             manager.validate_configs()
 
+    def test_validate_configs_complete_zone_validators(self):
+        # the NS record is in YAML but its in-zone glue would come from the
+        # non-YAML source, which isn't populated by validate_configs, so
+        # glue-for-in-zone-ns must be skipped rather than report it missing
+        with zone_validators_snapshot():
+            manager = Manager(get_config_filename('complete-zone-partial.yaml'))
+            self.assertIn('glue-for-in-zone-ns', Zone.validators.active)
+            manager.validate_configs()
+
     def test_zone_validators_lifecycle_lenient_in_validate_configs(self):
         with zone_validators_snapshot():
             from octodns.zone.validator import ValidationReason

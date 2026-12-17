@@ -380,3 +380,8 @@ class TestSubZoneDelegationZoneValidator(TestCase):
         Zone.enable_zone_validators({'best-practice'})
         active_ids = [v.id for v in Zone.validators.registered()]
         self.assertIn('sub-zone-delegation', active_ids)
+
+
+class TestRequiresCompleteZoneGlueForInZoneNsZoneValidator(TestCase):
+    def test_requires_complete_zone(self):
+        self.assertTrue(GlueForInZoneNsZoneValidator.requires_complete_zone)

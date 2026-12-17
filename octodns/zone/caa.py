@@ -55,7 +55,13 @@ class CaaZoneValidator(ZoneValidator):
 
     - https://datatracker.ietf.org/doc/html/rfc8659
     - https://datatracker.ietf.org/doc/html/rfc9495
+
+    Because it reports missing records it requires a complete zone and is
+    skipped when the zone is only partially populated, e.g. by
+    ``octodns-validate`` for zones with non-YAML sources.
     """
+
+    requires_complete_zone = True
 
     def __init__(self, id, presence='optional', sets=None):
         super().__init__(id, sets=sets)

@@ -1283,3 +1283,15 @@ class TestMxTargetResolvableInZoneZoneValidator(TestCase):
         self.assertEqual(2, len(reasons))
         records_found = {r for reason in reasons for r in reason.records}
         self.assertEqual({mx}, records_found)
+
+
+class TestRequiresCompleteZoneMailZoneValidator(TestCase):
+    def test_requires_complete_zone(self):
+        self.assertTrue(MailZoneValidator.requires_complete_zone)
+
+
+class TestRequiresCompleteZoneMxTargetResolvableInZoneZoneValidator(TestCase):
+    def test_requires_complete_zone(self):
+        self.assertTrue(
+            MxTargetResolvableInZoneZoneValidator.requires_complete_zone
+        )
