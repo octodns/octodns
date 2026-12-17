@@ -149,10 +149,16 @@ class DsAtDelegationZoneValidator(ZoneValidator):
     zone belongs in that zone's parent, and a DS at a name with no NS record
     does not refer to any child zone.
 
+    Because it reports a missing NS record it requires a complete zone and is
+    skipped when the zone is only partially populated, e.g. by
+    ``octodns-validate`` for zones with non-YAML sources.
+
     References:
       - https://datatracker.ietf.org/doc/html/rfc4034#section-5
       - https://datatracker.ietf.org/doc/html/rfc4035#section-2.4
     '''
+
+    requires_complete_zone = True
 
     def validate(self, zone):
         reasons = []

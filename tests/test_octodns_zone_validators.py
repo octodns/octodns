@@ -3,6 +3,7 @@
 #
 
 from unittest import TestCase
+from unittest.mock import patch
 
 from octodns.record import Record
 from octodns.zone import Zone
@@ -197,3 +198,39 @@ class TestZoneValidatorBase(TestCase):
         zone.disabled_zone_validators = frozenset({'_test-bridge-zone'})
         reasons = registry.process_zone(zone)
         self.assertEqual(['bridge'], [str(r) for r in reasons])
+
+
+class TestRequiresCompleteZone(TestCase):
+    class _Always(ZoneValidator):
+        def validate(self, zone):
+            return [ValidationReason('absent', [], validator_id=self.id)]
+
+    class _Complete(_Always):
+        requires_complete_zone = True
+
+    def test_partial(self):
+        self.assertFalse(ZoneValidator.requires_complete_zone)
+
+        registry = ZoneValidatorRegistry()
+        registry.register(self._Always('always', sets={'x'}))
+        registry.register(self._Complete('complete', sets={'x'}))
+        registry.enable_sets({'x'})
+        zone = _make_zone()
+
+        reasons = registry.process_zone(zone)
+        self.assertEqual(
+            {'always', 'complete'}, {r.validator_id for r in reasons}
+        )
+
+        with self.assertLogs('Zone', level='DEBUG') as logs:
+            reasons = registry.process_zone(zone, partial=True)
+        self.assertEqual(['always'], [r.validator_id for r in reasons])
+        self.assertTrue(any('skipping "complete"' in m for m in logs.output))
+
+    def test_zone_validate_partial(self):
+        zone = _make_zone()
+        with patch.object(
+            Zone.validators, 'process_zone', return_value=[]
+        ) as pz:
+            zone.validate(partial=True)
+            pz.assert_called_once_with(zone, partial=True)

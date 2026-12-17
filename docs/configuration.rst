@@ -337,7 +337,8 @@ Validators active in ``strict`` only (stricter replacements):
 |                            | one, other than NS/DS); glue A/AAAA is exempt         |
 +----------------------------+-------------------------------------------------------+
 | ``ds-at-delegation``       | DS records only at delegation points (non-apex name   |
-|                            | with an NS record)                                    |
+|                            | with an NS record); skipped by ``octodns-validate``   |
+|                            | for zones with non-YAML sources                       |
 +----------------------------+-------------------------------------------------------+
 | ``target-value-not-ip``    | CNAME/ALIAS/DNAME/PTR target must not be an IP        |
 +----------------------------+-------------------------------------------------------+
@@ -448,6 +449,12 @@ validators: a validator with ``sets=None`` (the default) is always active; one
 with an explicit ``sets`` value is activated when any of its sets appears in
 ``manager.enabled``. ``manager.validators`` can still be used to activate a
 validator for additional record types beyond those listed under ``types``.
+
+A custom zone validator that reports records that are *absent* (for example a
+missing NS delegation) should set the class attribute
+``requires_complete_zone = True``. Such validators are skipped when a zone is
+only partially populated, which is the case in ``octodns-validate`` for zones
+with any source other than ``YamlProvider``.
 
 Overriding a built-in validator's parameters
 .............................................
