@@ -67,7 +67,7 @@ class ZoneValidatorRegistry:
     def available_validators(self):
         return list(self.available.values())
 
-    def process_zone(self, zone):
+    def process_zone(self, zone, partial=False):
         if not self.configured:
             self.log.warning(
                 'process_zone: no zone validators configured, automatically enabling legacy set'
@@ -78,6 +78,13 @@ class ZoneValidatorRegistry:
         reasons = []
         for validator in self.active.values():
             if validator.id in disabled and not validator.id.startswith('_'):
+                continue
+            if partial and validator.requires_complete_zone:
+                self.log.debug(
+                    'process_zone: skipping "%s", zone %s is only partially populated',
+                    validator.id,
+                    zone.decoded_name,
+                )
                 continue
             reasons.extend(validator.validate(zone))
 
@@ -107,7 +114,15 @@ class ZoneValidator:
     that built-in in the registry — e.g. defining a ``validators:`` entry
     named after a built-in mail zone validator swaps it out for a custom
     instance with different parameters (such as enforcing mail/no-mail).
+
+    Validators that report records that are *absent* (e.g. a missing NS
+    delegation) may set the class attribute ``requires_complete_zone = True``.
+    They are skipped when a zone is only partially populated, as happens in
+    ``octodns-validate`` for zones with sources other than ``YamlProvider``,
+    since the missing record may simply not have been loaded yet.
     '''
+
+    requires_complete_zone = False
 
     def __init__(self, id, sets=None):
         '''
