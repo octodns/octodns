@@ -401,3 +401,12 @@ class TestCnameTargetResolvableInZoneZoneValidator(TestCase):
         self.assertEqual(2, len(reasons))
         records_found = {r for reason in reasons for r in reason.records}
         self.assertEqual({cname_bad, alias_bad}, records_found)
+
+
+class TestRequiresCompleteZoneCnameTargetResolvableInZoneZoneValidator(
+    TestCase
+):
+    def test_requires_complete_zone(self):
+        self.assertTrue(
+            CnameTargetResolvableInZoneZoneValidator.requires_complete_zone
+        )
