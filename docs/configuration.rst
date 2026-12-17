@@ -333,6 +333,12 @@ Validators active in ``strict`` only (stricter replacements):
 +----------------------------+-------------------------------------------------------+
 | ``glue-for-in-zone-ns``    | In-zone NS targets must have A/AAAA glue records      |
 +----------------------------+-------------------------------------------------------+
+| ``ns-delegation-occlusion``| Records must not exist below an NS delegation (or at  |
+|                            | one, other than NS/DS); glue A/AAAA is exempt         |
++----------------------------+-------------------------------------------------------+
+| ``ds-at-delegation``       | DS records only at delegation points (non-apex name   |
+|                            | with an NS record)                                    |
++----------------------------+-------------------------------------------------------+
 | ``target-value-not-ip``    | CNAME/ALIAS/DNAME/PTR target must not be an IP        |
 +----------------------------+-------------------------------------------------------+
 | ``targets-value-not-ip``   | NS targets must not be an IP                          |
