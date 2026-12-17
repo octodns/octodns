@@ -21,6 +21,7 @@ from helpers import (
     FakeAuthoritativeServers,
     dns_referral,
     fake_resolve,
+    needs_cryptography,
     rrset,
     zone_server_replies,
 )
@@ -166,6 +167,7 @@ class TestGloss(TestCase):
 
 
 class TestEvaluateSecure(TestCase):
+    @needs_cryptography
     def test_secure_without_provider_keys(self):
         # a provider that signs but doesn't expose its keys, e.g. DNSimple,
         # the comparisons with them are skipped and the DNS side decides
@@ -222,6 +224,7 @@ class TestEvaluateSecure(TestCase):
             checks['chain']['detail'],
         )
 
+    @needs_cryptography
     def test_secure(self):
         checks, verdict, ordered = run(
             parent_ds=[KSK_DS], keys=keys(), signing=True
@@ -313,11 +316,13 @@ class TestEvaluateSecure(TestCase):
             checks['dnskey-provider']['detail'],
         )
 
+    @needs_cryptography
     def test_text_parent_ds(self):
         # parent DS as RDATA text
         checks, verdict, _ = run(parent_ds=[KSK_DS.to_rdata_text()])
         self.assertEqual('secure', verdict['status'])
 
+    @needs_cryptography
     def test_ordering(self):
         # most severe first, then the rest in check order
         _, _, ordered = run(
@@ -363,6 +368,7 @@ class TestEvaluateParentDs(TestCase):
             for id in ('chain', 'parent-ds-keys', 'parent-ds-digest'):
                 self.assertNotIn(id, checks)
 
+    @needs_cryptography
     def test_no_ds(self):
         # signed, no DS yet
         checks, verdict, _ = run(parent_ds=[])
@@ -914,6 +920,7 @@ class TestEvaluateNameservers(TestCase):
             check['detail'],
         )
 
+    @needs_cryptography
     def test_invalid_served_key(self):
         # a DNSKEY with a protocol other than 3 is ignored
         obs = observed(server(dnskeys=(KSK_TEXT, ZSK_TEXT, '256 4 13 AQID')))
@@ -1045,6 +1052,7 @@ class TestEvaluateProviderKeys(TestCase):
 
 
 class TestEvaluateChain(TestCase):
+    @needs_cryptography
     def test_broken(self):
         # none of the DS match on any nameserver
         checks, verdict, _ = run(parent_ds=[OTHER_DS])
@@ -1070,6 +1078,7 @@ class TestEvaluateChain(TestCase):
             check['detail'],
         )
 
+    @needs_cryptography
     def test_stale(self):
         checks, verdict, _ = run(parent_ds=[KSK_DS, OTHER_DS])
         check = checks['chain']
@@ -1087,6 +1096,7 @@ class TestEvaluateChain(TestCase):
             check['detail'],
         )
 
+    @needs_cryptography
     def test_flags(self):
         # a DS for the ZSK, which doesn't have the SEP flag, still anchors the
         # chain, with a caveat
@@ -1122,6 +1132,7 @@ class TestEvaluateChain(TestCase):
 
 
 class TestEvaluateSignatures(TestCase):
+    @needs_cryptography
     def test_dnskey_signature(self):
         # the DNSKEY set is only signed by the ZSK, the DS is for the KSK
         obs = observed(server(dnskey_rrsigs=(DNSKEY_RRSIG_ZSK,)))
@@ -1241,6 +1252,7 @@ class TestEvaluateSignatures(TestCase):
         self.assertEqual('skipped', checks['dnskey-signature']['status'])
         self.assertEqual('skipped', checks['soa-signature']['status'])
 
+    @needs_cryptography
     def test_validity(self):
         # expired, with and without a DS
         for parent_ds, status, consequence in (
@@ -1446,6 +1458,7 @@ class TestObserve(TestCase):
                 obs = observe(ZONE, method)
         return obs, servers, resolve_mock, logs.output
 
+    @needs_cryptography
     def test_authoritative(self):
         replies = {
             **delegation_replies(),
@@ -1827,6 +1840,7 @@ class TestVerifyZone(TestCase):
                 )
         return {c['id']: c for c in checks}, verdict, logs.output
 
+    @needs_cryptography
     def test_looks_up_parent_ds(self):
         checks, verdict, logs = self.verify(
             {'aa': True, 'answer': [rrset(ZONE, 'DS', KSK_DS.to_rdata_text())]}
@@ -1864,6 +1878,7 @@ class TestVerifyZone(TestCase):
             self.assertEqual('unverified', verdict['status'])
         lookup.assert_not_called()
 
+    @needs_cryptography
     def test_now(self):
         # by default it's the current time
         with patch('octodns.dnssec_verify.time', return_value=NOW):
@@ -2010,6 +2025,7 @@ class TestEvaluateInProgress(TestCase):
             checks['parent-ds-digest']['detail'],
         )
 
+    @needs_cryptography
     def test_disabling(self):
         stopping = (
             'dnssec.enabled is false, so signing is being turned off: the next '

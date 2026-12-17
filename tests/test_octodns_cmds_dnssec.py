@@ -23,6 +23,7 @@ from helpers import (
     dns_referral,
     ds_no_answer,
     fake_resolve,
+    needs_cryptography,
     zone_server_replies,
 )
 
@@ -1470,6 +1471,7 @@ class TestCmdDnssecVerify(TestCase):
         ):
             return manager.dnssec_details(['signed.tests.'], verify=True)
 
+    @needs_cryptography
     def test_to_text(self):
         # the whole report for a healthy zone, one signed without a DS yet
         # and a broken one, these are the samples in docs/dnssec.rst

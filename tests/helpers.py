@@ -3,9 +3,11 @@
 #
 
 from contextlib import contextmanager
+from importlib.util import find_spec
 from logging import getLogger
 from shutil import rmtree
 from tempfile import mkdtemp
+from unittest import skipUnless
 from unittest.mock import patch
 
 import dns.exception
@@ -534,3 +536,13 @@ class DummySecrets(BaseSecrets):
 
     def fetch(self, name, source):
         return f'{self.prefix}{name}'
+
+
+# Checking signatures needs the optional cryptography package, see
+# dnspython[dnssec]. It isn't in the test extra, so the tests that need real
+# signature validation are skipped without it. Looking for it doesn't import
+# it.
+needs_cryptography = skipUnless(
+    find_spec('cryptography') is not None,
+    'needs the optional cryptography package',
+)
