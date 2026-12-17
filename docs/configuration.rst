@@ -347,6 +347,20 @@ Validators active in ``strict`` only (stricter replacements):
 | ``spf-record-type``        | SPF record type is deprecated in favor of TXT         |
 +----------------------------+-------------------------------------------------------+
 
+Alias zones copy record values unchanged, so in-bailiwick glue in the source
+zone (``ns1.sub.unit.tests.``) becomes ``ns1.sub.alias.tests.`` in the alias
+zone, which no NS record targets. ``ns-delegation-occlusion`` flags that
+record, accurately. For an alias zone of a zone with in-bailiwick glue, disable
+the validator for that zone::
+
+  zones:
+    alias.tests.:
+      alias: unit.tests.
+      validators:
+        zone:
+          disable_validators:
+            - ns-delegation-occlusion
+
 To opt into all strict validators at once::
 
   manager:
