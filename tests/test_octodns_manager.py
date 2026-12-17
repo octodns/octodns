@@ -4636,6 +4636,7 @@ zones:
             signing=True,
             enabled=True,
             configured=True,
+            in_progress=False,
         )
 
         def verified(zone_name, **state):
@@ -4649,6 +4650,12 @@ zones:
             False, verified('signed.tests.', signing=False)['signing']
         )
         self.assertIsNone(verified('signed.tests.', signing=None)['signing'])
+        # a change in progress goes to the checks too
+        kwargs = verified('signed.tests.', signing=False, in_progress=True)
+        self.assertIs(False, kwargs['signing'])
+        self.assertIs(True, kwargs['in_progress'])
+        kwargs = verified('signed.tests.', signing=True, in_progress=None)
+        self.assertIsNone(kwargs['in_progress'])
 
         # a failed lookup and a target that failed
         resolve_mock.side_effect = dns.resolver.NoNameservers()

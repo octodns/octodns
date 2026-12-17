@@ -44,6 +44,30 @@ VERDICTS = (
     'insecure',
 )
 
+# Said whenever the provider reports a DNSSEC change in progress.
+_IN_PROGRESS = (
+    'The provider is still applying a DNSSEC change, so these results may '
+    'shift. Run --verify again once it\'s done.'
+)
+
+# What happens to a signed zone whose config says not to sign it.
+_STOPPING = (
+    'dnssec.enabled is false, so signing is being turned off: the next '
+    'octodns-sync stops it once its safety checks pass, see Disabling DNSSEC '
+    'in the docs. Don\'t publish a DS record.'
+)
+
+
+def _stopping(zone):
+    # what's next for a zone whose config says not to sign it
+    if zone.changing:
+        return (
+            'The provider is already stopping it, run --verify again once '
+            'it\'s done. Don\'t publish a DS record.'
+        )
+    return _STOPPING
+
+
 # Why the nameserver checks don't run for a zone that isn't delegated.
 _UNDELEGATED_REASON = (
     'The zone isn\'t delegated, so there are no nameservers to check from '
@@ -470,12 +494,29 @@ class _Zone(object):
     The facts the checks share, worked out once from what was seen.
     '''
 
-    def __init__(self, zone_name, observed, keys, parent_ds, signing):
+    def __init__(
+        self,
+        zone_name,
+        observed,
+        keys,
+        parent_ds,
+        signing,
+        enabled=None,
+        in_progress=None,
+    ):
         self.zone_name = zone_name
         self.observed = observed
         self.keys = keys
         self.parent_ds = parent_ds
         self.signing = signing
+        self.enabled = enabled
+        # the provider is still applying a DNSSEC change
+        self.changing = in_progress is True
+        # the config says not to sign it, it's on the way to unsigned
+        self.stopping = enabled is False
+        # the provider's signing and settled but shows no keys, it doesn't
+        # expose them
+        self.keys_hidden = keys == [] and signing is True and not self.changing
         servers = observed['servers']
         self.answered = [s for s in servers if s['status'] == 'ok']
         self.signed = []
@@ -558,23 +599,47 @@ def _check_parent_ds(zone, parent_ds_error, method):
             'The parent has no [[ds]] for the zone, as expected while it '
             'isn\'t delegated',
         )
+    if zone.stopping and (zone.signed or zone.signing):
+        return _check(
+            'parent-ds',
+            'ok',
+            'The parent has no [[ds]] for the zone, as expected while signing '
+            'is being turned off',
+            _stopping(zone),
+        )
+    if zone.changing and (zone.signed or zone.signing):
+        return _check(
+            'parent-ds',
+            'info',
+            'The zone is signed but has no [[ds]] at the parent yet',
+            'Until the parent publishes a DS record for one of the zone\'s '
+            f'keys, resolvers treat the zone as [[insecure]]. {_IN_PROGRESS} '
+            'Don\'t publish a DS record before then.',
+        )
     if zone.signed or zone.signing:
+        if zone.keys_hidden:
+            source = (
+                'a DS record for the zone\'s key signing key, from the '
+                'provider\'s console as the provider reports no keys,'
+            )
+        elif zone.keys == []:
+            source = (
+                'the DS records that octodns-dnssec --output-format records '
+                'shows once the provider reports its keys,'
+            )
+        else:
+            source = (
+                'the DS records that octodns-dnssec --output-format records '
+                'shows,'
+            )
         return _check(
             'parent-ds',
             'info',
             'The zone is signed but has no [[ds]] at the parent yet',
             'Until the parent publishes a DS record for one of the zone\'s '
             'keys, resolvers treat the zone as [[insecure]]. Next step: once '
-            'there are no problems or warnings here, publish '
-            + (
-                'a DS record for the zone\'s key signing key, from the '
-                'provider\'s console as the provider reports no keys,'
-                if zone.keys == []
-                else 'the DS records that octodns-dnssec --output-format '
-                'records shows,'
-            )
-            + ' at the parent, usually through your registrar, then run '
-            '--verify again.',
+            f'there are no problems or warnings here, publish {source} at the '
+            'parent, usually through your registrar, then run --verify again.',
         )
     return _check(
         'parent-ds',
@@ -624,11 +689,19 @@ def _no_keys(zone, id, summary):
             'The provider\'s keys aren\'t available: the zone has no signing '
             'target, or getting its DNSSEC details failed.'
         )
-    elif not zone.keys:
+    elif zone.keys_hidden:
         detail = (
             'The provider reports no keys for the zone, so there\'s nothing '
             'to compare with. Some providers don\'t expose their keys, the '
             'checks against what the nameservers serve still apply.'
+        )
+    elif not zone.keys:
+        detail = (
+            'The provider reports no keys for the zone, they aren\'t '
+            'available yet while it isn\'t signing it or is still applying '
+            'a DNSSEC change. Run octodns-dnssec again once signing is in '
+            'place. The checks against what the nameservers serve still '
+            'apply.'
         )
     else:
         return None
@@ -637,11 +710,13 @@ def _no_keys(zone, id, summary):
 
 def _ds_from(zone):
     # where to get the DS record to publish
-    if zone.keys == []:
+    if zone.keys_hidden:
         return (
             'the provider reports no keys, so take it from the provider\'s '
             'console'
         )
+    if zone.keys == []:
+        return 'octodns-dnssec shows it once the provider reports its keys'
     return 'octodns-dnssec shows it'
 
 
@@ -999,6 +1074,23 @@ def _check_nameservers_signed(zone):
                 'provider whose nameservers these are, or remove the DS at '
                 'the parent.',
             )
+        if zone.stopping and zone.signing:
+            return _check(
+                'nameservers-signed',
+                'info',
+                'None of the nameservers serve the zone signed, as expected '
+                'while signing is being turned off',
+                'The provider still reports it\'s signing the zone, it '
+                'should catch up. ' + _stopping(zone),
+            )
+        if zone.signing and zone.changing:
+            return _check(
+                'nameservers-signed',
+                'info',
+                'The provider reports it\'s signing the zone, but none of the '
+                'nameservers serve [[rrsig]] yet',
+                f'{_IN_PROGRESS} Don\'t publish a DS record before then.',
+            )
         if zone.signing:
             return _check(
                 'nameservers-signed',
@@ -1035,6 +1127,15 @@ def _check_nameservers_signed(zone):
             'unsigned provider\'s nameservers out of the zone\'s '
             '[[delegation]], at the parent and in the zone\'s NS records, '
             'or remove the DS until they\'re gone.',
+        )
+    if zone.changing or zone.stopping:
+        return _check(
+            'nameservers-signed',
+            'info',
+            'Some nameservers serve the zone unsigned',
+            f'{"; ".join(unsigned)}. That\'s harmless while there\'s no DS '
+            'record at the parent. '
+            + (_stopping(zone) if zone.stopping else _IN_PROGRESS),
         )
     return _check(
         'nameservers-signed',
@@ -1528,6 +1629,23 @@ def _check_config(zone, enabled):
                 'Remove it at the parent and wait at least its TTL first; '
                 'octodns-sync refuses to stop signing while it finds a DS.',
             )
+    if enabled is True and not zone.signed and zone.changing:
+        return _check(
+            'config',
+            'info',
+            'dnssec.enabled is true and the provider is still turning signing '
+            'on',
+            _IN_PROGRESS,
+        )
+    if enabled is False and not zone.has_ds and zone.signed:
+        return _check(
+            'config',
+            'info',
+            'dnssec.enabled is false and the zone is still signed, signing is '
+            'being turned off',
+            'With no DS record at the parent that\'s the expected step on the '
+            'way to unsigned. ' + _stopping(zone),
+        )
     if enabled is True and not zone.signed and zone.signing is not True:
         return _check(
             'config',
@@ -1583,12 +1701,42 @@ def _verdict(zone, checks):
             'Secure: the zone is signed and the [[chain]] from the parent '
             'checks out, so [[validating]] will accept its answers.',
         )
+    if zone.signed and zone.stopping:
+        return (
+            'insecure',
+            'Signed but no [[ds]] at the parent: the zone is [[insecure]], '
+            'and signing is being turned off as dnssec.enabled is false. '
+            + (
+                'The provider is already stopping it, run --verify again '
+                'once it\'s done.'
+                if zone.changing
+                else 'Next step: octodns-sync stops signing once its safety '
+                'checks pass.'
+            )
+            + ' Don\'t publish a DS record.',
+        )
     if zone.signed:
+        next_step = (
+            f'{_IN_PROGRESS} Don\'t publish the DS record before then.'
+            if zone.changing
+            else 'Next step: publish the DS record at the parent.'
+        )
         return (
             'pending',
             'Signed, but not validated yet: there\'s no [[ds]] at the '
-            'parent, so resolvers treat the zone as [[insecure]]. Next step: '
-            'publish the DS record at the parent.',
+            f'parent, so resolvers treat the zone as [[insecure]]. {next_step}',
+        )
+    if zone.changing:
+        return (
+            'insecure',
+            'Not signed and no [[ds]] at the parent: the zone is [[insecure]] '
+            f'for now. {_IN_PROGRESS}',
+        )
+    if zone.enabled is True:
+        return (
+            'insecure',
+            'Not signed yet and no [[ds]] at the parent: the zone is '
+            '[[insecure]] until signing is turned on, see the config check.',
         )
     return (
         'insecure',
@@ -1608,6 +1756,7 @@ def evaluate(
     enabled=None,
     configured=False,
     now=None,
+    in_progress=None,
 ):
     '''
     Run the checks on what :func:`observe` saw, see :func:`verify_zone`
@@ -1622,7 +1771,15 @@ def evaluate(
         parent_ds = []
     if parent_ds is not None:
         parent_ds = [parse_ds(ds, strict=False) for ds in parent_ds]
-    zone = _Zone(zone_name, observed, keys, parent_ds, signing)
+    zone = _Zone(
+        zone_name,
+        observed,
+        keys,
+        parent_ds,
+        signing,
+        enabled=enabled if configured else None,
+        in_progress=in_progress,
+    )
     dnssec = _load_dnssec() if zone.signed else None
 
     checks = [
@@ -1663,6 +1820,7 @@ def verify_zone(
     enabled=None,
     configured=False,
     now=None,
+    in_progress=None,
 ):
     '''
     Check a zone's DNSSEC setup with live DNS queries, see :func:`observe`,
@@ -1699,6 +1857,10 @@ def verify_zone(
     :param now: The time to check signatures' validity periods against, in
                 seconds since the epoch, the current time by default.
     :type now: int or None
+    :param in_progress: Whether the provider reports a DNSSEC change still
+                        being applied, None if unknown. While one is, the
+                        checks don't advise syncing or publishing a DS.
+    :type in_progress: bool or None
 
     :return: The checks and the verdict. Each check is a dict with **id**,
              a stable identifier, **status**, one of ``problem``,
@@ -1741,4 +1903,5 @@ def verify_zone(
         enabled=enabled,
         configured=configured,
         now=now,
+        in_progress=in_progress,
     )

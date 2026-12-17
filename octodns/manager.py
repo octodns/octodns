@@ -2162,13 +2162,11 @@ class Manager(object):
         targets = details['targets'].values()
         keys = None
         signing = None
+        in_progress = None
         if targets and not any(target['error'] for target in targets):
             keys = [key for target in targets for key in target['keys']]
-            states = [target['state']['signing'] for target in targets]
-            if True in states:
-                signing = True
-            elif all(state is False for state in states):
-                signing = False
+            signing = self._dnssec_any(targets, 'signing')
+            in_progress = self._dnssec_any(targets, 'in_progress')
         details['checks'], details['verdict'] = verify_zone(
             zone_name,
             method=self.dnssec_ds_lookup,
@@ -2178,7 +2176,21 @@ class Manager(object):
             signing=signing,
             enabled=details['enabled'],
             configured=True,
+            in_progress=in_progress,
         )
+
+    @staticmethod
+    def _dnssec_any(targets, field):
+        '''
+        True when any target's state has ``field`` True, False when they all
+        have it False, None otherwise.
+        '''
+        values = [target['state'][field] for target in targets]
+        if True in values:
+            return True
+        if all(value is False for value in values):
+            return False
+        return None
 
     def _dnssec_parent_zone(self, zone_name):
         '''

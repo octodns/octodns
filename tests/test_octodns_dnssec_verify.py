@@ -203,13 +203,13 @@ class TestEvaluateSecure(TestCase):
             'records shows, at the parent',
             checks['parent-ds']['detail'],
         )
-        checks, _, _ = run(parent_ds=[KSK_SHA1], keys=[])
+        checks, _, _ = run(parent_ds=[KSK_SHA1], keys=[], signing=True)
         self.assertIn(
             'Publish a SHA-256 DS for the same key, the provider reports no '
             'keys, so take it from the provider\'s console, and then remove',
             checks['parent-ds-digest']['detail'],
         )
-        checks, _, _ = run(parent_ds=[OTHER_DS], keys=[])
+        checks, _, _ = run(parent_ds=[OTHER_DS], keys=[], signing=True)
         self.assertIn(
             'Publish the DS for the current key, the provider reports no '
             'keys, so take it from the provider\'s console, and remove',
@@ -493,8 +493,11 @@ class TestEvaluateParentDs(TestCase):
             check['summary'].endswith('zone signing keys, key tags 56390')
         )
 
-        # no keys reported at all, there's nothing to compare with
-        checks, _, _ = run(parent_ds=[KSK_DS], keys=[])
+        # no keys reported at all while it's signing and settled, it
+        # doesn't expose them, there's nothing to compare with
+        checks, _, _ = run(
+            parent_ds=[KSK_DS], keys=[], signing=True, in_progress=False
+        )
         for id in ('parent-ds-keys', 'dnskey-provider'):
             self.assertEqual('skipped', checks[id]['status'], id)
             self.assertEqual(
@@ -505,6 +508,18 @@ class TestEvaluateParentDs(TestCase):
                 checks[id]['detail'],
             )
         self.assertNotIn('parent-ds-key-state', checks)
+        # while it isn't signing, or isn't done, they aren't there yet
+        for kwargs in ({}, {'signing': True, 'in_progress': True}):
+            checks, _, _ = run(parent_ds=[KSK_DS], keys=[], **kwargs)
+            for id in ('parent-ds-keys', 'dnskey-provider'):
+                self.assertEqual('skipped', checks[id]['status'], id)
+                self.assertTrue(
+                    checks[id]['detail'].startswith(
+                        'The provider reports no keys for the zone, they '
+                        'aren\'t available yet'
+                    ),
+                    kwargs,
+                )
         # it's the same without the provider's keys, just why differs
         checks, _, _ = run(parent_ds=[KSK_DS], keys=None)
         for id in ('parent-ds-keys', 'dnskey-provider'):
@@ -1864,3 +1879,263 @@ class TestVerifyZone(TestCase):
                     ZONE, method='authoritative', parent_ds=[KSK_DS]
                 )
         self.assertEqual('secure', verdict['status'])
+
+
+def unsigned_observed():
+    return observed(unsigned(), unsigned(name=NS[1], address='10.3.0.2'))
+
+
+IN_PROGRESS = (
+    'The provider is still applying a DNSSEC change, so these results may '
+    'shift. Run --verify again once it\'s done.'
+)
+
+
+class TestEvaluateInProgress(TestCase):
+    def configured(self, obs=None, **kwargs):
+        kwargs.setdefault('parent_ds', [])
+        kwargs.setdefault('configured', True)
+        return run(obs, **kwargs)
+
+    def assertNoAdvice(self, checks, verdict, publish=True):
+        texts = [verdict['summary']]
+        for check in checks.values():
+            texts.extend((check['summary'], check['detail'] or ''))
+        for text in texts:
+            self.assertNotIn('run octodns-sync', text)
+            if publish:
+                self.assertNotIn('Next step: publish', text)
+                self.assertNotIn('publish the DS records that', text)
+
+    def test_enabling_nothing_served(self):
+        # the provider's turning signing on, nothing's served signed yet
+        checks, verdict, _ = self.configured(
+            unsigned_observed(),
+            keys=[],
+            signing=False,
+            enabled=True,
+            in_progress=True,
+        )
+        check = checks['config']
+        self.assertEqual('info', check['status'])
+        self.assertEqual(
+            'dnssec.enabled is true and the provider is still turning signing '
+            'on',
+            check['summary'],
+        )
+        self.assertEqual(IN_PROGRESS, check['detail'])
+        self.assertEqual('insecure', verdict['status'])
+        self.assertTrue(verdict['summary'].endswith(f'for now. {IN_PROGRESS}'))
+        self.assertNoAdvice(checks, verdict)
+
+        # once it's done but before a sync turned it on, sync is the next step
+        checks, verdict, _ = self.configured(
+            unsigned_observed(), signing=False, enabled=True, in_progress=False
+        )
+        self.assertIn('run octodns-sync', checks['config']['detail'])
+        self.assertTrue(
+            verdict['summary'].startswith(
+                'Not signed yet and no DS record (the record'
+            )
+        )
+        self.assertTrue(
+            verdict['summary'].endswith(
+                'until signing is turned on, see the config check.'
+            )
+        )
+
+        # signing, nothing's served yet
+        checks, verdict, _ = self.configured(
+            unsigned_observed(),
+            keys=[],
+            signing=True,
+            enabled=True,
+            in_progress=True,
+        )
+        check = checks['nameservers-signed']
+        self.assertEqual('info', check['status'])
+        self.assertEqual(
+            f'{IN_PROGRESS} Don\'t publish a DS record before then.',
+            check['detail'],
+        )
+        self.assertNotIn('Next step', checks['parent-ds']['detail'])
+        self.assertNoAdvice(checks, verdict)
+        # and once it's done it's a warning
+        checks, _, _ = self.configured(
+            unsigned_observed(), keys=keys(), signing=True, enabled=True
+        )
+        self.assertEqual('warning', checks['nameservers-signed']['status'])
+
+    def test_enabling_served_without_keys(self):
+        # served signed, the provider hasn't got to reporting its keys
+        checks, verdict, _ = self.configured(
+            keys=[], signing=True, enabled=True, in_progress=True
+        )
+        self.assertEqual('pending', verdict['status'])
+        self.assertTrue(
+            verdict['summary'].endswith(
+                f'{IN_PROGRESS} Don\'t publish the DS record before then.'
+            )
+        )
+        check = checks['parent-ds']
+        self.assertEqual('info', check['status'])
+        self.assertTrue(
+            check['detail'].endswith(
+                f'{IN_PROGRESS} Don\'t publish a DS record before then.'
+            )
+        )
+        self.assertNotIn('console', check['detail'])
+        self.assertIn(
+            'aren\'t available yet', checks['dnskey-provider']['detail']
+        )
+        self.assertNoAdvice(checks, verdict)
+
+        # not signing, nor in progress, no keys yet: octodns-dnssec shows the
+        # DS once there are keys
+        checks, verdict, _ = self.configured(keys=[], enabled=True)
+        self.assertIn(
+            'publish the DS records that octodns-dnssec --output-format '
+            'records shows once the provider reports its keys, at the parent',
+            checks['parent-ds']['detail'],
+        )
+        self.assertEqual('pending', verdict['status'])
+        self.assertTrue(
+            verdict['summary'].endswith(
+                'Next step: publish the DS record at the parent.'
+            )
+        )
+        checks, _, _ = run(parent_ds=[KSK_SHA1], keys=[])
+        self.assertIn(
+            'octodns-dnssec shows it once the provider reports its keys',
+            checks['parent-ds-digest']['detail'],
+        )
+
+    def test_disabling(self):
+        stopping = (
+            'dnssec.enabled is false, so signing is being turned off: the next '
+            'octodns-sync stops it once its safety checks pass, see Disabling '
+            'DNSSEC in the docs. Don\'t publish a DS record.'
+        )
+        already = (
+            'The provider is already stopping it, run --verify again once '
+            'it\'s done. Don\'t publish a DS record.'
+        )
+        # the DS is gone, the zone's still served signed, the provider's
+        # stopping
+        checks, verdict, _ = self.configured(
+            keys=keys(), signing=True, enabled=False, in_progress=True
+        )
+        self.assertEqual('insecure', verdict['status'])
+        self.assertTrue(
+            verdict['summary'].endswith(
+                'signing is being turned off as dnssec.enabled is false. '
+                f'{already}'
+            )
+        )
+        check = checks['parent-ds']
+        self.assertEqual('ok', check['status'])
+        self.assertEqual(
+            'The parent has no DS record for the zone, as expected while '
+            'signing is being turned off',
+            check['summary'],
+        )
+        self.assertEqual(already, check['detail'])
+        check = checks['config']
+        self.assertEqual('info', check['status'])
+        self.assertEqual(
+            'dnssec.enabled is false and the zone is still signed, signing is '
+            'being turned off',
+            check['summary'],
+        )
+        self.assertTrue(check['detail'].endswith(already))
+        self.assertNoAdvice(checks, verdict)
+
+        # before the sync that stops it
+        checks, verdict, _ = self.configured(
+            keys=keys(), signing=True, enabled=False, in_progress=False
+        )
+        self.assertTrue(
+            verdict['summary'].endswith(
+                'Next step: octodns-sync stops signing once its safety checks '
+                'pass. Don\'t publish a DS record.'
+            )
+        )
+        self.assertEqual(stopping, checks['parent-ds']['detail'])
+        self.assertTrue(checks['config']['detail'].endswith(stopping))
+        self.assertNoAdvice(checks, verdict)
+
+        # the nameservers stopped, the provider still reports signing
+        checks, verdict, _ = self.configured(
+            unsigned_observed(),
+            keys=keys(),
+            signing=True,
+            enabled=False,
+            in_progress=False,
+        )
+        check = checks['nameservers-signed']
+        self.assertEqual('info', check['status'])
+        self.assertEqual(
+            'None of the nameservers serve the zone signed, as expected while '
+            'signing is being turned off',
+            check['summary'],
+        )
+        self.assertEqual(
+            f'The provider still reports it\'s signing the zone, it should '
+            f'catch up. {stopping}',
+            check['detail'],
+        )
+        self.assertEqual('ok', checks['parent-ds']['status'])
+        self.assertEqual('ok', checks['config']['status'])
+        self.assertEqual('insecure', verdict['status'])
+        self.assertNoAdvice(checks, verdict)
+
+        # with the DS still there it's to be removed first, as before
+        checks, verdict, _ = self.configured(
+            parent_ds=[KSK_DS], keys=keys(), signing=True, enabled=False
+        )
+        check = checks['config']
+        self.assertEqual('warning', check['status'])
+        self.assertIn('Remove it at the parent', check['detail'])
+        self.assertEqual('secure', verdict['status'])
+
+    def test_mixed(self):
+        # some nameservers unsigned without a DS, explained by the change
+        obs = observed(server(), unsigned(name=NS[1], address='10.3.0.2'))
+        for kwargs, end in (
+            ({'in_progress': True, 'enabled': True}, IN_PROGRESS),
+            (
+                {'enabled': False},
+                'see Disabling DNSSEC in the docs. Don\'t publish a DS record.',
+            ),
+        ):
+            checks, verdict, _ = self.configured(
+                obs, keys=keys(), signing=True, **kwargs
+            )
+            check = checks['nameservers-signed']
+            self.assertEqual('info', check['status'], kwargs)
+            self.assertTrue(check['detail'].endswith(end), kwargs)
+            self.assertNoAdvice(checks, verdict)
+        # otherwise it's still a warning
+        checks, _, _ = self.configured(
+            obs, keys=keys(), signing=True, enabled=True
+        )
+        self.assertEqual('warning', checks['nameservers-signed']['status'])
+        # and a problem with a DS, whatever's in progress
+        checks, verdict, _ = self.configured(
+            obs,
+            parent_ds=[KSK_DS],
+            keys=keys(),
+            signing=True,
+            enabled=True,
+            in_progress=True,
+        )
+        self.assertEqual('problem', checks['nameservers-signed']['status'])
+        self.assertEqual('broken', verdict['status'])
+
+    def test_unconfigured(self):
+        # enabled only counts from a config, direct callers stay neutral
+        checks, verdict, _ = run(
+            parent_ds=[], keys=keys(), signing=True, enabled=False
+        )
+        self.assertEqual('info', checks['parent-ds']['status'])
+        self.assertEqual('pending', verdict['status'])

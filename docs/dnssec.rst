@@ -905,11 +905,21 @@ Verdicts
   ``Signed, but not validated yet``
     The nameservers serve the zone signed but there's no DS record at the
     parent, so resolvers treat it as insecure. The next step is publishing
-    the DS, see `Enabling DNSSEC on a zone`_.
+    the DS, see `Enabling DNSSEC on a zone`_. While the provider reports a
+    DNSSEC change in progress, it says to run ``--verify`` again once it's
+    done instead, don't publish the DS before then.
 
   ``Not signed and no DS record at the parent``
     The zone is insecure, as every unsigned zone is. That's fine if you don't
-    want DNSSEC.
+    want DNSSEC. With ``dnssec.enabled: true`` it reads ``Not signed yet``
+    and points at the ``config`` check, and while the provider is applying a
+    change it says to run ``--verify`` again once it's done.
+
+  ``Signed but no DS record at the parent``
+    With ``dnssec.enabled: false``: the zone is insecure and on its way to
+    unsigned, see `Disabling DNSSEC`_. The next octodns-sync stops signing
+    once its safety checks pass, or the provider is already stopping it.
+    Don't publish a DS record. Its JSON status is ``insecure``.
 
   ``Broken``
     At least one check found a problem, the verdict names the first. With a
@@ -954,10 +964,14 @@ The checks, by their ``id`` in the JSON output:
 
 ``parent-ds``
   The parent DS lookup, see `manager.dnssec.ds_lookup`_. ``ok`` with the
-  number of DS records found, or none for an unsigned zone. ``info`` when the
-  zone is signed but there's no DS yet: publish it next, ``--output-format
-  records`` shows it. ``skipped`` when the lookup failed, and then nothing
-  that depends on the parent's DS records is checked.
+  number of DS records found, or none for an unsigned zone, or none for a
+  signed zone with ``dnssec.enabled: false``, signing is being turned off.
+  ``info`` when the zone is signed but there's no DS yet: publish it next,
+  ``--output-format records`` shows it, or, when the provider is signing but
+  reports no keys, its console does. While the provider reports a DNSSEC
+  change in progress it says to run ``--verify`` again once it's done
+  instead. ``skipped`` when the lookup failed, and then nothing that depends
+  on the parent's DS records is checked.
 
 ``delegation``
   The nameservers the parent delegates to against the zone's own NS records,
@@ -994,7 +1008,10 @@ The checks, by their ``id`` in the JSON output:
   zone but only one signs it, see `dnssec.targets`_. Without a DS, some
   unsigned nameservers are a ``warning``, publishing a DS would break them,
   and a provider that says it's signing while none of the nameservers serve
-  signatures yet is a ``warning`` too. ``info`` when the zone isn't signed.
+  signatures yet is a ``warning`` too. Both are ``info`` instead while the
+  provider reports a DNSSEC change in progress, or ``dnssec.enabled`` is
+  ``false`` and signing is being turned off. ``info`` when the zone isn't
+  signed.
 
 ``chain``
   Each DS at the parent against the keys each nameserver serves. A DS counts
@@ -1063,7 +1080,15 @@ The checks, by their ``id`` in the JSON output:
   ``dnssec.enabled`` against what's served. ``problem`` when it's ``false`` or
   not set, the zone isn't signed and the parent has a DS. ``warning`` when
   it's ``false`` and the parent still has a DS, remove the DS first. ``info``
-  when it's ``true`` but the zone isn't signed yet, sync next.
+  when it's ``true`` but the zone isn't signed yet, sync next, or, while the
+  provider reports a DNSSEC change in progress, run ``--verify`` again once
+  it's done. ``info`` when it's ``false`` and the zone is still signed with
+  no DS at the parent, the expected step on the way to unsigned.
+
+While a provider reports a DNSSEC change in progress, ``in_progress`` in its
+state, the checks don't advise syncing or publishing a DS record, and
+mismatches the change explains are ``info``. Problems with a DS at the
+parent, such as a broken chain or bad signatures, stay problems.
 
 How the checks are made
   The delegation and the nameservers' addresses are found as
@@ -1162,6 +1187,10 @@ Disabling DNSSEC
 
 #. Set ``dnssec.enabled: false`` on the zone.
 
+   ``--verify`` now reports ``Signed but no DS record at the parent`` and
+   that signing is being turned off. It doesn't suggest publishing a DS
+   record while ``dnssec.enabled`` is ``false``.
+
 #. Run a sync and review the plan, then apply it::
 
      octodns-sync --config-file=./config/production.yaml
@@ -1185,9 +1214,10 @@ Disabling DNSSEC
    reports a DS at the parent holds ``stop_signing`` the same way.
 
 #. Once a sync has stopped signing, check again. The verdict is ``Not signed
-   and no DS record at the parent``. A ``Broken`` verdict here means a DS is
-   still published or a nameserver still serves old signatures, see the
-   checks::
+   and no DS record at the parent``. While the provider is still applying
+   the change the verdict says so, run it again once it's done. A
+   ``Broken`` verdict here means a DS is still published or a nameserver
+   still serves old signatures, see the checks::
 
      octodns-dnssec --config-file=./config/production.yaml --verify example.com.
 
