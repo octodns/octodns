@@ -528,7 +528,7 @@ true:
 These checks also run without ``--doit``, so a dry run shows the refusal. The
 error looks like this::
 
-  octodns.provider.plan.DnssecDisableUnsafe: [example.tests.] Stopping DNSSEC signing is unsafe, a DS lookup still finds DS records for it at its parent: 55648 13 2 939f3308fb288dfbb03dc47f03b7848bb7884acc6edb53d5a6ebbea168564fb9. Signing must stay enabled while a DS record exists at the parent or validating resolvers will treat the zone as bogus. The DS lookup is one resolver's view, an empty answer doesn't prove removal: remove the DS records at the registrar/parent, confirm they are gone there, and wait for their TTL to expire before signing stops. Pass --force-dnssec-disable (force_dnssec_disable=True) to skip these checks
+  octodns.provider.plan.DnssecDisableUnsafe: [example.tests.] Stopping DNSSEC signing is unsafe, a DS lookup still finds DS records for it at its parent: 55648 13 2 939f3308fb288dfbb03dc47f03b7848bb7884acc6edb53d5a6ebbea168564fb9. Signing must stay enabled while a DS record exists at the parent or validating resolvers will treat the zone as bogus. The DS lookup is one resolver's view, an empty answer doesn't prove removal: remove the DS records at the registrar/parent, confirm they are gone there, and wait for their TTL to expire before signing stops. Pass --dnssec-force-disable (force_dnssec_disable=True) to skip these checks
 
 The checks have limits. The DNS query uses the system's recursive resolver,
 so an empty answer is one resolver's view and may come from its cache. It
@@ -549,12 +549,12 @@ stop signing::
 
 Check the parent from a resolver that sees the public DNS. Once you've
 confirmed that the DS is gone there and its TTL has expired, sync with
-``--force-dnssec-disable``.
+``--dnssec-force-disable``.
 
-``--force-dnssec-disable``
+``--dnssec-force-disable``
 ..........................
 
-``octodns-sync --force-dnssec-disable`` skips all of these checks and logs a warning
+``octodns-sync --dnssec-force-disable`` skips all of these checks and logs a warning
 for each target that stops signing. ``--force`` doesn't skip them. Neither
 overrides a provider that holds ``stop_signing`` because it still sees a DS at
 the parent, since the provider itself reports the DS.
@@ -705,7 +705,7 @@ Hooks
   - ``parent_ds_seen``: the provider's own view of whether the parent has a
     DS, ``True``, ``False``, or ``None``. Default ``None``. While it's
     ``True``, the default operations hold ``stop_signing``: each sync logs a
-    warning and plans nothing for the zone, and ``--force-dnssec-disable``
+    warning and plans nothing for the zone, and ``--dnssec-force-disable``
     doesn't override it. Report ``True`` only from data your provider
     trusts, and say in your docs that a disable waits while it's ``True``.
   - ``in_progress``: ``True`` while a DNSSEC operation is running at the
@@ -819,10 +819,22 @@ If your provider overrides ``_plan_meta``, merge
 Applying operations
 ...................
 
-In ``_apply``, read ``plan.meta['dnssec']['operations']`` and run each
-operation in order. The operations are
+In ``_apply``, read the operations from
+:attr:`Plan.dnssec_meta <octodns.provider.plan.Plan.dnssec_meta>` rather than
+``plan.meta`` directly:
+
+.. code-block:: python
+
+   dnssec_meta = getattr(plan, 'dnssec_meta', None)
+
+When ``dnssec_meta`` isn't ``None``, run each operation in
+``dnssec_meta['dnssec']['operations']`` in order. ``getattr`` keeps your
+provider working on octoDNS releases without the property, which never plan
+DNSSEC. ``dnssec_meta`` is ``None`` unless the desired zone sets a boolean
+``dnssec.enabled`` and there are operations, so your provider acts on exactly
+what core's processors and disable checks see. The operations are
 :class:`~octodns.provider.base.DnssecOperation` members, ``str`` values that
-compare equal to plain strings such as ``'enable'``. ``plan.meta`` may be ``None``, and a plan may carry
+compare equal to plain strings such as ``'enable'``. A plan may carry
 operations with no record changes. If ``plan.exists`` is ``False``, create
 the zone before you enable signing.
 
@@ -912,10 +924,10 @@ Skeleton
            # create the zone if plan.exists is False, then apply plan.changes,
            # all before the DNSSEC operations
            ...
-           dnssec = (plan.meta or {}).get('dnssec')
-           if not dnssec:
+           dnssec_meta = getattr(plan, 'dnssec_meta', None)
+           if dnssec_meta is None:
                return
-           for operation in dnssec['operations']:
+           for operation in dnssec_meta['dnssec']['operations']:
                if operation == DnssecOperation.ENABLE:
                    self._client.enable_dnssec(desired.name)
                    self._dnssec_log_ds(desired)
