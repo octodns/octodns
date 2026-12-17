@@ -345,8 +345,8 @@ class Zone(object):
     def available_zone_validators(cls):
         return cls.validators.available_validators()
 
-    def validate(self, lenient=False):
-        reasons = self.validators.process_zone(self)
+    def validate(self, lenient=False, partial=False):
+        reasons = self.validators.process_zone(self, partial=partial)
         if not reasons:
             return
 
