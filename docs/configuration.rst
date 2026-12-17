@@ -462,10 +462,11 @@ with an explicit ``sets`` value is activated when any of its sets appears in
 validator for additional record types beyond those listed under ``types``.
 
 A custom zone validator that reports records that are *absent* (for example a
-missing NS delegation) should set the class attribute
+missing NS delegation) may set the class attribute
 ``requires_complete_zone = True``. Such validators are skipped when a zone is
 only partially populated, which is the case in ``octodns-validate`` for zones
-with any source other than ``YamlProvider``.
+with any source other than ``YamlProvider``. Among the built-ins,
+``ds-at-delegation`` sets it.
 
 Overriding a built-in validator's parameters
 .............................................

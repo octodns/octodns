@@ -116,7 +116,7 @@ class ZoneValidator:
     instance with different parameters (such as enforcing mail/no-mail).
 
     Validators that report records that are *absent* (e.g. a missing NS
-    delegation) must set the class attribute ``requires_complete_zone = True``.
+    delegation) may set the class attribute ``requires_complete_zone = True``.
     They are skipped when a zone is only partially populated, as happens in
     ``octodns-validate`` for zones with sources other than ``YamlProvider``,
     since the missing record may simply not have been loaded yet.
