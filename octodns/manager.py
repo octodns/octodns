@@ -270,7 +270,7 @@ class Manager(object):
             raise ManagerException(
                 'Invalid manager dnssec config, strict must be a boolean'
             )
-        self.log.info('_config_dnssec: strict=%s', strict)
+        self.log.debug('_config_dnssec: strict=%s', strict)
         return strict
 
     def _config_auto_arpa(self, manager_config, auto_arpa=False):
