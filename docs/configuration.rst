@@ -423,6 +423,11 @@ Validators active in ``best-practice`` only that check the entire zone:
 +----------------------------------+-----------------------------------------------+
 | ``multi-value-ns``               | Zone must have at least two NS records        |
 +----------------------------------+-----------------------------------------------+
+| ``sub-zone-delegation``          | Configured sub-zones must have an NS record   |
+|                                  | delegating to them in the parent zone;        |
+|                                  | skipped by ``octodns-validate`` for zones     |
+|                                  | with non-YAML sources                         |
++----------------------------------+-----------------------------------------------+
 
 The recommended configuration is to enable both sets::
 
@@ -466,7 +471,7 @@ missing NS delegation) may set the class attribute
 ``requires_complete_zone = True``. Such validators are skipped when a zone is
 only partially populated, which is the case in ``octodns-validate`` for zones
 with any source other than ``YamlProvider``. Among the built-ins,
-``ds-at-delegation`` sets it.
+``ds-at-delegation`` and ``sub-zone-delegation`` set it.
 
 Overriding a built-in validator's parameters
 .............................................

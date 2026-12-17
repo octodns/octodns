@@ -206,6 +206,46 @@ class MultiValueNsZoneValidator(ZoneValidator):
         return reasons
 
 
+class SubZoneDelegationZoneValidator(ZoneValidator):
+    '''
+    Checks that every sub-zone configured under this zone is delegated to by
+    an NS record in this zone. Without the NS record, resolvers are never
+    referred to the sub-zone's name servers and it is unreachable.
+
+    ``zone.sub_zones`` includes all configured descendants, so a sub-zone that
+    is itself below another configured sub-zone (e.g. ``b.a`` when ``a`` is
+    also configured) is skipped; its delegation belongs in the intermediate
+    sub-zone, not here.
+
+    The reasons carry no records since the NS record that is missing does not
+    exist to attach.
+
+    Because it reports a missing NS record it requires a complete zone and is
+    skipped when the zone is only partially populated, e.g. by
+    ``octodns-validate`` for zones with non-YAML sources.
+    '''
+
+    requires_complete_zone = True
+
+    def validate(self, zone):
+        sub_zones = set(zone.sub_zones)
+        reasons = []
+        for sub_zone in sorted(sub_zones):
+            if any(sub_zone.endswith(f'.{other}') for other in sub_zones):
+                # delegated from the intermediate sub-zone
+                continue
+            if not zone.get(sub_zone, type='NS'):
+                fqdn = idna_decode(f'{sub_zone}.{zone.name}')
+                reasons.append(
+                    ValidationReason(
+                        f'Sub-zone "{fqdn}" is configured but "{zone.decoded_name}" has no NS record delegating to it',
+                        [],
+                        validator_id=self.id,
+                    )
+                )
+        return reasons
+
+
 Zone.register_zone_validator(
     GlueForInZoneNsZoneValidator('glue-for-in-zone-ns', sets={'strict'})
 )
@@ -222,4 +262,9 @@ Zone.register_zone_validator(
 )
 Zone.register_zone_validator(
     DsAtDelegationZoneValidator('ds-at-delegation', sets={'strict'})
+)
+Zone.register_zone_validator(
+    SubZoneDelegationZoneValidator(
+        'sub-zone-delegation', sets={'best-practice'}
+    )
 )

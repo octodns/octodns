@@ -712,6 +712,16 @@ class TestManager(TestCase):
                     get_config_filename('simple-validate.yaml')
                 ).validate_configs()
 
+    def test_validate_configs_sub_zone_delegation_partial(self):
+        # the parent comes from a non-YAML source so its NS record for the
+        # sub-zone may not have been loaded when validate_configs runs
+        with zone_validators_snapshot():
+            manager = Manager(
+                get_config_filename('sub-zone-delegation-partial.yaml')
+            )
+            self.assertIn('sub-zone-delegation', Zone.validators.active)
+            manager.validate_configs()
+
     def test_zone_validators_lifecycle_lenient_in_validate_configs(self):
         with zone_validators_snapshot():
             from octodns.zone.validator import ValidationReason
