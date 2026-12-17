@@ -38,9 +38,6 @@ class OwnershipProcessor(BaseProcessor):
         self.allow_takeover = allow_takeover
 
     def process_source_zone(self, desired, sources, lenient=False):
-        delegations = {
-            r.name for r in desired.records if r._type == 'NS' and r.name
-        }
         for record in desired.records:
             if self._is_ownership(record):
                 # don't apply ownership to existing ownership recorcs, most
@@ -53,22 +50,22 @@ class OwnershipProcessor(BaseProcessor):
                 name = f'{self.txt_name}.{record._type}.{record_name}'
             else:
                 name = f'{self.txt_name}.{record._type}'
-            data = {'type': 'TXT', 'ttl': self.txt_ttl, 'value': self.txt_value}
-            # names are lowercased by Record.new, but the type label here is
-            # still upper case and may be part of the delegation suffix
-            lower_name = name.lower()
-            if any(lower_name.endswith(f'.{d}') for d in delegations):
-                # the ownership record for a record at or below an NS
-                # delegation is itself below the delegation, which zone
-                # validators (e.g. ns-delegation-occlusion) would flag. Mark
-                # it lenient so those reasons are reported as warnings.
-                data['octodns'] = {'lenient': True}
-            txt = Record.new(desired, name, data)
-            # add these w/lenient to cover the case when the ownership record
-            # for a NS delegation record should technically live in the subzone
-            # (this covers the configured sub-zone add check, the record-level
-            # lenient above covers zone validators)
-            desired.add_record(txt, lenient=True, replace=self.should_replace)
+            # ownership records are marked lenient: the one for a record at or
+            # below an NS delegation is itself below the delegation, so it
+            # would fail the configured sub-zone add check and zone validators
+            # such as ns-delegation-occlusion. With this flag those are
+            # reported as warnings.
+            txt = Record.new(
+                desired,
+                name,
+                {
+                    'type': 'TXT',
+                    'ttl': self.txt_ttl,
+                    'value': self.txt_value,
+                    'octodns': {'lenient': True},
+                },
+            )
+            desired.add_record(txt, replace=self.should_replace)
 
         return desired
 
