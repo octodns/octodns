@@ -335,40 +335,33 @@ class TestOwnershipDelegations(TestCase):
     def _by_name(self, zone):
         return {r.name: r for r in zone.records}
 
-    def test_below_delegation_is_lenient(self):
+    def test_ownership_records_are_lenient(self):
         zone = self._zone()
         OwnershipProcessor('owner').process_source_zone(zone, [])
         by_name = self._by_name(zone)
 
-        for name in ('_owner.ns.sub', '_owner.ds.sub', '_owner.a.ns1.sub'):
-            self.assertTrue(by_name[name].lenient, name)
-        for name in ('_owner.a.www', '_owner.ns'):
-            self.assertFalse(by_name[name].lenient, name)
-            self.assertNotIn('octodns', by_name[name]._octodns)
-
-    def test_type_label_in_delegation_suffix(self):
-        # the type label of the ownership name forms part of the delegation
-        # suffix, e.g. an apex A record's `_owner.A` under a delegation at `a`
-        zone = Zone('unit.tests.', [])
-        for name, data in (
-            ('', {'type': 'A', 'value': '1.2.3.4'}),
-            ('a', {'type': 'NS', 'values': ['ns1.other.tests.']}),
-            (
-                'www',
-                {
-                    'type': 'MX',
-                    'value': {'preference': 10, 'exchange': 'mx.other.tests.'},
-                },
-            ),
-            ('mx.www', {'type': 'NS', 'values': ['ns2.other.tests.']}),
+        for name in (
+            '_owner.ns.sub',
+            '_owner.ds.sub',
+            '_owner.a.ns1.sub',
+            '_owner.a.www',
+            '_owner.ns',
         ):
-            data['ttl'] = 300
-            zone.add_record(Record.new(zone, name, data))
-        OwnershipProcessor('owner').process_source_zone(zone, [])
-        by_name = self._by_name(zone)
-
-        for name in ('_owner.a', '_owner.mx.www'):
             self.assertTrue(by_name[name].lenient, name)
+
+    def test_configured_sub_zone(self):
+        # the ownership record for the delegation is under the configured
+        # sub-zone, record-level lenient allows it to be added
+        zone = Zone('unit.tests.', ['sub'])
+        zone.add_record(
+            Record.new(
+                zone,
+                'sub',
+                {'type': 'NS', 'ttl': 300, 'values': ['ns1.other.tests.']},
+            )
+        )
+        OwnershipProcessor('owner').process_source_zone(zone, [])
+        self.assertTrue(self._by_name(zone)['_owner.ns.sub'].lenient)
 
     def test_strict_validation(self):
         zone = self._zone()
@@ -410,7 +403,7 @@ class TestOwnershipDelegations(TestCase):
                 alias.add_record(record.copy(zone=alias), lenient=False)
         by_name = self._by_name(alias)
         self.assertTrue(by_name['_owner.ns.sub'].lenient)
-        self.assertFalse(by_name['_owner.a.www'].lenient)
+        self.assertTrue(by_name['_owner.a.www'].lenient)
 
         with zone_validators_snapshot():
             Zone.enable_zone_validators({'strict'})
