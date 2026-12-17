@@ -346,6 +346,30 @@ class TestOwnershipDelegations(TestCase):
             self.assertFalse(by_name[name].lenient, name)
             self.assertNotIn('octodns', by_name[name]._octodns)
 
+    def test_type_label_in_delegation_suffix(self):
+        # the type label of the ownership name forms part of the delegation
+        # suffix, e.g. an apex A record's `_owner.A` under a delegation at `a`
+        zone = Zone('unit.tests.', [])
+        for name, data in (
+            ('', {'type': 'A', 'value': '1.2.3.4'}),
+            ('a', {'type': 'NS', 'values': ['ns1.other.tests.']}),
+            (
+                'www',
+                {
+                    'type': 'MX',
+                    'value': {'preference': 10, 'exchange': 'mx.other.tests.'},
+                },
+            ),
+            ('mx.www', {'type': 'NS', 'values': ['ns2.other.tests.']}),
+        ):
+            data['ttl'] = 300
+            zone.add_record(Record.new(zone, name, data))
+        OwnershipProcessor('owner').process_source_zone(zone, [])
+        by_name = self._by_name(zone)
+
+        for name in ('_owner.a', '_owner.mx.www'):
+            self.assertTrue(by_name[name].lenient, name)
+
     def test_strict_validation(self):
         zone = self._zone()
         OwnershipProcessor('owner').process_source_zone(zone, [])
