@@ -1471,7 +1471,11 @@ class Manager(object):
                 if isinstance(source, YamlProvider):
                     source.populate(zone, lenient=zone_lenient)
 
-            zone.validate(lenient=zone_lenient)
+            # only YamlProvider sources are populated above, with any other
+            # source the zone is incomplete and validators that report absent
+            # records can't be run
+            partial = any(not isinstance(s, YamlProvider) for s in sources)
+            zone.validate(lenient=zone_lenient, partial=partial)
 
             # check that processors are in order if any are specified
             processors = config.get('processors') or []
