@@ -333,12 +333,33 @@ Validators active in ``strict`` only (stricter replacements):
 +----------------------------+-------------------------------------------------------+
 | ``glue-for-in-zone-ns``    | In-zone NS targets must have A/AAAA glue records      |
 +----------------------------+-------------------------------------------------------+
+| ``ns-delegation-occlusion``| Records must not exist below an NS delegation (or at  |
+|                            | one, other than NS/DS); glue A/AAAA is exempt         |
++----------------------------+-------------------------------------------------------+
+| ``ds-at-delegation``       | DS records only at delegation points (non-apex name   |
+|                            | with an NS record); skipped by ``octodns-validate``   |
+|                            | for zones with non-YAML sources                       |
++----------------------------+-------------------------------------------------------+
 | ``target-value-not-ip``    | CNAME/ALIAS/DNAME/PTR target must not be an IP        |
 +----------------------------+-------------------------------------------------------+
 | ``targets-value-not-ip``   | NS targets must not be an IP                          |
 +----------------------------+-------------------------------------------------------+
 | ``spf-record-type``        | SPF record type is deprecated in favor of TXT         |
 +----------------------------+-------------------------------------------------------+
+
+Alias zones copy record values unchanged, so in-bailiwick glue in the source
+zone (``ns1.sub.unit.tests.``) becomes ``ns1.sub.alias.tests.`` in the alias
+zone, which no NS record targets. ``ns-delegation-occlusion`` flags that
+record, accurately. For an alias zone of a zone with in-bailiwick glue, disable
+the validator for that zone::
+
+  zones:
+    alias.tests.:
+      alias: unit.tests.
+      validators:
+        zone:
+          disable_validators:
+            - ns-delegation-occlusion
 
 To opt into all strict validators at once::
 
@@ -439,6 +460,13 @@ validators: a validator with ``sets=None`` (the default) is always active; one
 with an explicit ``sets`` value is activated when any of its sets appears in
 ``manager.enabled``. ``manager.validators`` can still be used to activate a
 validator for additional record types beyond those listed under ``types``.
+
+A custom zone validator that reports records that are *absent* (for example a
+missing NS delegation) may set the class attribute
+``requires_complete_zone = True``. Such validators are skipped when a zone is
+only partially populated, which is the case in ``octodns-validate`` for zones
+with any source other than ``YamlProvider``. Among the built-ins,
+``ds-at-delegation`` sets it.
 
 Overriding a built-in validator's parameters
 .............................................
