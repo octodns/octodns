@@ -471,7 +471,7 @@ missing NS delegation) may set the class attribute
 ``requires_complete_zone = True``. Such validators are skipped when a zone is
 only partially populated, which is the case in ``octodns-validate`` for zones
 with any source other than ``YamlProvider``. Among the built-ins,
-``ds-at-delegation`` sets it.
+``ds-at-delegation`` and ``sub-zone-delegation`` set it.
 
 Overriding a built-in validator's parameters
 .............................................
