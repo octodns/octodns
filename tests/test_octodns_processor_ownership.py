@@ -4,12 +4,13 @@
 
 from unittest import TestCase
 
-from helpers import PlannableProvider
+from helpers import PlannableProvider, zone_validators_snapshot
 
 from octodns.processor.ownership import OwnershipException, OwnershipProcessor
 from octodns.provider.plan import Plan
 from octodns.record import Delete, Record, Update, ValueMixin
 from octodns.zone import DuplicateRecordException, Zone
+from octodns.zone.exception import ValidationError
 
 zone = Zone('unit.tests.', [])
 records = {}
@@ -304,3 +305,91 @@ class TestOwnershipProcessor(TestCase):
         existing.add_record(unowned, lenient=True)
         plan = Plan(existing, Zone(zone.name, []), [Delete(unowned)], True)
         self.assertFalse(ownership.process_plan(plan, None, None))
+
+
+class TestOwnershipDelegations(TestCase):
+    def _zone(self):
+        zone = Zone('unit.tests.', [])
+        for name, data in (
+            ('', {'type': 'NS', 'values': ['ns1.other.tests.']}),
+            ('sub', {'type': 'NS', 'values': ['ns1.sub.unit.tests.']}),
+            ('ns1.sub', {'type': 'A', 'value': '1.2.3.4'}),
+            (
+                'sub',
+                {
+                    'type': 'DS',
+                    'value': {
+                        'key_tag': 1,
+                        'algorithm': 8,
+                        'digest_type': 2,
+                        'digest': 'aa' * 32,
+                    },
+                },
+            ),
+            ('www', {'type': 'A', 'value': '1.2.3.5'}),
+        ):
+            data['ttl'] = 300
+            zone.add_record(Record.new(zone, name, data))
+        return zone
+
+    def _by_name(self, zone):
+        return {r.name: r for r in zone.records}
+
+    def test_below_delegation_is_lenient(self):
+        zone = self._zone()
+        OwnershipProcessor('owner').process_source_zone(zone, [])
+        by_name = self._by_name(zone)
+
+        for name in ('_owner.ns.sub', '_owner.ds.sub', '_owner.a.ns1.sub'):
+            self.assertTrue(by_name[name].lenient, name)
+        for name in ('_owner.a.www', '_owner.ns'):
+            self.assertFalse(by_name[name].lenient, name)
+            self.assertNotIn('octodns', by_name[name]._octodns)
+
+    def test_strict_validation(self):
+        zone = self._zone()
+        OwnershipProcessor('owner').process_source_zone(zone, [])
+
+        with zone_validators_snapshot():
+            Zone.enable_zone_validators({'strict'})
+            with self.assertLogs('Zone', level='WARNING') as logs:
+                zone.validate()
+            self.assertTrue(any('_owner.ns.sub' in m for m in logs.output))
+
+            zone.add_record(
+                Record.new(
+                    zone,
+                    'www.sub',
+                    {'type': 'A', 'ttl': 300, 'value': '1.2.3.6'},
+                )
+            )
+            with self.assertRaises(ValidationError) as ctx:
+                zone.validate()
+            self.assertIn('www.sub.unit.tests.', str(ctx.exception))
+
+    def test_alias_zone(self):
+        # no in-bailiwick glue here, it would be (accurately) flagged in the
+        # alias zone, see the docs
+        zone = Zone('unit.tests.', [])
+        for name, data in (
+            ('sub', {'type': 'NS', 'values': ['ns1.other.tests.']}),
+            ('www', {'type': 'A', 'value': '1.2.3.5'}),
+        ):
+            data['ttl'] = 300
+            zone.add_record(Record.new(zone, name, data))
+        OwnershipProcessor('owner').process_source_zone(zone, [])
+
+        # same as Manager._populate_and_plan's alias handling
+        alias = Zone('alias.tests.', [])
+        for _, records in zone._records.items():
+            for record in records:
+                alias.add_record(record.copy(zone=alias), lenient=False)
+        by_name = self._by_name(alias)
+        self.assertTrue(by_name['_owner.ns.sub'].lenient)
+        self.assertFalse(by_name['_owner.a.www'].lenient)
+
+        with zone_validators_snapshot():
+            Zone.enable_zone_validators({'strict'})
+            with self.assertLogs('Zone', level='WARNING') as logs:
+                alias.validate()
+            self.assertTrue(any('_owner.ns.sub' in m for m in logs.output))
