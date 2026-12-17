@@ -259,11 +259,13 @@ class TestDnskeyValue(TestCase):
         # dns.dnssec loads the optional cryptography package when it's
         # installed, and its deprecation warnings fail anything that treats
         # warnings as errors. The provider base class imports this module, so
-        # it has to stay out of everything loaded with it, as does the parent
-        # DS lookup the manager loads. Checked in a fresh interpreter since
-        # other tests may have loaded it already.
+        # it has to stay out of everything loaded with it, as do the parent DS
+        # lookup and the live checks the manager loads, the checks import it
+        # only when they verify signatures. Checked in a fresh interpreter
+        # since other tests may have loaded it already.
         code = (
             'import sys; import octodns.provider.base; import octodns.dnssec; '
+            'import octodns.dnssec_verify; '
             'loaded = [m for m in ("dns.dnssec", "cryptography") '
             'if m in sys.modules]; '
             'sys.exit(", ".join(loaded) or 0)'

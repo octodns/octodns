@@ -3947,6 +3947,8 @@ zones:
             'parent_ds_unverified': None,
             'parent_zone': 'tests.',
             'parent_zone_configured': False,
+            'checks': None,
+            'verdict': None,
         }
         entry.update(parent)
         return entry
@@ -4644,6 +4646,91 @@ zones:
         self.assertEqual([], dynamic['targets']['signer']['keys'])
         self.assertEqual([other], dynamic['parent_ds_unmatched'])
         self.assertEqual([unverified], dynamic['parent_ds_unverified'])
+
+    @patch('octodns.manager.verify_zone')
+    @patch('dns.resolver.resolve')
+    def test_dnssec_details_verify(self, resolve_mock, verify_mock):
+        manager = Manager(get_config_filename('dnssec-details.yaml'))
+        signer = manager.providers['signer']
+        ksk = self._dnssec_ksk('signed.tests.')['dnskey']
+        published = ksk.ds('signed.tests.')
+        resolve_mock.return_value = [
+            Rdata_from_text('IN', 'DS', published.to_rdata_text())
+        ]
+        checks = [{'id': 'chain', 'status': 'ok', 'summary': 'x'}]
+        verdict = {'status': 'secure', 'summary': 'y'}
+        verify_mock.return_value = (checks, verdict)
+
+        # without verify there are no checks
+        details = manager.dnssec_details(['signed.tests.'])
+        self.assertIsNone(details['signed.tests.']['checks'])
+        self.assertIsNone(details['signed.tests.']['verdict'])
+        verify_mock.assert_not_called()
+        resolve_mock.assert_not_called()
+
+        # verify implies check_parent, the parent's DS and the provider's
+        # keys and state go to the checks
+        details = manager.dnssec_details(['signed.tests.'], verify=True)
+        zone = details['signed.tests.']
+        self.assertEqual(checks, zone['checks'])
+        self.assertEqual(verdict, zone['verdict'])
+        self.assertEqual([published], zone['parent_ds'])
+        self.assertEqual('resolver', zone['parent_ds_method'])
+        verify_mock.assert_called_once_with(
+            'signed.tests.',
+            method='resolver',
+            keys=zone['targets']['signer']['keys'],
+            parent_ds=[published],
+            parent_ds_error=None,
+            signing=True,
+            enabled=True,
+            configured=True,
+            in_progress=False,
+        )
+
+        def verified(zone_name, **state):
+            verify_mock.reset_mock()
+            signer.dnssec_state[zone_name] = state
+            manager.dnssec_details([zone_name], verify=True)
+            return verify_mock.call_args.kwargs
+
+        # not signing, or unknown
+        self.assertIs(
+            False, verified('signed.tests.', signing=False)['signing']
+        )
+        self.assertIsNone(verified('signed.tests.', signing=None)['signing'])
+        # a change in progress goes to the checks too
+        kwargs = verified('signed.tests.', signing=False, in_progress=True)
+        self.assertIs(False, kwargs['signing'])
+        self.assertIs(True, kwargs['in_progress'])
+        kwargs = verified('signed.tests.', signing=True, in_progress=None)
+        self.assertIsNone(kwargs['in_progress'])
+
+        # a failed lookup and a target that failed
+        resolve_mock.side_effect = dns.resolver.NoNameservers()
+        with patch(
+            'helpers.DnssecProvider._dnssec_keys',
+            side_effect=Exception('forbidden'),
+        ):
+            kwargs = verified('signed.tests.', signing=True)
+        self.assertIsNone(kwargs['keys'])
+        self.assertIsNone(kwargs['signing'])
+        self.assertIsNone(kwargs['parent_ds'])
+        self.assertEqual(
+            'All nameservers failed to answer the query.',
+            kwargs['parent_ds_error'],
+        )
+
+        # no signing targets, dnssec.enabled not set
+        kwargs = verified('unset.tests.', signing=False)
+        self.assertEqual([], kwargs['keys'])
+        manager.config['zones']['unset.tests.']['targets'] = ['plain']
+        verify_mock.reset_mock()
+        manager.dnssec_details(['unset.tests.'], verify=True)
+        kwargs = verify_mock.call_args.kwargs
+        self.assertIsNone(kwargs['keys'])
+        self.assertIsNone(kwargs['signing'])
+        self.assertIsNone(kwargs['enabled'])
 
     def _dnssec_sync_with_processor(self, processor, existing_records):
         manager = Manager(get_config_filename('zone-dnssec-sync.yaml'))

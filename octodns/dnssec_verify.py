@@ -1,0 +1,1907 @@
+#
+# Checks a zone's DNSSEC setup with live DNS queries and explains the result
+#
+
+import re
+import warnings
+from datetime import datetime, timezone
+from importlib import import_module
+from logging import getLogger
+from time import time
+
+import dns.exception
+import dns.flags
+import dns.message
+import dns.name
+import dns.rcode
+import dns.rdataclass
+import dns.rdatatype
+import dns.resolver
+
+from .dnssec import EDNS_PAYLOAD, METHODS, NotDelegatedError, _IterativeLookup
+from .dnssec import parent_ds as parent_ds_lookup
+from .idna import idna_decode
+from .record.dnskey import DnskeyValue, parse_ds
+
+log = getLogger('DnssecVerify')
+
+# A signature expiring sooner than this, in seconds, is a warning, when
+# it's also in the last quarter of its validity period. Signers that sign
+# answers as they're asked for, e.g. Cloudflare, use validity periods of a
+# couple of days, their signatures are always about halfway through.
+SIGNATURE_EXPIRY_WARNING = 3 * 24 * 60 * 60
+
+# The statuses a check can have, most severe first.
+STATUSES = ('problem', 'warning', 'skipped', 'info', 'ok')
+
+# Each verdict's status.
+VERDICTS = (
+    'broken',
+    'unverified',
+    'undelegated',
+    'secure',
+    'pending',
+    'insecure',
+)
+
+# Said whenever the provider reports a DNSSEC change in progress.
+_IN_PROGRESS = (
+    'The provider is still applying a DNSSEC change, so these results may '
+    'shift. Run --verify again once it\'s done.'
+)
+
+# What happens to a signed zone whose config says not to sign it.
+_STOPPING = (
+    'dnssec.enabled is false, so signing is being turned off: the next '
+    'octodns-sync stops it once its safety checks pass, see Disabling DNSSEC '
+    'in the docs. Don\'t publish a DS record.'
+)
+
+
+def _stopping(zone):
+    # what's next for a zone whose config says not to sign it
+    if zone.changing:
+        return (
+            'The provider is already stopping it, run --verify again once '
+            'it\'s done. Don\'t publish a DS record.'
+        )
+    return _STOPPING
+
+
+# Why the nameserver checks don't run for a zone that isn't delegated.
+_UNDELEGATED_REASON = (
+    'The zone isn\'t delegated, so there are no nameservers to check from '
+    'the parent\'s side. Run --verify again once it is.'
+)
+
+# What to try when nameservers can't be asked directly.
+_DIRECT_HINT = (
+    'octoDNS asks each nameserver directly on port 53, over UDP and TCP. If '
+    'this network only allows DNS through its own resolvers, run --verify '
+    'from a host that can reach nameservers directly.'
+)
+
+_INSTALL_HINT = (
+    'Install it with pip install \'dnspython[dnssec]\' to check the '
+    'signatures, everything else is checked without it.'
+)
+
+# Terms that are explained the first time they appear in a zone's checks,
+# marked [[term]] in the text below: term -> (its words, the explanation's
+# key)
+_TERMS = {
+    'ds': ('DS record', 'ds'),
+    'dss': ('DS records', 'ds'),
+    'dnskey': ('DNSKEY records', 'dnskey'),
+    'rrsig': ('signatures', 'rrsig'),
+    'delegation': ('delegation', 'delegation'),
+    'bogus': ('bogus', 'bogus'),
+    'insecure': ('insecure', 'insecure'),
+    'validating': ('validating resolvers', 'validating'),
+    'sep': ('SEP flag', 'sep'),
+    'chain': ('chain of trust', 'chain'),
+}
+_GLOSSES = {
+    'ds': 'the record in the parent zone that tells validating resolvers '
+    'which of the zone\'s keys to trust',
+    'dnskey': 'the zone\'s public keys, served by its own nameservers',
+    'rrsig': 'RRSIG records, which let resolvers check that an answer came '
+    'from the key holder unchanged',
+    'delegation': 'the NS records at the parent that say which nameservers '
+    'serve the zone',
+    'bogus': 'validating resolvers refuse its answers, so it stops '
+    'resolving for their users',
+    'insecure': 'resolvers accept its answers without checking signatures',
+    'validating': 'DNS resolvers that check DNSSEC, used by a large share of '
+    'internet users',
+    'sep': 'Secure Entry Point, set on the keys meant to be referenced by a '
+    'DS record',
+    'chain': 'the DS record at the parent vouches for one of the zone\'s '
+    'keys, and that key signs the zone\'s other keys',
+}
+_TERM_RE = re.compile(r'\[\[(\w+)\]\]')
+
+
+def _gloss(text, seen):
+    '''
+    Replace the [[term]] markers in text with their words, explaining each
+    term the first time it's seen.
+    '''
+    if text is None:
+        return None
+
+    def replace(match):
+        words, key = _TERMS[match.group(1)]
+        if key in seen:
+            return words
+        seen.add(key)
+        return f'{words} ({_GLOSSES[key]})'
+
+    return _TERM_RE.sub(replace, text)
+
+
+def _check(id, status, summary, detail=None):
+    return {'id': id, 'status': status, 'summary': summary, 'detail': detail}
+
+
+def _list(items):
+    return ', '.join(str(i) for i in items)
+
+
+def _count(items, singular, plural):
+    return f'{len(items)} {singular if len(items) == 1 else plural}'
+
+
+def _when(timestamp):
+    return datetime.fromtimestamp(timestamp, timezone.utc).strftime(
+        '%Y-%m-%d %H:%M UTC'
+    )
+
+
+def _error(e):
+    if isinstance(e, dns.exception.Timeout):
+        return 'no answer, timed out'
+    return str(e) or e.__class__.__name__
+
+
+def _label(server):
+    return f'{server["name"]} ({server["address"]})'
+
+
+def _addresses(decoded_zone_name, ns_name, method):
+    '''
+    A nameserver's IPv4 and IPv6 addresses, looked up with the system's
+    resolver or, with ``authoritative``, from the root servers.
+
+    :raises dns.exception.DNSException: When neither lookup worked.
+    '''
+    lookup = _IterativeLookup(decoded_zone_name, context='verify')
+    addresses = []
+    error = None
+    for rdtype in (dns.rdatatype.A, dns.rdatatype.AAAA):
+        try:
+            if method == 'resolver':
+                answer = dns.resolver.resolve(ns_name.to_text(), rdtype)
+                addresses.extend(rdata.address for rdata in answer)
+            else:
+                addresses.extend(lookup._lookup_addresses(ns_name, rdtype, 1))
+        except (dns.resolver.NoAnswer, dns.resolver.NXDOMAIN):
+            continue
+        except dns.exception.DNSException as e:
+            error = e
+    if not addresses and error is not None:
+        raise error
+    return addresses
+
+
+def _resolver_parent_servers(name):
+    '''
+    Find the zone's parent zone and its servers' addresses with the
+    system's resolver, the closest ancestor of ``name`` that has NS records.
+    '''
+    parent = name.parent()
+    while True:
+        try:
+            answer = dns.resolver.resolve(parent.to_text(), 'NS')
+            break
+        except (dns.resolver.NoAnswer, dns.resolver.NXDOMAIN):
+            # past the root this raises dns.name.NoParent, a DNSException
+            parent = parent.parent()
+    addresses = []
+    for rdata in answer:
+        try:
+            addresses.extend(
+                _addresses(
+                    idna_decode(name.to_text()), rdata.target, 'resolver'
+                )
+            )
+        except dns.exception.DNSException as e:
+            log.info(
+                'verify: couldn\'t look up the addresses of %s: %s',
+                rdata.target,
+                _error(e),
+            )
+    if not addresses:
+        raise dns.exception.DNSException(
+            'the system\'s resolver found no addresses for the nameservers '
+            f'of the parent zone {parent}'
+        )
+    return parent, addresses
+
+
+def _ask(lookup, name, rdtype, address):
+    query = dns.message.make_query(
+        name, rdtype, use_edns=0, payload=EDNS_PAYLOAD, want_dnssec=True
+    )
+    query.flags &= ~dns.flags.RD
+    response = lookup._send(query, address)
+    rrset = response.get_rrset(response.answer, name, dns.rdataclass.IN, rdtype)
+    rrsig = response.get_rrset(
+        response.answer,
+        name,
+        dns.rdataclass.IN,
+        dns.rdatatype.RRSIG,
+        covers=rdtype,
+    )
+    return response, rrset, rrsig
+
+
+def _probe(decoded_zone_name, name, ns_name, address, in_parent):
+    '''
+    Ask one of the zone's nameservers, at one of its addresses, for the
+    zone's SOA, DNSKEY and NS records with their signatures, directly and
+    without recursion.
+    '''
+    server = {
+        'name': ns_name.to_text(),
+        'address': address,
+        'in_parent': in_parent,
+        'status': 'ok',
+        'error': None,
+        'soa': None,
+        'soa_rrsig': None,
+        'dnskey': None,
+        'dnskey_rrsig': None,
+        'ns': None,
+    }
+    lookup = _IterativeLookup(decoded_zone_name, context='verify')
+    rdtypes = (
+        (dns.rdatatype.SOA, 'soa'),
+        (dns.rdatatype.DNSKEY, 'dnskey'),
+        (dns.rdatatype.NS, 'ns'),
+    )
+    for rdtype, field in rdtypes:
+        type_text = dns.rdatatype.to_text(rdtype)
+        try:
+            response, rrset, rrsig = _ask(lookup, name, rdtype, address)
+        except OSError as e:
+            server['status'] = 'unreachable'
+            server['error'] = f'can\'t be reached from here: {e}'
+            break
+        except (EOFError, dns.exception.DNSException) as e:
+            server['status'] = 'no-answer'
+            server['error'] = f'{type_text} query: {_error(e)}'
+            break
+        rcode = response.rcode()
+        if not response.flags & dns.flags.AA or rcode != dns.rcode.NOERROR:
+            server['status'] = 'lame'
+            authority = (
+                '' if response.flags & dns.flags.AA else ' without authority'
+            )
+            server['error'] = (
+                f'answered the {type_text} query with '
+                f'{dns.rcode.to_text(rcode)}{authority}, it doesn\'t serve '
+                'the zone'
+            )
+            break
+        server[field] = rrset
+        if field != 'ns':
+            server[f'{field}_rrsig'] = rrsig
+    log.info(
+        'verify: zone=%s, %s (%s): %s%s',
+        decoded_zone_name,
+        server['name'],
+        address,
+        server['status'],
+        f', {server["error"]}' if server['error'] else '',
+    )
+    return server
+
+
+def observe(zone_name, method='resolver'):
+    '''
+    Look at a zone in live DNS: find its delegation at the parent and ask
+    each of its nameservers, those in the delegation and those in the
+    zone's own NS records, directly for the zone's SOA, DNSKEY and NS
+    records and their signatures.
+
+    With ``method`` ``authoritative`` the delegation and the nameservers'
+    addresses are found by following referrals from the root servers,
+    without the system's resolver, see
+    :func:`octodns.dnssec.authoritative_parent_ds`. With ``resolver`` the
+    system's resolver finds the parent zone's nameservers and the zone's
+    nameservers' addresses, and the parent's servers are then asked for the
+    delegation directly. Either way the zone's own nameservers are asked
+    directly, with the DO bit and without recursion, over UDP and over TCP
+    when a response is truncated, so that differences between them show.
+
+    :param zone_name: The zone's (IDNA encoded) name.
+    :type zone_name: str
+    :param method: ``resolver`` or ``authoritative``, see above.
+    :type method: str
+
+    :return: What was seen, a dict with:
+
+             - **delegation**: None if it couldn't be found, otherwise a dict
+               with **parent**, the parent zone's name, **nameservers**, the
+               names it delegates to, and **shared**, True when the parent's
+               servers serve the zone as well and answered from its apex.
+             - **delegation_error**: Why the delegation couldn't be found, a
+               str, otherwise None.
+             - **not_delegated**: None, unless the parent's authoritative
+               servers answered that the zone isn't delegated, then a dict
+               with **parent**, the name of the zone whose servers answered,
+               and **exists**, False when they said the name doesn't exist
+               at all.
+             - **nameserver_errors**: Nameserver name to why its addresses
+               couldn't be found.
+             - **servers**: One dict per nameserver address asked, with
+               **name**, **address**, **in_parent**, whether the name is in
+               the delegation, **status**, ``ok``, ``unreachable`` (it can't
+               be reached from this host at all, e.g. IPv6 without a route),
+               ``no-answer`` or ``lame`` (it answered but not
+               authoritatively for the zone), **error**, why when the status
+               isn't ``ok``, and the dnspython RRsets it answered with,
+               **soa**, **soa_rrsig**, **dnskey**, **dnskey_rrsig** and
+               **ns**, None when missing.
+    :rtype: dict
+    '''
+    decoded_zone_name = idna_decode(zone_name)
+    name = dns.name.from_text(zone_name)
+    observed = {
+        'delegation': None,
+        'delegation_error': None,
+        'not_delegated': None,
+        'nameserver_errors': {},
+        'servers': [],
+    }
+    try:
+        start = None
+        if method == 'resolver':
+            start = _resolver_parent_servers(name)
+        lookup = _IterativeLookup(decoded_zone_name, context='verify')
+        parent, ns_names, glue, shared = lookup.delegation(name, start=start)
+    except NotDelegatedError as e:
+        observed['delegation_error'] = str(e)
+        observed['not_delegated'] = {
+            'parent': e.parent.to_text(),
+            'exists': e.exists,
+        }
+        log.info(
+            'verify: zone=%s, not delegated: %s', decoded_zone_name, str(e)
+        )
+        return observed
+    except dns.exception.DNSException as e:
+        observed['delegation_error'] = _error(e)
+        log.info(
+            'verify: zone=%s, couldn\'t find the delegation: %s',
+            decoded_zone_name,
+            observed['delegation_error'],
+        )
+        return observed
+    observed['delegation'] = {
+        'parent': parent.to_text(),
+        'nameservers': [n.to_text() for n in ns_names],
+        'shared': shared,
+    }
+
+    def ask(ns_names, in_parent):
+        for ns_name in ns_names:
+            addresses = glue.get(ns_name)
+            if not addresses:
+                try:
+                    addresses = _addresses(decoded_zone_name, ns_name, method)
+                except dns.exception.DNSException as e:
+                    observed['nameserver_errors'][
+                        ns_name.to_text()
+                    ] = f'couldn\'t look up its addresses: {_error(e)}'
+                    continue
+                if not addresses:
+                    observed['nameserver_errors'][
+                        ns_name.to_text()
+                    ] = 'it has no addresses'
+                    continue
+            for address in addresses:
+                observed['servers'].append(
+                    _probe(decoded_zone_name, name, ns_name, address, in_parent)
+                )
+
+    ask(ns_names, True)
+    # nameservers in the zone's own NS records that the parent doesn't
+    # delegate to, resolvers may use them too
+    apex = set()
+    for server in observed['servers']:
+        for rdata in server['ns'] or []:
+            apex.add(rdata.target)
+    ask(sorted(apex - set(ns_names)), False)
+    return observed
+
+
+def _load_dnssec():
+    '''
+    dns.dnssec, imported only when signatures are checked: it loads the
+    optional cryptography package, whose deprecation warnings would fail
+    anything that treats warnings as errors. None when it can't be
+    imported.
+    '''
+    with warnings.catch_warnings():
+        warnings.simplefilter('ignore')
+        try:
+            return import_module('dns.dnssec')
+        except ImportError:
+            return None
+
+
+def _validate(dnssec, rrset, rrsig, dnskeys, now):
+    '''
+    Check one signature cryptographically, as of a time inside its validity
+    period, which is checked separately.
+
+    :return: ``valid``, ``invalid`` or ``unsupported`` when this dnspython
+             can't check the key's algorithm.
+    :raises ImportError: When cryptography isn't available.
+    '''
+    candidates = [
+        key
+        for key in dnskeys
+        if key.algorithm == rrsig.algorithm and _key_tag(key) == rrsig.key_tag
+    ]
+    policy = getattr(dnssec, 'default_policy', None)
+    if (
+        candidates
+        and policy is not None
+        and not any(policy.ok_to_validate(key) for key in candidates)
+    ):
+        return 'unsupported'
+    when = min(max(now, rrsig.inception), rrsig.expiration)
+    try:
+        dnssec.validate_rrsig(rrset, rrsig, {rrset.name: dnskeys}, now=when)
+    except dnssec.UnsupportedAlgorithm:
+        return 'unsupported'
+    except dnssec.ValidationFailure:
+        return 'invalid'
+    return 'valid'
+
+
+def _dnskey(rdata):
+    '''
+    A served DNSKEY as a :class:`DnskeyValue`, None when it isn't a valid
+    one, e.g. a protocol other than 3, which resolvers ignore.
+    '''
+    try:
+        return DnskeyValue(DnskeyValue.from_rdata_text(rdata.to_text()))
+    except ValueError:
+        return None
+
+
+def _key_tag(rdata):
+    value = _dnskey(rdata)
+    return None if value is None else value.key_tag
+
+
+class _Zone(object):
+    '''
+    The facts the checks share, worked out once from what was seen.
+    '''
+
+    def __init__(
+        self,
+        zone_name,
+        observed,
+        keys,
+        parent_ds,
+        signing,
+        enabled=None,
+        in_progress=None,
+    ):
+        self.zone_name = zone_name
+        self.observed = observed
+        self.keys = keys
+        self.parent_ds = parent_ds
+        self.signing = signing
+        self.enabled = enabled
+        # the provider is still applying a DNSSEC change
+        self.changing = in_progress is True
+        # the config says not to sign it, it's on the way to unsigned
+        self.stopping = enabled is False
+        # the provider's signing and settled but shows no keys, it doesn't
+        # expose them
+        self.keys_hidden = keys == [] and signing is True and not self.changing
+        servers = observed['servers']
+        self.answered = [s for s in servers if s['status'] == 'ok']
+        self.signed = []
+        self.unsigned = []
+        for server in self.answered:
+            if (
+                server['dnskey']
+                and server['dnskey_rrsig']
+                and server['soa']
+                and server['soa_rrsig']
+            ):
+                self.signed.append(server)
+            else:
+                self.unsigned.append(server)
+        # each signed server's keys, rdata text to the key
+        self.served = {}
+        for server in self.signed:
+            served = {}
+            for rdata in server['dnskey']:
+                value = _dnskey(rdata)
+                if value is not None:
+                    served[value.to_rdata_text()] = value
+            self.served[id(server)] = served
+        self.has_ds = bool(parent_ds)
+
+    def served_keys(self, server):
+        return self.served[id(server)]
+
+    def all_served(self):
+        ret = {}
+        for server in self.signed:
+            ret.update(self.served_keys(server))
+        return ret
+
+
+def _unsigned_reason(server):
+    if not server['dnskey']:
+        return 'no DNSKEY records'
+    if not server['dnskey_rrsig']:
+        return 'DNSKEY records without signatures'
+    return 'an SOA record without a signature'
+
+
+def _check_parent_ds(zone, parent_ds_error, method):
+    if zone.parent_ds is None:
+        if method == 'authoritative':
+            hint = (
+                'Make sure this host can reach nameservers on port 53, UDP '
+                'and TCP, or set manager.dnssec.ds_lookup to resolver.'
+            )
+        else:
+            hint = (
+                'Try again, or set manager.dnssec.ds_lookup to '
+                'authoritative to ask the parent\'s nameservers directly.'
+            )
+        return _check(
+            'parent-ds',
+            'skipped',
+            'Couldn\'t look up the zone\'s [[dss]] at the parent',
+            f'The lookup failed: {parent_ds_error}. Without it there\'s no '
+            'telling whether [[validating]] expect the zone to be signed, so '
+            f'the [[chain]] wasn\'t checked. {hint}',
+        )
+    if zone.parent_ds:
+        where = (
+            'the parent\'s nameservers'
+            if method == 'authoritative'
+            else 'the system\'s resolver, which may answer from its cache'
+        )
+        return _check(
+            'parent-ds',
+            'ok',
+            f'The parent has {_count(zone.parent_ds, "[[ds]]", "[[dss]]")} '
+            f'for the zone, found with {where}',
+        )
+    if zone.observed['not_delegated']:
+        return _check(
+            'parent-ds',
+            'ok',
+            'The parent has no [[ds]] for the zone, as expected while it '
+            'isn\'t delegated',
+        )
+    if zone.stopping and (zone.signed or zone.signing):
+        return _check(
+            'parent-ds',
+            'ok',
+            'The parent has no [[ds]] for the zone, as expected while signing '
+            'is being turned off',
+            _stopping(zone),
+        )
+    if zone.changing and (zone.signed or zone.signing):
+        return _check(
+            'parent-ds',
+            'info',
+            'The zone is signed but has no [[ds]] at the parent yet',
+            'Until the parent publishes a DS record for one of the zone\'s '
+            f'keys, resolvers treat the zone as [[insecure]]. {_IN_PROGRESS} '
+            'Don\'t publish a DS record before then.',
+        )
+    if zone.signed or zone.signing:
+        if zone.keys_hidden:
+            source = (
+                'a DS record for the zone\'s key signing key, from the '
+                'provider\'s console as the provider reports no keys,'
+            )
+        elif zone.keys == []:
+            source = (
+                'the DS records that octodns-dnssec --output-format records '
+                'shows once the provider reports its keys,'
+            )
+        else:
+            source = (
+                'the DS records that octodns-dnssec --output-format records '
+                'shows,'
+            )
+        return _check(
+            'parent-ds',
+            'info',
+            'The zone is signed but has no [[ds]] at the parent yet',
+            'Until the parent publishes a DS record for one of the zone\'s '
+            'keys, resolvers treat the zone as [[insecure]]. Next step: once '
+            f'there are no problems or warnings here, publish {source} at the '
+            'parent, usually through your registrar, then run --verify again.',
+        )
+    return _check(
+        'parent-ds',
+        'ok',
+        'The parent has no [[ds]] for the zone, as expected while it isn\'t '
+        'signed',
+    )
+
+
+def _check_parent_ds_digest(zone):
+    if not zone.parent_ds:
+        return None
+    bad = [
+        ds
+        for ds in zone.parent_ds
+        if ds.digest_type not in DnskeyValue.DS_DIGEST_TYPES
+    ]
+    if not bad:
+        return _check(
+            'parent-ds-digest',
+            'ok',
+            'Every [[ds]] at the parent uses a suitable digest type, SHA-256 '
+            'or SHA-384',
+        )
+    sha1 = all(ds.digest_type == 1 for ds in bad)
+    kind = 'a SHA-1 digest' if sha1 else 'an unsuitable digest type'
+    return _check(
+        'parent-ds-digest',
+        'warning',
+        f'The parent has a [[ds]] with {kind}',
+        f'{_list(ds.to_rdata_text() for ds in bad)}. SHA-1 (digest type 1) '
+        'and GOST (3) must not be used for DS records any more (RFC 8624), '
+        'some validating resolvers ignore them, and a zone whose only DS '
+        'records are ignored is treated as insecure. Publish a SHA-256 DS '
+        f'for the same key, {_ds_from(zone)}, and then remove this one at '
+        'the parent.',
+    )
+
+
+def _no_keys(zone, id, summary):
+    '''
+    The skipped check for a comparison with the provider's keys when there
+    are none to compare with, None when there are.
+    '''
+    if zone.keys is None:
+        detail = (
+            'The provider\'s keys aren\'t available: the zone has no signing '
+            'target, or getting its DNSSEC details failed.'
+        )
+    elif zone.keys_hidden:
+        detail = (
+            'The provider reports no keys for the zone, so there\'s nothing '
+            'to compare with. Some providers don\'t expose their keys, the '
+            'checks against what the nameservers serve still apply.'
+        )
+    elif not zone.keys:
+        detail = (
+            'The provider reports no keys for the zone, they aren\'t '
+            'available yet while it isn\'t signing it or is still applying '
+            'a DNSSEC change. Run octodns-dnssec again once signing is in '
+            'place. The checks against what the nameservers serve still '
+            'apply.'
+        )
+    else:
+        return None
+    return _check(id, 'skipped', summary, detail)
+
+
+def _ds_from(zone):
+    # where to get the DS record to publish
+    if zone.keys_hidden:
+        return (
+            'the provider reports no keys, so take it from the provider\'s '
+            'console'
+        )
+    if zone.keys == []:
+        return 'octodns-dnssec shows it once the provider reports its keys'
+    return 'octodns-dnssec shows it'
+
+
+def _key_matches(zone_name, key, ds):
+    if key['dnskey'] is not None:
+        return key['dnskey'].matches_ds(zone_name, ds) is True
+    return ds in key['ds']
+
+
+def _check_parent_ds_keys(zone):
+    if not zone.parent_ds:
+        return []
+    skipped = _no_keys(
+        zone,
+        'parent-ds-keys',
+        'The parent\'s [[dss]] weren\'t compared with the provider\'s keys',
+    )
+    if skipped:
+        return [skipped]
+    matched = {}
+    unmatched = []
+    unverified = []
+    for ds in zone.parent_ds:
+        keys = [k for k in zone.keys if _key_matches(zone.zone_name, k, ds)]
+        if keys:
+            matched[ds.to_rdata_text()] = keys
+        elif ds.digest_type in DnskeyValue.MATCH_DS_DIGEST_TYPES:
+            unmatched.append(ds)
+        else:
+            unverified.append(ds)
+    checks = []
+    if unmatched and not matched:
+        checks.append(
+            _check(
+                'parent-ds-keys',
+                'problem',
+                'None of the parent\'s [[dss]] match a key the provider '
+                'reports',
+                f'{_list(ds.to_rdata_text() for ds in unmatched)}. They\'re '
+                'likely for an old key or another provider\'s key. If the '
+                'zone\'s nameservers don\'t serve a key they match either, '
+                'see the chain check, the zone is [[bogus]]. Publish the DS '
+                'that octodns-dnssec shows for the provider\'s active key, '
+                'then remove these at the parent.',
+            )
+        )
+    elif unmatched:
+        checks.append(
+            _check(
+                'parent-ds-keys',
+                'warning',
+                f'{len(unmatched)} of the parent\'s [[dss]] match no key the '
+                'provider reports',
+                f'{_list(ds.to_rdata_text() for ds in unmatched)}. Resolvers '
+                'only need one DS that matches, so this isn\'t breaking '
+                'anything by itself, but it\'s likely left over from an old '
+                'key or another provider. Remove it at the parent once '
+                'you\'re sure nothing uses it.',
+            )
+        )
+    elif unverified:
+        checks.append(
+            _check(
+                'parent-ds-keys',
+                'warning',
+                'Some of the parent\'s [[dss]] can\'t be checked against the '
+                'provider\'s keys',
+                f'{_list(ds.to_rdata_text() for ds in unverified)}. Their '
+                'digest type isn\'t one octoDNS can check, SHA-1, SHA-256 or '
+                'SHA-384. Replace them with SHA-256 DS records.',
+            )
+        )
+    else:
+        checks.append(
+            _check(
+                'parent-ds-keys',
+                'ok',
+                'Every [[ds]] at the parent matches a key the provider '
+                'reports',
+            )
+        )
+    if matched:
+        checks.append(_check_parent_ds_key_state(matched))
+    return checks
+
+
+def _check_parent_ds_key_state(matched):
+    retired = []
+    unpublished = []
+    good = False
+    for ds, keys in matched.items():
+        states = {key['state'] for key in keys}
+        if states - {'retired', 'unpublished'}:
+            good = True
+        elif 'retired' in states:
+            retired.append(ds)
+        else:
+            unpublished.append(ds)
+    if not retired and not unpublished:
+        return _check(
+            'parent-ds-key-state',
+            'ok',
+            'The parent\'s [[dss]] point at keys the provider has in use',
+        )
+    parts = []
+    if retired:
+        parts.append(f'for retired keys: {_list(retired)}')
+    if unpublished:
+        parts.append(
+            'for keys that aren\'t in the zone\'s DNSKEY set: '
+            f'{_list(unpublished)}'
+        )
+    detail = f'The parent has DS records {"; ".join(parts)}. '
+    if good:
+        return _check(
+            'parent-ds-key-state',
+            'warning',
+            'The parent has a [[ds]] for a key the provider is retiring or '
+            'doesn\'t publish',
+            detail + 'Another DS points at a key in use, so the zone '
+            'validates. Once the key rollover is done, remove these at the '
+            'parent.',
+        )
+    return _check(
+        'parent-ds-key-state',
+        'problem',
+        'The parent\'s [[dss]] only point at keys the provider is retiring or '
+        'doesn\'t publish',
+        detail + 'When the provider stops publishing the key the zone '
+        'becomes [[bogus]]. Publish the DS for the provider\'s active key '
+        'now, octodns-dnssec shows it, and remove these once the new one is '
+        'live.',
+    )
+
+
+def _check_undelegated(zone):
+    not_delegated = zone.observed['not_delegated']
+    parent = not_delegated['parent']
+    zone_name = zone.zone_name
+    label = dns.name.from_text(zone_name).relativize(dns.name.from_text(parent))
+    if not_delegated['exists']:
+        found = (
+            f'The nameservers for {parent} answer for {zone_name} themselves '
+            f'and have no NS records for it'
+        )
+    else:
+        found = (
+            f'The nameservers for {parent} say {zone_name} doesn\'t exist, '
+            'there are no NS records for it'
+        )
+    octodns = (
+        f'If {parent} is managed with octoDNS, they go in its zone config as '
+        f'an NS record named {label}'
+    )
+    if zone.has_ds:
+        return _check(
+            'delegation',
+            'warning',
+            'The parent has a [[ds]] for the zone but doesn\'t delegate it',
+            f'{found}, so resolvers never reach the zone\'s nameservers and '
+            f'answer from {parent} instead. A DS record only means something '
+            'alongside a [[delegation]], so this one has no effect yet. Next '
+            f'step: add NS records for {zone_name} to {parent}, pointing at '
+            f'the signing provider\'s nameservers. {octodns}, next to the DS '
+            'record. If the zone isn\'t meant to be delegated, remove the DS '
+            'record instead.',
+        )
+    return _check(
+        'delegation',
+        'info',
+        'The zone isn\'t delegated from its parent',
+        f'{found}, so resolvers don\'t use the zone or its nameservers yet. '
+        f'Next step: add NS records for {zone_name} to {parent}, pointing at '
+        f'the provider\'s nameservers. {octodns}. Publish a DS record only '
+        'once the [[delegation]] is in place and --verify shows the zone '
+        'served signed.',
+    )
+
+
+def _undelegated_skip(id, summary):
+    return _check(id, 'skipped', summary, _UNDELEGATED_REASON)
+
+
+def _check_delegation(zone):
+    observed = zone.observed
+    delegation = observed['delegation']
+    if observed['not_delegated']:
+        return _check_undelegated(zone)
+    if delegation is None:
+        return _check(
+            'delegation',
+            'skipped',
+            'Couldn\'t find the zone\'s [[delegation]] at the parent',
+            f'The lookup failed: {observed["delegation_error"]}. '
+            'The zone\'s nameservers weren\'t checked. ' + _DIRECT_HINT,
+        )
+    parent = set(delegation['nameservers'])
+    if delegation['shared']:
+        return _check(
+            'delegation',
+            'info',
+            'The parent\'s nameservers serve the zone too, so its '
+            '[[delegation]] can\'t be seen on its own',
+            'They answered for the zone itself, with its own NS records, '
+            f'{_list(sorted(parent))}. Make sure the NS records at the '
+            'parent match these, e.g. in the parent zone\'s config.',
+        )
+    by_server = {}
+    for server in zone.answered:
+        if server['ns'] is not None:
+            names = tuple(sorted(r.target.to_text() for r in server['ns']))
+            by_server.setdefault(names, []).append(_label(server))
+    if not by_server:
+        return _check(
+            'delegation',
+            'skipped',
+            'Couldn\'t get the zone\'s own NS records from its nameservers',
+            'None of them answered for the zone, see the nameserver check, '
+            'so the parent\'s [[delegation]] couldn\'t be compared with them.',
+        )
+    apex = set()
+    for names in by_server:
+        apex.update(names)
+    notes = []
+    if parent - apex:
+        notes.append(f'Only at the parent: {_list(sorted(parent - apex))}.')
+    if apex - parent:
+        notes.append(f'Only in the zone: {_list(sorted(apex - parent))}.')
+    if len(by_server) > 1:
+        notes.append(
+            'The nameservers disagree about the zone\'s NS records: '
+            + '; '.join(
+                f'{_list(servers)} have {_list(names)}'
+                for names, servers in sorted(by_server.items())
+            )
+            + '.'
+        )
+    if notes:
+        return _check(
+            'delegation',
+            'warning',
+            'The nameservers in the parent\'s [[delegation]] don\'t match the '
+            'zone\'s own NS records',
+            ' '.join(notes) + ' Resolvers may use either list, so every '
+            'nameserver in both has to serve the zone, signed the same way '
+            'once there\'s a DS at the parent. Bring them in line: change the '
+            'parent\'s NS records through your registrar and the zone\'s own '
+            'NS records in your config. After a change, wait at least the '
+            'old NS records\' TTL before relying on it.',
+        )
+    return _check(
+        'delegation',
+        'ok',
+        'The parent\'s [[delegation]] matches the zone\'s own NS records, '
+        f'{_count(parent, "nameserver", "nameservers")}',
+    )
+
+
+def _check_nameservers_answer(zone):
+    observed = zone.observed
+    if observed['not_delegated']:
+        return _undelegated_skip(
+            'nameservers-answer', 'The zone\'s nameservers weren\'t checked'
+        )
+    if observed['delegation'] is None:
+        return None
+    servers = observed['servers']
+    if not zone.answered:
+        problems = [f'{_label(s)}: {s["error"]}' for s in servers]
+        problems.extend(
+            f'{name}: {error}'
+            for name, error in observed['nameserver_errors'].items()
+        )
+        return _check(
+            'nameservers-answer',
+            'skipped',
+            'None of the zone\'s nameservers answered for it',
+            f'{"; ".join(problems)}. Either they\'re all down or broken, '
+            'which would stop the zone resolving, or they can\'t be reached '
+            'from here. ' + _DIRECT_HINT,
+        )
+    failed = [
+        f'{_label(s)}: {s["error"]}'
+        for s in servers
+        if s['status'] in ('no-answer', 'lame')
+    ]
+    failed.extend(
+        f'{name}: {error}'
+        for name, error in observed['nameserver_errors'].items()
+    )
+    # nameservers none of whose addresses can be reached from here at all,
+    # one that also timed out or answered badly is listed above
+    statuses = {}
+    for server in servers:
+        statuses.setdefault(server['name'], set()).add(server['status'])
+    unchecked = sorted(
+        name for name, found in statuses.items() if found == {'unreachable'}
+    )
+    failed.extend(
+        f'{name}: none of its addresses can be reached from here, it wasn\'t '
+        'checked'
+        for name in unchecked
+    )
+    if failed:
+        return _check(
+            'nameservers-answer',
+            'warning',
+            'Some of the zone\'s nameservers didn\'t answer for it properly',
+            f'{"; ".join(failed)}. Resolvers that try these waste time '
+            'before trying the others, and if none of the others work the '
+            'zone stops resolving. Fix them, or take them out of the zone\'s '
+            '[[delegation]].',
+        )
+    unreachable = [s for s in servers if s['status'] == 'unreachable']
+    if unreachable:
+        return _check(
+            'nameservers-answer',
+            'info',
+            'Some nameserver addresses can\'t be reached from here and '
+            'weren\'t checked',
+            f'{_list(sorted(_label(s) for s in unreachable))}, often IPv6 '
+            'addresses on a host without IPv6. Every nameserver answered at '
+            'another address. Run --verify from a host that can reach them to '
+            'check those too.',
+        )
+    return _check(
+        'nameservers-answer',
+        'ok',
+        'Every nameserver address answered for the zone, '
+        f'{len(zone.answered)} in all',
+    )
+
+
+def _check_nameservers_signed(zone):
+    if zone.observed['not_delegated']:
+        return _undelegated_skip(
+            'nameservers-signed',
+            'Whether the nameservers serve the zone signed wasn\'t checked',
+        )
+    if not zone.answered:
+        return None
+    unsigned = [
+        f'{_label(s)} serves {_unsigned_reason(s)}' for s in zone.unsigned
+    ]
+    if not zone.signed:
+        if zone.has_ds:
+            return _check(
+                'nameservers-signed',
+                'problem',
+                'The parent has a [[ds]] but none of the nameservers serve '
+                'the zone signed',
+                f'{"; ".join(unsigned)}. [[validating]] expect '
+                '[[rrsig]] because of the DS record, find none, and treat '
+                'the zone as [[bogus]]. Finish turning signing on at the '
+                'provider whose nameservers these are, or remove the DS at '
+                'the parent.',
+            )
+        if zone.stopping and zone.signing:
+            return _check(
+                'nameservers-signed',
+                'info',
+                'None of the nameservers serve the zone signed, as expected '
+                'while signing is being turned off',
+                'The provider still reports it\'s signing the zone, it '
+                'should catch up. ' + _stopping(zone),
+            )
+        if zone.signing and zone.changing:
+            return _check(
+                'nameservers-signed',
+                'info',
+                'The provider reports it\'s signing the zone, but none of the '
+                'nameservers serve [[rrsig]] yet',
+                f'{_IN_PROGRESS} Don\'t publish a DS record before then.',
+            )
+        if zone.signing:
+            return _check(
+                'nameservers-signed',
+                'warning',
+                'The provider reports it\'s signing the zone, but none of the '
+                'nameservers serve [[rrsig]] yet',
+                'Signing may still be starting up at the provider, or the '
+                'zone\'s [[delegation]] points at nameservers that aren\'t '
+                'the signing provider\'s. Don\'t publish a DS record until '
+                'this passes.',
+            )
+        return _check(
+            'nameservers-signed',
+            'info',
+            'None of the nameservers serve the zone signed, it isn\'t signed',
+        )
+    if not zone.unsigned:
+        return _check(
+            'nameservers-signed',
+            'ok',
+            'Every nameserver address serves the zone signed, with [[dnskey]] '
+            f'and [[rrsig]], {len(zone.signed)} in all',
+        )
+    if zone.has_ds:
+        return _check(
+            'nameservers-signed',
+            'problem',
+            'Some nameservers serve the zone unsigned while the parent has a '
+            '[[ds]]',
+            f'{"; ".join(unsigned)}. Resolvers that reach them get answers '
+            'without signatures and treat the zone as [[bogus]], so it fails '
+            'for some users some of the time. This happens when more than '
+            'one provider serves the zone but only one signs it. Take the '
+            'unsigned provider\'s nameservers out of the zone\'s '
+            '[[delegation]], at the parent and in the zone\'s NS records, '
+            'or remove the DS until they\'re gone.',
+        )
+    if zone.changing or zone.stopping:
+        return _check(
+            'nameservers-signed',
+            'info',
+            'Some nameservers serve the zone unsigned',
+            f'{"; ".join(unsigned)}. That\'s harmless while there\'s no DS '
+            'record at the parent. '
+            + (_stopping(zone) if zone.stopping else _IN_PROGRESS),
+        )
+    return _check(
+        'nameservers-signed',
+        'warning',
+        'Some nameservers serve the zone unsigned',
+        f'{"; ".join(unsigned)}. That\'s harmless while there\'s no DS '
+        'record at the parent, but publishing one now would break the zone '
+        'for resolvers that reach these. Make sure only the signing '
+        'provider\'s nameservers are in the zone\'s [[delegation]] before you '
+        'publish a DS.',
+    )
+
+
+def _check_dnskey_consistent(zone):
+    if len(zone.signed) < 2:
+        return None
+    sets = {}
+    for server in zone.signed:
+        tags = tuple(
+            sorted(k.key_tag for k in zone.served_keys(server).values())
+        )
+        names = tuple(sorted(zone.served_keys(server)))
+        sets.setdefault(names, (tags, []))[1].append(_label(server))
+    if len(sets) == 1:
+        tags = next(iter(sets.values()))[0]
+        return _check(
+            'dnskey-consistent',
+            'ok',
+            'All nameservers serve the same [[dnskey]], key tags '
+            f'{_list(tags)}',
+        )
+    return _check(
+        'dnskey-consistent',
+        'warning',
+        'The nameservers serve different [[dnskey]]',
+        '; '.join(
+            f'{_list(servers)} serve key tags {_list(tags)}'
+            for tags, servers in sorted(sets.values())
+        )
+        + '. That\'s normal for a short while after a key change, while the '
+        'nameservers catch up. If it lasts, some nameservers aren\'t getting '
+        'the provider\'s updates or another signer serves them, and '
+        'resolvers get different answers depending on which one they ask.',
+    )
+
+
+def _plain_zsk(value):
+    # a zone key without SEP that isn't revoked
+    return (
+        bool(value.flags & DnskeyValue.ZONE_KEY_FLAG)
+        and not value.sep
+        and not value.flags & DnskeyValue.REVOKE_FLAG
+    )
+
+
+def _only_unreported_zsks(keys, extra):
+    '''
+    True when every served key the provider doesn't report is a plain zone
+    signing key and the provider reports no zone signing keys at all, it
+    only shows its key signing keys. A key reported only by its DS counts
+    as a key signing key.
+    '''
+    if not all(_plain_zsk(value) for value in extra):
+        return False
+    for key in keys:
+        if key['role'] == 'zsk':
+            return False
+        if key['dnskey'] is not None and not key['dnskey'].sep:
+            return False
+    return True
+
+
+def _check_dnskey_provider(zone):
+    if not zone.signed:
+        return None
+    skipped = _no_keys(
+        zone,
+        'dnskey-provider',
+        'The served [[dnskey]] weren\'t compared with the provider\'s keys',
+    )
+    if skipped:
+        return skipped
+    served = zone.all_served()
+    reported = set()
+    missing = []
+    for key in zone.keys:
+        if key['dnskey'] is not None:
+            found = key['dnskey'].to_rdata_text() in served
+            if found:
+                reported.add(key['dnskey'].to_rdata_text())
+        else:
+            found = False
+            for value in served.values():
+                if any(
+                    value.matches_ds(zone.zone_name, ds) for ds in key['ds']
+                ):
+                    reported.add(value.to_rdata_text())
+                    found = True
+        # a retired key may or may not still be in the DNSKEY RRset
+        if not found and key['state'] not in ('retired', 'unpublished'):
+            missing.append(key['key_tag'])
+    extra = [value for text, value in served.items() if text not in reported]
+    if not missing and extra and _only_unreported_zsks(zone.keys, extra):
+        # some providers' APIs, e.g. Route 53's, only show the key signing
+        # keys, the zone signing keys they serve aren't a mismatch
+        return _check(
+            'dnskey-provider',
+            'ok',
+            'The served [[dnskey]] match the keys the provider reports, it '
+            'doesn\'t report its zone signing keys, key tags '
+            f'{_list(sorted(value.key_tag for value in extra))}',
+        )
+    extra = sorted(value.key_tag for value in extra)
+    if not missing and not extra:
+        return _check(
+            'dnskey-provider',
+            'ok',
+            'The served [[dnskey]] match the keys the provider reports',
+        )
+    notes = []
+    if missing:
+        notes.append(
+            'The provider reports keys that the nameservers don\'t serve, key '
+            f'tags {_list(sorted(missing))}.'
+        )
+    if extra:
+        notes.append(
+            'The nameservers serve keys the provider doesn\'t report, key '
+            f'tags {_list(extra)}.'
+        )
+    return _check(
+        'dnskey-provider',
+        'warning',
+        'The served [[dnskey]] don\'t match the keys the provider reports',
+        ' '.join(notes) + ' This is usually a key rollover in progress, '
+        'another signer serving some of the nameservers, or the provider\'s '
+        'API lagging behind what it serves. Run this again in a while; if it '
+        'lasts, check the zone\'s keys in the provider\'s console.',
+    )
+
+
+def _ds_matches(zone, server):
+    '''
+    The parent's DS records that match a key the server serves, and notes
+    on those that only match a key that can't anchor the chain.
+    '''
+    matched = {}
+    notes = []
+    for ds in zone.parent_ds:
+        for value in zone.served_keys(server).values():
+            if not value.matches_ds(zone.zone_name, ds):
+                continue
+            if not value.flags & DnskeyValue.ZONE_KEY_FLAG:
+                notes.append(
+                    f'{ds.to_rdata_text()} matches key tag {value.key_tag}, '
+                    'which isn\'t a zone key, so resolvers ignore it'
+                )
+            elif value.flags & DnskeyValue.REVOKE_FLAG:
+                notes.append(
+                    f'{ds.to_rdata_text()} matches key tag {value.key_tag}, '
+                    'which is revoked'
+                )
+            else:
+                if not value.sep:
+                    notes.append(
+                        f'{ds.to_rdata_text()} matches key tag '
+                        f'{value.key_tag}, which doesn\'t have the [[sep]] '
+                        'set. Resolvers accept it, but it\'s usually a zone '
+                        'signing key, which providers change more often, '
+                        'check it\'s the key the provider means the DS for'
+                    )
+                matched[ds.to_rdata_text()] = value
+    return matched, notes
+
+
+def _check_chain(zone):
+    if zone.has_ds and zone.observed['not_delegated']:
+        return _undelegated_skip(
+            'chain',
+            'The parent\'s [[dss]] weren\'t checked against the keys the '
+            'nameservers serve',
+        )
+    if not zone.has_ds or not zone.signed:
+        return None
+    broken = []
+    stale = set()
+    notes = []
+    for server in zone.signed:
+        matched, server_notes = _ds_matches(zone, server)
+        for note in server_notes:
+            if note not in notes:
+                notes.append(note)
+        if not matched:
+            broken.append(_label(server))
+        for ds in zone.parent_ds:
+            if ds.to_rdata_text() not in matched:
+                stale.add(ds.to_rdata_text())
+    unverifiable = [
+        ds.to_rdata_text()
+        for ds in zone.parent_ds
+        if ds.digest_type not in DnskeyValue.MATCH_DS_DIGEST_TYPES
+    ]
+    if unverifiable:
+        notes.append(
+            f'{_list(unverifiable)} can\'t be checked, its digest type '
+            'isn\'t SHA-1, SHA-256 or SHA-384'
+        )
+    extra = f' Notes: {"; ".join(notes)}.' if notes else ''
+    if broken:
+        where = (
+            'the nameservers serve'
+            if len(broken) == len(zone.signed)
+            else f'these nameservers serve: {_list(broken)}'
+        )
+        return _check(
+            'chain',
+            'problem',
+            (
+                'None of the parent\'s [[dss]] match a key the nameservers serve'
+                if len(broken) == len(zone.signed)
+                else 'Some nameservers don\'t serve a key the parent\'s [[dss]] '
+                'match'
+            ),
+            f'None of the parent\'s DS records match a key {where}, so '
+            '[[validating]] can\'t follow the [[chain]] and treat the zone as '
+            '[[bogus]]. The DS is usually for an old key or another '
+            'provider\'s key. Publish the DS for the current key, '
+            f'{_ds_from(zone)}, and remove the old one at the parent.' + extra,
+        )
+    if stale:
+        return _check(
+            'chain',
+            'warning',
+            f'{len(stale)} of the parent\'s [[dss]] match no key the '
+            'nameservers serve',
+            f'{_list(sorted(stale))}. Another DS matches, so the zone '
+            'validates, but this one is likely left over from an old key. '
+            'Remove it at the parent unless a key rollover that needs it is '
+            'under way.' + extra,
+        )
+    if notes:
+        return _check(
+            'chain',
+            'warning',
+            'The parent\'s [[dss]] match served keys, with a caveat',
+            f'{"; ".join(notes)}.',
+        )
+    return _check(
+        'chain',
+        'ok',
+        'Every [[ds]] at the parent matches a key the nameservers serve, so '
+        'the [[chain]] holds',
+    )
+
+
+def _check_signatures(zone, dnssec, now):
+    '''
+    The DNSKEY and SOA signature checks, cryptographic, and the signatures'
+    validity periods, which don't need cryptography.
+    '''
+    if not zone.signed:
+        return []
+    checks = []
+    if dnssec is None:
+        checks.extend(_signatures_skipped())
+    else:
+        try:
+            checks.extend(_check_signed(zone, dnssec, now))
+        except ImportError:
+            checks.extend(_signatures_skipped())
+    checks.append(_check_validity(zone, now))
+    return checks
+
+
+def _signatures_skipped():
+    return [
+        _check(
+            'dnskey-signature',
+            'skipped',
+            'The [[rrsig]] weren\'t checked, the optional cryptography '
+            'package isn\'t installed',
+            _INSTALL_HINT,
+        ),
+        _check(
+            'soa-signature',
+            'skipped',
+            'The SOA record\'s signature wasn\'t checked, the optional '
+            'cryptography package isn\'t installed',
+            _INSTALL_HINT,
+        ),
+    ]
+
+
+def _results(dnssec, server, field, now):
+    rrset = server[field]
+    return [
+        (rrsig, _validate(dnssec, rrset, rrsig, server['dnskey'], now))
+        for rrsig in server[f'{field}_rrsig']
+    ]
+
+
+def _check_signed(zone, dnssec, now):
+    dnskey_bad = []
+    dnskey_unsupported = []
+    soa_bad = []
+    soa_unsupported = []
+    for server in zone.signed:
+        anchors = None
+        if zone.has_ds:
+            matched, _ = _ds_matches(zone, server)
+            anchors = {(v.key_tag, v.algorithm) for v in matched.values()}
+        results = _results(dnssec, server, 'dnskey', now)
+        valid = [
+            rrsig
+            for rrsig, result in results
+            if result == 'valid'
+            and (anchors is None or (rrsig.key_tag, rrsig.algorithm) in anchors)
+        ]
+        if not valid:
+            if any(result == 'unsupported' for _, result in results):
+                dnskey_unsupported.append(_label(server))
+            else:
+                dnskey_bad.append(_label(server))
+        results = _results(dnssec, server, 'soa', now)
+        if not any(result == 'valid' for _, result in results):
+            if any(result == 'unsupported' for _, result in results):
+                soa_unsupported.append(_label(server))
+            else:
+                soa_bad.append(_label(server))
+
+    severity = 'problem' if zone.has_ds else 'warning'
+    consequence = (
+        'so [[validating]] treat the zone as [[bogus]]'
+        if zone.has_ds
+        else 'which would make the zone [[bogus]] once a DS record is '
+        'published'
+    )
+    checks = []
+    signer = (
+        'the key the parent\'s [[ds]] points at'
+        if zone.has_ds
+        else 'one of the zone\'s keys'
+    )
+    if dnskey_bad:
+        checks.append(
+            _check(
+                'dnskey-signature',
+                severity,
+                f'The [[dnskey]] aren\'t validly signed by {signer}',
+                f'On {_list(dnskey_bad)}. Resolvers check this signature '
+                f'first, {consequence}. If the zone\'s keys just changed, '
+                'the provider may still be re-signing; if it lasts, contact '
+                'the provider.',
+            )
+        )
+    elif dnskey_unsupported:
+        checks.append(
+            _check(
+                'dnskey-signature',
+                'skipped',
+                'The [[dnskey]]\' signatures use an algorithm this dnspython '
+                'can\'t check',
+                f'On {_list(dnskey_unsupported)}. Many resolvers no longer '
+                'support old algorithms either and treat the zone as '
+                'insecure, consider moving to algorithm 13 (ECDSA P-256).',
+            )
+        )
+    else:
+        checks.append(
+            _check(
+                'dnskey-signature',
+                'ok',
+                f'The [[dnskey]] are validly signed by {signer}',
+            )
+        )
+    if soa_bad:
+        checks.append(
+            _check(
+                'soa-signature',
+                severity,
+                'The SOA record isn\'t validly signed by one of the zone\'s '
+                'keys',
+                f'On {_list(soa_bad)}. The SOA record stands for the zone\'s '
+                f'records in general, {consequence}. Contact the provider.',
+            )
+        )
+    elif soa_unsupported:
+        checks.append(
+            _check(
+                'soa-signature',
+                'skipped',
+                'The SOA record\'s signature uses an algorithm this '
+                'dnspython can\'t check',
+                f'On {_list(soa_unsupported)}.',
+            )
+        )
+    else:
+        checks.append(
+            _check(
+                'soa-signature',
+                'ok',
+                'The SOA record is validly signed by one of the zone\'s keys',
+            )
+        )
+    return checks
+
+
+def _check_validity(zone, now):
+    expired = set()
+    future = set()
+    soon = set()
+    earliest = None
+    for server in zone.signed:
+        for field in ('dnskey_rrsig', 'soa_rrsig'):
+            for rrsig in server[field]:
+                type_text = dns.rdatatype.to_text(rrsig.type_covered)
+                what = f'{type_text} signature by key tag {rrsig.key_tag}'
+                if rrsig.expiration < now:
+                    expired.add(f'{what} expired {_when(rrsig.expiration)}')
+                elif rrsig.inception > now:
+                    future.add(
+                        f'{what} only valid from {_when(rrsig.inception)}'
+                    )
+                elif (
+                    rrsig.expiration - now < SIGNATURE_EXPIRY_WARNING
+                    and (rrsig.expiration - now) * 4
+                    < rrsig.expiration - rrsig.inception
+                ):
+                    soon.add(f'{what} expires {_when(rrsig.expiration)}')
+                if earliest is None or rrsig.expiration < earliest:
+                    earliest = rrsig.expiration
+    severity = 'problem' if zone.has_ds else 'warning'
+    if expired or future:
+        notes = sorted(expired) + sorted(future)
+        return _check(
+            'signature-validity',
+            severity,
+            'Some of the zone\'s [[rrsig]] are expired or not valid yet',
+            f'{"; ".join(notes)}. Resolvers refuse signatures outside their '
+            'validity period'
+            + (
+                ', so the zone is [[bogus]] for them.'
+                if zone.has_ds
+                else ', so the zone would be bogus once a DS record is '
+                'published.'
+            )
+            + ' The provider re-signs the zone regularly, a signature that '
+            'isn\'t valid yet usually means this host\'s or the signer\'s '
+            'clock is wrong, an expired one that re-signing has stopped. '
+            'Contact the provider.',
+        )
+    if soon:
+        return _check(
+            'signature-validity',
+            'warning',
+            'Some of the zone\'s [[rrsig]] expire within 3 days',
+            f'{"; ".join(sorted(soon))}. Providers normally re-sign well '
+            'before then; if this is still the case tomorrow, re-signing may '
+            'have stopped, contact the provider before they expire.',
+        )
+    return _check(
+        'signature-validity',
+        'ok',
+        'All of the zone\'s [[rrsig]] are in their validity period, the '
+        f'first expires {_when(earliest)}',
+    )
+
+
+def _check_config(zone, enabled):
+    if not zone.answered:
+        return None
+    value = 'not set' if enabled is None else str(enabled).lower()
+    if enabled is not True and zone.has_ds:
+        if not zone.signed:
+            return _check(
+                'config',
+                'problem',
+                f'dnssec.enabled is {value} and the zone isn\'t signed, but '
+                'the parent has a [[ds]]',
+                'Resolvers expect signatures because of the DS record and '
+                'treat the unsigned zone as [[bogus]]. Remove the DS at the '
+                'parent, or set dnssec.enabled: true and sync to sign the '
+                'zone again.',
+            )
+        if enabled is False:
+            return _check(
+                'config',
+                'warning',
+                'dnssec.enabled is false, but the parent still has a [[ds]]',
+                'Signing can\'t stop safely while the DS record is there. '
+                'Remove it at the parent and wait at least its TTL first; '
+                'octodns-sync refuses to stop signing while it finds a DS.',
+            )
+    if enabled is True and not zone.signed and zone.changing:
+        return _check(
+            'config',
+            'info',
+            'dnssec.enabled is true and the provider is still turning signing '
+            'on',
+            _IN_PROGRESS,
+        )
+    if enabled is False and not zone.has_ds and zone.signed:
+        return _check(
+            'config',
+            'info',
+            'dnssec.enabled is false and the zone is still signed, signing is '
+            'being turned off',
+            'With no DS record at the parent that\'s the expected step on the '
+            'way to unsigned. ' + _stopping(zone),
+        )
+    if enabled is True and not zone.signed and zone.signing is not True:
+        return _check(
+            'config',
+            'info',
+            'dnssec.enabled is true, but the zone isn\'t signed yet',
+            'Next step: run octodns-sync to turn signing on at the provider, '
+            'then run --verify again. Some providers take a while.',
+        )
+    return _check(
+        'config',
+        'ok',
+        f'dnssec.enabled ({value}) is consistent with what the nameservers '
+        'serve',
+    )
+
+
+def _verdict(zone, checks):
+    by_id = {check['id']: check for check in checks}
+    if zone.observed['not_delegated']:
+        summary = (
+            'Not delegated: the parent zone has no NS records for the zone, '
+            'so resolvers don\'t use it.'
+        )
+        if zone.has_ds:
+            summary += (
+                ' The [[ds]] at the parent has no effect until it\'s '
+                'delegated.'
+            )
+        summary += ' Next step: add the NS records at the parent.'
+        if any(check['status'] == 'problem' for check in checks):
+            summary += ' Fix the problems below first.'
+        return 'undelegated', summary
+    for check in checks:
+        if check['status'] == 'problem':
+            return 'broken', f'Broken: {check["summary"]}.'
+    for id in ('parent-ds', 'delegation', 'nameservers-answer'):
+        check = by_id.get(id)
+        if check and check['status'] == 'skipped':
+            return 'unverified', f'Couldn\'t be verified: {check["summary"]}.'
+    if zone.has_ds:
+        for id in ('dnskey-signature', 'soa-signature'):
+            if by_id[id]['status'] == 'skipped':
+                return (
+                    'unverified',
+                    'Not fully verified: the parent\'s [[dss]] match the '
+                    'served keys, but '
+                    + by_id[id]['summary'][0].lower()
+                    + by_id[id]['summary'][1:]
+                    + '.',
+                )
+        return (
+            'secure',
+            'Secure: the zone is signed and the [[chain]] from the parent '
+            'checks out, so [[validating]] will accept its answers.',
+        )
+    if zone.signed and zone.stopping:
+        return (
+            'insecure',
+            'Signed but no [[ds]] at the parent: the zone is [[insecure]], '
+            'and signing is being turned off as dnssec.enabled is false. '
+            + (
+                'The provider is already stopping it, run --verify again '
+                'once it\'s done.'
+                if zone.changing
+                else 'Next step: octodns-sync stops signing once its safety '
+                'checks pass.'
+            )
+            + ' Don\'t publish a DS record.',
+        )
+    if zone.signed:
+        next_step = (
+            f'{_IN_PROGRESS} Don\'t publish the DS record before then.'
+            if zone.changing
+            else 'Next step: publish the DS record at the parent.'
+        )
+        return (
+            'pending',
+            'Signed, but not validated yet: there\'s no [[ds]] at the '
+            f'parent, so resolvers treat the zone as [[insecure]]. {next_step}',
+        )
+    if zone.changing:
+        return (
+            'insecure',
+            'Not signed and no [[ds]] at the parent: the zone is [[insecure]] '
+            f'for now. {_IN_PROGRESS}',
+        )
+    if zone.enabled is True:
+        return (
+            'insecure',
+            'Not signed yet and no [[ds]] at the parent: the zone is '
+            '[[insecure]] until signing is turned on, see the config check.',
+        )
+    return (
+        'insecure',
+        'Not signed and no [[ds]] at the parent: the zone is [[insecure]], '
+        'which is fine if you don\'t want DNSSEC.',
+    )
+
+
+def evaluate(
+    zone_name,
+    observed,
+    keys=None,
+    parent_ds=None,
+    parent_ds_error=None,
+    method='resolver',
+    signing=None,
+    enabled=None,
+    configured=False,
+    now=None,
+    in_progress=None,
+):
+    '''
+    Run the checks on what :func:`observe` saw, see :func:`verify_zone`
+    for the arguments and what's returned.
+    '''
+    if now is None:
+        now = time()
+    not_delegated = observed['not_delegated']
+    if parent_ds is None and not_delegated and not not_delegated['exists']:
+        # the parent's servers said the name doesn't exist, so there's no DS
+        # for it there either, whatever made the DS lookup fail
+        parent_ds = []
+    if parent_ds is not None:
+        parent_ds = [parse_ds(ds, strict=False) for ds in parent_ds]
+    zone = _Zone(
+        zone_name,
+        observed,
+        keys,
+        parent_ds,
+        signing,
+        enabled=enabled if configured else None,
+        in_progress=in_progress,
+    )
+    dnssec = _load_dnssec() if zone.signed else None
+
+    checks = [
+        _check_parent_ds(zone, parent_ds_error, method),
+        _check_delegation(zone),
+        _check_nameservers_answer(zone),
+        _check_nameservers_signed(zone),
+        _check_chain(zone),
+        *_check_signatures(zone, dnssec, now),
+        _check_dnskey_consistent(zone),
+        _check_dnskey_provider(zone),
+        *_check_parent_ds_keys(zone),
+        _check_parent_ds_digest(zone),
+    ]
+    if configured:
+        checks.append(_check_config(zone, enabled))
+    checks = [check for check in checks if check is not None]
+    status, summary = _verdict(zone, checks)
+
+    # non-ok checks first, most severe first, then the ones that passed,
+    # with each term explained the first time it shows, verdict first
+    checks.sort(key=lambda check: STATUSES.index(check['status']))
+    seen = set()
+    verdict = {'status': status, 'summary': _gloss(summary, seen)}
+    for check in checks:
+        check['summary'] = _gloss(check['summary'], seen)
+        check['detail'] = _gloss(check['detail'], seen)
+    return checks, verdict
+
+
+def verify_zone(
+    zone_name,
+    method='resolver',
+    keys=None,
+    parent_ds=None,
+    parent_ds_error=None,
+    signing=None,
+    enabled=None,
+    configured=False,
+    now=None,
+    in_progress=None,
+):
+    '''
+    Check a zone's DNSSEC setup with live DNS queries, see :func:`observe`,
+    and explain the result in plain words.
+
+    Nothing here needs a provider: without ``keys`` the checks that compare
+    the served zone and the parent with the provider's keys are skipped.
+
+    :param zone_name: The zone's (IDNA encoded) name.
+    :type zone_name: str
+    :param method: How to make the queries, ``resolver`` or
+                   ``authoritative``, see :func:`observe` and
+                   ``manager.dnssec.ds_lookup``.
+    :type method: str
+    :param keys: The provider's keys for the zone, as
+                 :meth:`octodns.provider.base.BaseProvider.dnssec_keys`
+                 returns them, None when they aren't known.
+    :type keys: list[dict] or None
+    :param parent_ds: The zone's DS records at its parent,
+                      :class:`octodns.record.ds.DsValue` or RDATA text.
+                      Looked up with :func:`octodns.dnssec.parent_ds` when
+                      neither it nor ``parent_ds_error`` is given.
+    :type parent_ds: list or None
+    :param parent_ds_error: Why looking up the parent's DS records failed.
+    :type parent_ds_error: str or None
+    :param signing: Whether the provider reports signing the zone, None if
+                    unknown.
+    :type signing: bool or None
+    :param enabled: The zone's ``dnssec.enabled``, None when it isn't set.
+    :type enabled: bool or None
+    :param configured: Whether ``enabled`` comes from an octoDNS config, the
+                       ``config`` check only runs then.
+    :type configured: bool
+    :param now: The time to check signatures' validity periods against, in
+                seconds since the epoch, the current time by default.
+    :type now: int or None
+    :param in_progress: Whether the provider reports a DNSSEC change still
+                        being applied, None if unknown. While one is, the
+                        checks don't advise syncing or publishing a DS.
+    :type in_progress: bool or None
+
+    :return: The checks and the verdict. Each check is a dict with **id**,
+             a stable identifier, **status**, one of ``problem``,
+             ``warning``, ``skipped``, ``info`` or ``ok``, **summary**, a
+             line, and **detail**, what it means and what to do, None for
+             most that passed. Checks are ordered most severe first. The
+             verdict is a dict with **status**, one of ``broken``,
+             ``unverified``, ``undelegated``, ``secure``, ``pending`` or
+             ``insecure``, and **summary**. See the DNSSEC docs for every check.
+    :rtype: tuple(list[dict], dict)
+
+    :raises ValueError: When ``method`` isn't a known lookup method.
+    '''
+    if method not in METHODS:
+        raise ValueError(f'Unknown DS lookup method: {method}')
+    log.info(
+        'verify_zone: zone=%s, method=%s, making live DNS queries',
+        idna_decode(zone_name),
+        method,
+    )
+    if parent_ds is None and parent_ds_error is None:
+        try:
+            parent_ds = [
+                parse_ds(ds, strict=False)
+                for ds in parent_ds_lookup(zone_name, method)
+            ]
+        except dns.exception.DNSException as e:
+            parent_ds_error = str(e) or e.__class__.__name__
+        except ValueError as e:
+            parent_ds_error = f'unparseable DS at the parent: {e}'
+    observed = observe(zone_name, method)
+    return evaluate(
+        zone_name,
+        observed,
+        keys=keys,
+        parent_ds=parent_ds,
+        parent_ds_error=parent_ds_error,
+        method=method,
+        signing=signing,
+        enabled=enabled,
+        configured=configured,
+        now=now,
+        in_progress=in_progress,
+    )

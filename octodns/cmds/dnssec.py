@@ -22,6 +22,17 @@ from octodns.yaml import safe_dump
 _natural = natsort_keygen()
 
 
+def _no_keys_note(state):
+    # a target that's signing without reporting keys may never report any,
+    # some providers don't expose them
+    if state['signing']:
+        return (
+            'No keys reported, the provider may not expose them: take the '
+            'zone\'s DS record from its console'
+        )
+    return 'No keys reported yet'
+
+
 def _yes_no(value):
     if value is None:
         return 'unknown'
@@ -81,6 +92,54 @@ def _comment(text):
     return [f'# {line}' for line in wrap(text, 78, break_long_words=False)]
 
 
+def _wrap(text, indent, hanging=2):
+    return wrap(
+        text,
+        80,
+        initial_indent=' ' * indent,
+        subsequent_indent=' ' * (indent + hanging),
+        break_long_words=False,
+        break_on_hyphens=False,
+    )
+
+
+# how each check status is labelled and counted, most severe first
+_STATUS_LABELS = {
+    'problem': ('Problem', 'problem', 'problems'),
+    'warning': ('Warning', 'warning', 'warnings'),
+    'skipped': ('Skipped', 'skipped', 'skipped'),
+    'info': ('Info', 'info', 'info'),
+    'ok': ('Passed', 'passed', 'passed'),
+}
+
+
+def _checks_text(zone):
+    '''
+    A zone's verdict and checks, see :func:`to_text`.
+    '''
+    lines = _wrap(f'Verdict: {zone["verdict"]["summary"]}', 2, 4)
+    counts = []
+    for status, (_, singular, plural) in _STATUS_LABELS.items():
+        count = sum(1 for c in zone['checks'] if c['status'] == status)
+        if count:
+            counts.append(f'{count} {singular if count == 1 else plural}')
+    lines.append(f'  Checks: {", ".join(counts)}')
+    passed = []
+    for check in zone['checks']:
+        if check['status'] == 'ok':
+            passed.append(check)
+            continue
+        label = _STATUS_LABELS[check['status']][0]
+        lines.extend(_wrap(f'{label}: {check["summary"]}', 4, 4))
+        if check['detail']:
+            lines.extend(_wrap(check['detail'], 6, 0))
+    if passed:
+        lines.append('    Passed:')
+        for check in passed:
+            lines.extend(_wrap(check['summary'], 6))
+    return lines
+
+
 def _parent_lookup(zone):
     if zone['parent_ds_error']:
         return f'Parent DS lookup failed: {zone["parent_ds_error"]}'
@@ -129,9 +188,12 @@ def to_json(details):
     return ret
 
 
-def to_text(details, check_parent):
+def to_text(details, check_parent, verify=False):
     '''
     Render :meth:`octodns.manager.Manager.dnssec_details` output as text.
+    With ``verify`` each zone's verdict and checks come right after its
+    header, the problems, warnings and other findings with their details,
+    then the summaries of those that passed.
     '''
     lines = []
     for zone_name, zone in details.items():
@@ -140,6 +202,8 @@ def to_text(details, check_parent):
         if decoded != zone_name:
             header += f' ({decoded})'
         lines.append(header)
+        if verify:
+            lines.extend(_checks_text(zone))
         enabled = zone['enabled']
         enabled = 'not set' if enabled is None else str(enabled).lower()
         lines.append(f'  dnssec.enabled: {enabled}')
@@ -163,9 +227,14 @@ def to_text(details, check_parent):
                 '    DS withdrawal requested: '
                 f'{_yes_no(state["ds_withdrawal_requested"])}'
             )
+            # None only means the provider doesn't report it
+            parent_ds_seen = state['parent_ds_seen']
+            if parent_ds_seen is None:
+                parent_ds_seen = f'not reported by {target_id}'
+            else:
+                parent_ds_seen = _yes_no(parent_ds_seen)
             lines.append(
-                '    Parent DS seen by the provider: '
-                f'{_yes_no(state["parent_ds_seen"])}'
+                f'    Parent DS seen by the provider: {parent_ds_seen}'
             )
             lines.append(
                 f'    Can stop signing: {_yes_no(state["can_stop_signing"])}'
@@ -173,13 +242,17 @@ def to_text(details, check_parent):
             if state['provider_state'] is not None:
                 lines.append(f'    Provider state: {state["provider_state"]}')
             if not target['keys']:
-                lines.append('    No keys reported yet')
+                lines.append(f'    {_no_keys_note(state)}')
             for key in target['keys']:
                 dnskey = key['dnskey']
+                key_state = (
+                    f'state {key["state"]}'
+                    if key['state']
+                    else f'state not reported by {target_id}'
+                )
                 lines.append(
                     f'    Key {key["role"]}, key tag {key["key_tag"]}, '
-                    f'algorithm {key["algorithm"]}, '
-                    f'state {key["state"] or "unknown"}'
+                    f'algorithm {key["algorithm"]}, {key_state}'
                 )
                 if dnskey is None:
                     lines.append('      DNSKEY not available from the provider')
@@ -224,10 +297,17 @@ def to_text(details, check_parent):
         'nameservers are in the zone\'s delegation, since every nameserver '
         'there has to serve the signed zone.'
     )
+    if not check_parent and not verify:
+        lines.append(
+            'The parent and the served zone weren\'t checked: add '
+            '--check-parent to look up each zone\'s DS records at its parent, '
+            'or --verify to also check its delegation, nameservers, keys and '
+            'signatures with live DNS queries.'
+        )
     return '\n'.join(lines) + '\n'
 
 
-def _zone_records(zone_name, zone, check_parent):
+def _zone_records(zone_name, zone, check_parent, verify=False):
     '''
     One zone's fragment for :func:`to_records`, its record's name, the
     decoded name relative to its parent zone, and its lines.
@@ -244,6 +324,12 @@ def _zone_records(zone_name, zone, check_parent):
     if decoded != zone_name:
         header += f' ({decoded})'
     lines = _comment(header)
+    if verify:
+        lines.extend(_comment(f'Verdict: {zone["verdict"]["summary"]}'))
+        for check in zone['checks']:
+            if check['status'] in ('problem', 'warning'):
+                label = _STATUS_LABELS[check['status']][0]
+                lines.extend(_comment(f'{label}: {check["summary"]}'))
 
     # the DS records to publish, by target, and every other one's reason
     publish = []
@@ -263,7 +349,8 @@ def _zone_records(zone_name, zone, check_parent):
             )
             continue
         if not target['keys']:
-            notes.append(f'Target {target_id}: no keys reported yet.')
+            note = _no_keys_note(target['state'])
+            notes.append(f'Target {target_id}: {note[0].lower()}{note[1:]}.')
         for key in target['keys']:
             for ds in key['ds']:
                 blocker = publish_blocker(target['state'], key, ds)
@@ -359,7 +446,7 @@ def _zone_records(zone_name, zone, check_parent):
     return name, lines
 
 
-def to_records(details, check_parent):
+def to_records(details, check_parent, verify=False):
     '''
     Render :meth:`octodns.manager.Manager.dnssec_details` output as octoDNS
     DS records for each zone's parent zone, ready to paste into its YAML
@@ -376,13 +463,15 @@ def to_records(details, check_parent):
     :func:`publish_blocker`. Every other DS is listed in a comment with its
     reason, a zone with none to publish gets only comments. With
     ``check_parent`` the parent lookup's findings are added as comments, the
-    record is the same either way. Zones are separated by a blank line.
+    record is the same either way. With ``verify`` the zone's verdict and
+    the summaries of its problems and warnings come first, see
+    :func:`to_text`. Zones are separated by a blank line.
     '''
     groups = {}
     for zone_name, zone in details.items():
         parent = (zone['parent_zone'], zone['parent_zone_configured'])
         groups.setdefault(parent, []).append(
-            _zone_records(zone_name, zone, check_parent)
+            _zone_records(zone_name, zone, check_parent, verify)
         )
 
     documents = []
@@ -426,6 +515,16 @@ def main():
         'details failed, with or without this flag',
     )
     parser.add_argument(
+        '--verify',
+        action='store_true',
+        default=False,
+        help='Check each zone with live DNS queries: its delegation at the '
+        'parent, each of its nameservers, the keys and signatures they '
+        'serve, and the parent\'s DS records against them, and explain the '
+        'result. Implies --check-parent. Exits with status 1 after printing '
+        'the report if any zone has a problem',
+    )
+    parser.add_argument(
         'zone',
         nargs='*',
         default=[],
@@ -435,20 +534,27 @@ def main():
     args = parser.parse_args(WARNING)
 
     manager = Manager(args.config_file)
+    check_parent = args.check_parent or args.verify
     details = manager.dnssec_details(
-        eligible_zones=args.zone, check_parent=args.check_parent
+        eligible_zones=args.zone, check_parent=check_parent, verify=args.verify
     )
 
     if args.output_format == 'json':
         stdout.write(dumps(to_json(details), indent=2))
         stdout.write('\n')
     elif args.output_format == 'records':
-        stdout.write(to_records(details, args.check_parent))
+        stdout.write(to_records(details, check_parent, args.verify))
     else:
-        stdout.write(to_text(details, args.check_parent))
+        stdout.write(to_text(details, check_parent, args.verify))
 
-    if args.check_parent and any(
+    if check_parent and any(
         zone['parent_ds_error'] for zone in details.values()
+    ):
+        exit(1)
+    if args.verify and any(
+        check['status'] == 'problem'
+        for zone in details.values()
+        for check in zone['checks']
     ):
         exit(1)
     if any(

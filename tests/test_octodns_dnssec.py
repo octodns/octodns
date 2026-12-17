@@ -10,6 +10,7 @@ import dns.edns
 import dns.exception
 import dns.flags
 import dns.message
+import dns.name
 import dns.query
 import dns.rcode
 import dns.rdata
@@ -26,6 +27,7 @@ from octodns.dnssec import (
     EDNS_PAYLOAD,
     ROOT_SERVERS,
     DsLookupError,
+    _IterativeLookup,
     authoritative_parent_ds,
     parent_ds,
     resolver_parent_ds,
@@ -993,3 +995,69 @@ class TestAuthoritativeParentDs(TestCase):
         )
         for line in logs:
             self.assertIn('zone=déjà.tests.', line)
+
+
+@patch('octodns.dnssec.ROOT_SERVERS', ROOTS)
+class TestDelegation(TestCase):
+
+    def test_delegation(self):
+        name = dns.name.from_text('unit.tests.')
+        referral = dns_referral(
+            'unit.tests.',
+            ['ns1.unit.tests.', 'ns2.other.tests.', 'ns3.example.'],
+            {
+                'ns1.unit.tests.': ['10.2.0.1', 'fd00::2:1'],
+                'ns2.other.tests.': ['10.2.0.2'],
+                # out of the parent's bailiwick, not used
+                'ns3.example.': ['10.2.0.3'],
+                # not one of the nameservers, not used
+                'other.unit.tests.': ['10.2.0.4'],
+            },
+        )
+        servers = FakeAuthoritativeServers(
+            {
+                **to_tests('unit.tests.', rdtype='NS'),
+                (TLD, 'unit.tests.', 'NS'): referral,
+            }
+        )
+        lookup = _IterativeLookup('unit.tests.', context='verify')
+        with servers.patch():
+            with self.assertLogs('Dnssec', level='INFO') as logs:
+                zone, ns_names, glue, shared = lookup.delegation(name)
+        self.assertEqual('tests.', zone.to_text())
+        self.assertEqual(
+            ['ns3.example.', 'ns2.other.tests.', 'ns1.unit.tests.'],
+            [n.to_text() for n in ns_names],
+        )
+        self.assertEqual(
+            {
+                dns.name.from_text('ns1.unit.tests.'): [
+                    '10.2.0.1',
+                    'fd00::2:1',
+                ],
+                dns.name.from_text('ns2.other.tests.'): ['10.2.0.2'],
+            },
+            glue,
+        )
+        self.assertFalse(shared)
+        # the zone's own servers weren't asked
+        self.assertEqual(
+            [('10.0.0.1', 'NS'), (TLD, 'NS')],
+            [(address, rdtype) for _, address, _, rdtype in servers.asked],
+        )
+        # the context names the caller
+        self.assertTrue(logs.output[0].startswith('INFO:Dnssec:verify: '))
+
+        # starting at the parent's servers
+        servers = FakeAuthoritativeServers(
+            {(TLD, 'unit.tests.', 'NS'): referral}
+        )
+        start = (dns.name.from_text('tests.'), [TLD])
+        with servers.patch():
+            with self.assertLogs('Dnssec', level='INFO'):
+                zone, ns_names, glue, shared = lookup.delegation(
+                    name, start=start
+                )
+        self.assertEqual('tests.', zone.to_text())
+        self.assertEqual(3, len(ns_names))
+        self.assertEqual([TLD], [address for _, address, _, _ in servers.asked])
