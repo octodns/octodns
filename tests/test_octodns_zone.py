@@ -13,6 +13,7 @@ from helpers import (
 from octodns.context import ContextDict
 from octodns.idna import idna_encode
 from octodns.merge import CaaMerger, TxtMerger
+from octodns.processor.ownership import OwnershipProcessor
 from octodns.record import (
     AaaaRecord,
     ARecord,
@@ -933,6 +934,128 @@ class TestZone(TestCase):
         self.assertTrue(copy.hydrate())
         # Doesn't the second
         self.assertFalse(copy.hydrate())
+
+    def test_lenient_adds(self):
+        zone = Zone('unit.tests.', [])
+        a = ARecord(zone, 'a', {'ttl': 42, 'value': '1.1.1.1'})
+        key = ('a', 'A')
+
+        # strict add doesn't mark
+        zone.add_record(a)
+        self.assertEqual(set(), zone._lenient_adds)
+
+        # lenient add marks
+        zone.add_record(a, replace=True, lenient=True)
+        self.assertEqual({key}, zone._lenient_adds)
+
+        # a strict replace clears
+        zone.add_record(a, replace=True)
+        self.assertEqual(set(), zone._lenient_adds)
+
+        # remove clears
+        zone.add_record(a, replace=True, lenient=True)
+        zone.remove_record(a)
+        self.assertEqual(set(), zone._lenient_adds)
+
+        # a lenient add that's ignored (sub-zone) isn't marked
+        zone = Zone('unit.tests.', ['sub'], ignore_subzone_adds=True)
+        zone.add_record(ARecord(zone, 'x.sub', {'ttl': 42, 'value': '1.1.1.1'}))
+        self.assertEqual(set(), zone._lenient_adds)
+
+    def test_lenient_adds_copy_hydrate_apply(self):
+        zone = Zone('unit.tests.', [])
+        a = ARecord(zone, 'a', {'ttl': 42, 'value': '1.1.1.1'})
+        b = ARecord(zone, 'b', {'ttl': 42, 'value': '1.1.1.2'})
+        zone.add_record(a, lenient=True)
+        zone.add_record(b)
+
+        # shallow copy reads the origin's set
+        copy = zone.copy()
+        self.assertEqual({('a', 'A')}, copy._lenient_keys())
+
+        # hydration keeps the origin's marks and doesn't mark everything
+        copy.hydrate()
+        self.assertEqual({('a', 'A')}, copy._lenient_adds)
+        # and is independent
+        copy.remove_record(a)
+        self.assertEqual({('a', 'A')}, zone._lenient_adds)
+
+        # copy of a copy
+        copy2 = zone.copy().copy()
+        self.assertEqual({('a', 'A')}, copy2._lenient_keys())
+        copy2.hydrate()
+        self.assertEqual({('a', 'A')}, copy2._lenient_adds)
+
+        # apply doesn't mark, even though it adds with lenient=True
+        c = ARecord(zone, 'c', {'ttl': 42, 'value': '1.1.1.3'})
+        other = Zone('unit.tests.', [])
+        other.apply([Create(c)])
+        self.assertEqual(set(), other._lenient_adds)
+        other.apply([Delete(c)])
+        self.assertEqual(set(), other._lenient_adds)
+
+    def _delegation_zone(self):
+        zone = Zone('unit.tests.', [])
+        for name, data in (
+            ('sub', {'type': 'NS', 'values': ['ns1.sub.unit.tests.']}),
+            ('ns1.sub', {'type': 'A', 'value': '1.2.3.4'}),
+            (
+                'sub',
+                {
+                    'type': 'DS',
+                    'value': {
+                        'key_tag': 1,
+                        'algorithm': 8,
+                        'digest_type': 2,
+                        'digest': 'aa' * 32,
+                    },
+                },
+            ),
+        ):
+            data['ttl'] = 300
+            zone.add_record(Record.new(zone, name, data))
+        return zone
+
+    def test_validate_lenient_adds(self):
+        zone = self._delegation_zone()
+        OwnershipProcessor('owner').process_source_zone(zone, [])
+        self.assertIn('_owner.ns.sub', {r.name for r in zone.records if r.name})
+
+        with zone_validators_snapshot():
+            Zone.enable_zone_validators({'strict'})
+
+            # the lenient ownership records below the delegation only warn
+            with self.assertLogs('Zone', level='WARNING') as logs:
+                zone.validate()
+            self.assertTrue(any('_owner.ns.sub' in m for m in logs.output))
+
+            # a record that wasn't added leniently still raises
+            bad = Record.new(
+                zone, 'www.sub', {'type': 'A', 'ttl': 300, 'value': '1.2.3.4'}
+            )
+            zone.add_record(bad)
+            with self.assertRaises(ValidationError) as ctx:
+                zone.validate()
+            self.assertIn('www.sub.unit.tests.', str(ctx.exception))
+            self.assertNotIn('_owner', str(ctx.exception))
+
+    def test_is_lenient_reason(self):
+        from octodns.zone.validator import ValidationReason
+
+        zone = Zone('unit.tests.', [])
+        a = ARecord(zone, 'a', {'ttl': 42, 'value': '1.1.1.1'})
+        b = ARecord(zone, 'b', {'ttl': 42, 'value': '1.1.1.2'})
+        zone.add_record(a, lenient=True)
+        zone.add_record(b)
+
+        def reason(*records):
+            return ValidationReason('x', records, validator_id='t')
+
+        self.assertTrue(zone._is_lenient_reason(reason(a)))
+        # mixed lenient and not raises, as does not lenient or no records
+        self.assertFalse(zone._is_lenient_reason(reason(a, b)))
+        self.assertFalse(zone._is_lenient_reason(reason(b)))
+        self.assertFalse(zone._is_lenient_reason(reason()))
 
     def test_copy_context(self):
         zone = Zone('unit.tests.', [])
