@@ -429,10 +429,13 @@ class TestEvaluateParentDs(TestCase):
         checks, _, _ = run(parent_ds=[KSK_DS], keys=ds_only)
         self.assertEqual('ok', checks['parent-ds-keys']['status'])
         self.assertEqual('ok', checks['parent-ds-key-state']['status'])
-        # it's matched to the served KSK, the served ZSK isn't reported
+        # it's matched to the served KSK, the served ZSK isn't reported, but
+        # the provider doesn't report any ZSK, so that's not a mismatch
         check = checks['dnskey-provider']
-        self.assertEqual('warning', check['status'])
-        self.assertIn('doesn\'t report, key tags 56390.', check['detail'])
+        self.assertEqual('ok', check['status'])
+        self.assertTrue(
+            check['summary'].endswith('zone signing keys, key tags 56390')
+        )
 
         # no keys reported at all
         checks, _, _ = run(parent_ds=[KSK_DS], keys=[])
@@ -860,16 +863,83 @@ class TestEvaluateProviderKeys(TestCase):
             )
             self.assertEqual('ok', checks['dnskey-provider']['status'], state)
 
-        # served but not reported
-        checks, _, _ = run(parent_ds=[KSK_DS], keys=[key(KSK, 'ksk')])
+        # served but not reported, the provider reports a zsk, so the
+        # served one it doesn't report is a mismatch
+        other_zsk = DnskeyValue(
+            DnskeyValue.from_rdata_text(ZSK_TEXT.replace('uHiS', 'uHiT'))
+        )
+        checks, _, _ = run(
+            parent_ds=[KSK_DS],
+            keys=[key(KSK, 'ksk'), key(other_zsk, 'zsk', 'unpublished')],
+        )
         check = checks['dnskey-provider']
         self.assertEqual('warning', check['status'])
-        self.assertTrue(
-            check['detail'].startswith(
-                'The nameservers serve keys the provider doesn\'t report, key '
-                'tags 56390. '
-            )
+        self.assertIn(
+            'The nameservers serve keys the provider doesn\'t report, key '
+            'tags 56390.',
+            check['detail'],
         )
+        # also with a reported key that has no SEP flag, whatever its role
+        checks, _, _ = run(
+            parent_ds=[KSK_DS],
+            keys=[key(KSK, 'ksk'), key(other_zsk, 'csk', 'unpublished')],
+        )
+        check = checks['dnskey-provider']
+        self.assertEqual('warning', check['status'])
+        self.assertNotIn('don\'t serve', check['detail'])
+        # or a zsk role without a key
+        zsk_ds_only = {**key(KSK, 'zsk'), 'dnskey': None}
+        checks, _, _ = run(
+            parent_ds=[KSK_DS], keys=[key(KSK, 'ksk'), zsk_ds_only]
+        )
+        self.assertEqual('warning', checks['dnskey-provider']['status'])
+
+        # the provider only reports its key signing keys, e.g. Route 53, the
+        # served zsk it doesn't report isn't a mismatch
+        for reported in (
+            [key(KSK, 'ksk')],
+            # reported only by its DS
+            [{**key(KSK, 'ksk'), 'dnskey': None}],
+        ):
+            checks, _, _ = run(parent_ds=[KSK_DS], keys=reported)
+            check = checks['dnskey-provider']
+            self.assertEqual('ok', check['status'])
+            self.assertEqual(
+                'The served DNSKEY records match the keys the provider '
+                'reports, it doesn\'t report its zone signing keys, key tags '
+                '56390',
+                check['summary'],
+            )
+            self.assertIsNone(check['detail'])
+
+        # an unreported served key with SEP set is a mismatch
+        other_ksk = DnskeyValue(
+            DnskeyValue.from_rdata_text(KSK_TEXT.replace('jBG8', 'jBG9'))
+        )
+        checks, _, _ = run(
+            observed(
+                server(dnskeys=(KSK_TEXT, ZSK_TEXT, other_ksk.to_rdata_text()))
+            ),
+            parent_ds=[KSK_DS],
+            keys=[key(KSK, 'ksk')],
+        )
+        check = checks['dnskey-provider']
+        self.assertEqual('warning', check['status'])
+        self.assertIn(
+            f'key tags {", ".join(str(t) for t in sorted((ZSK.key_tag, other_ksk.key_tag)))}.',
+            check['detail'],
+        )
+        # so is a revoked one, and one that isn't a zone key
+        for flags in ('384 ', '0 '):
+            odd = ZSK_TEXT.replace('256 ', flags, 1)
+            checks, _, _ = run(
+                observed(server(dnskeys=(KSK_TEXT, ZSK_TEXT, odd))),
+                parent_ds=[KSK_DS],
+                keys=[key(KSK, 'ksk')],
+            )
+            self.assertEqual(
+                'warning', checks['dnskey-provider']['status'], flags
+            )
 
         # a key reported only by its DS that isn't served
         other = {

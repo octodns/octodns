@@ -1027,8 +1027,14 @@ The checks, by their ``id`` in the JSON output:
   The served keys against the keys the provider reports. ``warning`` when the
   provider reports a key, other than a ``retired`` or ``unpublished`` one, that isn't
   served, or a key is served that the provider doesn't report: a rollover in
-  progress, another signer, or the provider's API lagging behind.
-  ``skipped`` without the provider's keys.
+  progress, another signer, or the provider's API lagging behind. Some
+  providers' APIs only show their key signing keys, Route 53's for example.
+  When the provider reports no zone signing key at all, no key without the
+  SEP flag and none with the ``zsk`` role, served zone signing keys it
+  doesn't report are expected: the check is ``ok`` and its summary lists
+  their key tags. A served key it doesn't report that has the SEP flag, is
+  revoked, or comes alongside a reported zone signing key is still a
+  ``warning``. ``skipped`` without the provider's keys.
 
 ``parent-ds-keys``
   The parent's DS records against the provider's keys. ``problem`` when none
@@ -1432,7 +1438,10 @@ Hooks
 
 :meth:`~octodns.provider.base.BaseProvider._dnssec_keys`
   Required. Returns a list of the provider's own keys for the zone, the ones
-  it signs with or publishes, each a dict with:
+  it signs with or publishes. If your API can't show the zone signing keys,
+  only the key signing keys, report the keys it has and leave the others
+  out, ``octodns-dnssec --verify`` doesn't count served zone signing keys
+  as a mismatch when a provider reports none. Each key is a dict with:
 
   - ``dnskey``: a :class:`~octodns.record.dnskey.DnskeyValue`, a dict with
     ``flags``, ``protocol``, ``algorithm``, and ``public_key``, or DNSKEY

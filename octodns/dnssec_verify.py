@@ -1048,6 +1048,32 @@ def _check_dnskey_consistent(zone):
     )
 
 
+def _plain_zsk(value):
+    # a zone key without SEP that isn't revoked
+    return (
+        bool(value.flags & DnskeyValue.ZONE_KEY_FLAG)
+        and not value.sep
+        and not value.flags & DnskeyValue.REVOKE_FLAG
+    )
+
+
+def _only_unreported_zsks(keys, extra):
+    '''
+    True when every served key the provider doesn't report is a plain zone
+    signing key and the provider reports no zone signing keys at all, it
+    only shows its key signing keys. A key reported only by its DS counts
+    as a key signing key.
+    '''
+    if not all(_plain_zsk(value) for value in extra):
+        return False
+    for key in keys:
+        if key['role'] == 'zsk':
+            return False
+        if key['dnskey'] is not None and not key['dnskey'].sep:
+            return False
+    return True
+
+
 def _check_dnskey_provider(zone):
     if not zone.signed:
         return None
@@ -1079,9 +1105,18 @@ def _check_dnskey_provider(zone):
         # a retired key may or may not still be in the DNSKEY RRset
         if not found and key['state'] not in ('retired', 'unpublished'):
             missing.append(key['key_tag'])
-    extra = sorted(
-        value.key_tag for text, value in served.items() if text not in reported
-    )
+    extra = [value for text, value in served.items() if text not in reported]
+    if not missing and extra and _only_unreported_zsks(zone.keys, extra):
+        # some providers' APIs, e.g. Route 53's, only show the key signing
+        # keys, the zone signing keys they serve aren't a mismatch
+        return _check(
+            'dnskey-provider',
+            'ok',
+            'The served [[dnskey]] match the keys the provider reports, it '
+            'doesn\'t report its zone signing keys, key tags '
+            f'{_list(sorted(value.key_tag for value in extra))}',
+        )
+    extra = sorted(value.key_tag for value in extra)
     if not missing and not extra:
         return _check(
             'dnskey-provider',
