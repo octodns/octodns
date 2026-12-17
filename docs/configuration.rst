@@ -425,13 +425,9 @@ Validators active in ``best-practice`` only that check the entire zone:
 |                                  | signal (Null MX → no-mail, real MX → mail),   |
 |                                  | falling back to SPF when no apex MX exists.   |
 |                                  | DMARC policy is never used for detection.     |
-|                                  | Skipped by ``octodns-validate`` for zones with|
-|                                  | non-YAML sources.                             |
 +----------------------------------+-----------------------------------------------+
 | ``caa-best-practices``           | CAA records must have at least one issue or   |
-|                                  | issuewild tag (if any CAA records exist);     |
-|                                  | skipped by ``octodns-validate`` for zones with|
-|                                  | non-YAML sources                              |
+|                                  | issuewild tag (if any CAA records exist)      |
 +----------------------------------+-----------------------------------------------+
 | ``multi-value-ns``               | Zone must have at least two NS records        |
 +----------------------------------+-----------------------------------------------+
@@ -484,8 +480,8 @@ missing NS delegation) may set the class attribute
 only partially populated, which is the case in ``octodns-validate`` for zones
 with any source other than ``YamlProvider``. Among the built-ins,
 ``ds-at-delegation``, ``sub-zone-delegation``, ``glue-for-in-zone-ns``,
-``mx-target-resolvable-in-zone``, ``srv-target-resolvable-in-zone``,
-``cname-target-resolvable-in-zone``, ``mail`` and ``caa-best-practices`` set it.
+``mx-target-resolvable-in-zone``, ``srv-target-resolvable-in-zone``
+and ``cname-target-resolvable-in-zone`` set it.
 
 Overriding a built-in validator's parameters
 .............................................

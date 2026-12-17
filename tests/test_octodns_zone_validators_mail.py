@@ -1287,7 +1287,9 @@ class TestMxTargetResolvableInZoneZoneValidator(TestCase):
 
 class TestRequiresCompleteZoneMailZoneValidator(TestCase):
     def test_requires_complete_zone(self):
-        self.assertTrue(MailZoneValidator.requires_complete_zone)
+        # also checks the content of records that are present, so it must
+        # keep running on partially populated zones
+        self.assertFalse(MailZoneValidator.requires_complete_zone)
 
 
 class TestRequiresCompleteZoneMxTargetResolvableInZoneZoneValidator(TestCase):
