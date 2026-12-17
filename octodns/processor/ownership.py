@@ -54,7 +54,10 @@ class OwnershipProcessor(BaseProcessor):
             else:
                 name = f'{self.txt_name}.{record._type}'
             data = {'type': 'TXT', 'ttl': self.txt_ttl, 'value': self.txt_value}
-            if any(name.endswith(f'.{d}') for d in delegations):
+            # names are lowercased by Record.new, but the type label here is
+            # still upper case and may be part of the delegation suffix
+            lower_name = name.lower()
+            if any(lower_name.endswith(f'.{d}') for d in delegations):
                 # the ownership record for a record at or below an NS
                 # delegation is itself below the delegation, which zone
                 # validators (e.g. ns-delegation-occlusion) would flag. Mark
