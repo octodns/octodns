@@ -685,6 +685,55 @@ class TestManager(TestCase):
                     ).validate_configs()
                 self.assertIn('zone is broken', str(ctx.exception))
 
+    def test_validate_configs_partial_zone(self):
+        # simple-validate.yaml has a non-YAML source (helpers.SimpleProvider)
+        # so the zone is only partially populated during validate_configs
+        from octodns.zone.validator import ValidationReason, ZoneValidator
+
+        class Absent(ZoneValidator):
+            def validate(self, zone):
+                return [ValidationReason('absent', [], validator_id=self.id)]
+
+        class AbsentComplete(Absent):
+            requires_complete_zone = True
+
+        with zone_validators_snapshot():
+            Zone.register_zone_validator(AbsentComplete('absent-complete'))
+            Zone.enable_zone_validators({'strict'})
+            Zone.validators.enable('absent-complete')
+            # skipped, doesn't raise
+            Manager(
+                get_config_filename('simple-validate.yaml')
+            ).validate_configs()
+
+            # control: one that doesn't require a complete zone still runs
+            Zone.validators.disable('absent-complete')
+            Zone.register_zone_validator(Absent('absent'))
+            Zone.validators.enable('absent')
+            with self.assertRaises(ValidationError):
+                Manager(
+                    get_config_filename('simple-validate.yaml')
+                ).validate_configs()
+
+    def test_validate_configs_sub_zone_delegation_partial(self):
+        # the parent comes from a non-YAML source so its NS record for the
+        # sub-zone may not have been loaded when validate_configs runs
+        with zone_validators_snapshot():
+            manager = Manager(
+                get_config_filename('sub-zone-delegation-partial.yaml')
+            )
+            self.assertIn('sub-zone-delegation', Zone.validators.active)
+            manager.validate_configs()
+
+    def test_validate_configs_complete_zone_validators(self):
+        # the NS record is in YAML but its in-zone glue would come from the
+        # non-YAML source, which isn't populated by validate_configs, so
+        # glue-for-in-zone-ns must be skipped rather than report it missing
+        with zone_validators_snapshot():
+            manager = Manager(get_config_filename('complete-zone-partial.yaml'))
+            self.assertIn('glue-for-in-zone-ns', Zone.validators.active)
+            manager.validate_configs()
+
     def test_zone_validators_lifecycle_lenient_in_validate_configs(self):
         with zone_validators_snapshot():
             from octodns.zone.validator import ValidationReason
