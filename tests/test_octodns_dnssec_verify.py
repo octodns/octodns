@@ -166,6 +166,62 @@ class TestGloss(TestCase):
 
 
 class TestEvaluateSecure(TestCase):
+    def test_secure_without_provider_keys(self):
+        # a provider that signs but doesn't expose its keys, e.g. DNSimple,
+        # the comparisons with them are skipped and the DNS side decides
+        checks, verdict, _ = run(parent_ds=[KSK_DS], keys=[], signing=True)
+        self.assertEqual(
+            {
+                'parent-ds': 'ok',
+                'delegation': 'ok',
+                'nameservers-answer': 'ok',
+                'nameservers-signed': 'ok',
+                'chain': 'ok',
+                'dnskey-signature': 'ok',
+                'soa-signature': 'ok',
+                'signature-validity': 'ok',
+                'dnskey-consistent': 'ok',
+                'dnskey-provider': 'skipped',
+                'parent-ds-keys': 'skipped',
+                'parent-ds-digest': 'ok',
+            },
+            statuses(checks),
+        )
+        self.assertEqual('secure', verdict['status'])
+
+        # its advice on publishing a DS points at the provider's console
+        checks, _, _ = run(parent_ds=[], keys=[], signing=True)
+        self.assertIn(
+            'publish a DS record for the zone\'s key signing key, from the '
+            'provider\'s console as the provider reports no keys, at the '
+            'parent',
+            checks['parent-ds']['detail'],
+        )
+        checks, _, _ = run(parent_ds=[], keys=keys(), signing=True)
+        self.assertIn(
+            'publish the DS records that octodns-dnssec --output-format '
+            'records shows, at the parent',
+            checks['parent-ds']['detail'],
+        )
+        checks, _, _ = run(parent_ds=[KSK_SHA1], keys=[])
+        self.assertIn(
+            'Publish a SHA-256 DS for the same key, the provider reports no '
+            'keys, so take it from the provider\'s console, and then remove',
+            checks['parent-ds-digest']['detail'],
+        )
+        checks, _, _ = run(parent_ds=[OTHER_DS], keys=[])
+        self.assertIn(
+            'Publish the DS for the current key, the provider reports no '
+            'keys, so take it from the provider\'s console, and remove',
+            checks['chain']['detail'],
+        )
+        checks, _, _ = run(parent_ds=[OTHER_DS], keys=keys())
+        self.assertIn(
+            'Publish the DS for the current key, octodns-dnssec shows it, and '
+            'remove',
+            checks['chain']['detail'],
+        )
+
     def test_secure(self):
         checks, verdict, ordered = run(
             parent_ds=[KSK_DS], keys=keys(), signing=True
@@ -437,10 +493,27 @@ class TestEvaluateParentDs(TestCase):
             check['summary'].endswith('zone signing keys, key tags 56390')
         )
 
-        # no keys reported at all
+        # no keys reported at all, there's nothing to compare with
         checks, _, _ = run(parent_ds=[KSK_DS], keys=[])
-        self.assertEqual('problem', checks['parent-ds-keys']['status'])
-        self.assertEqual('warning', checks['dnskey-provider']['status'])
+        for id in ('parent-ds-keys', 'dnskey-provider'):
+            self.assertEqual('skipped', checks[id]['status'], id)
+            self.assertEqual(
+                'The provider reports no keys for the zone, so there\'s '
+                'nothing to compare with. Some providers don\'t expose their '
+                'keys, the checks against what the nameservers serve still '
+                'apply.',
+                checks[id]['detail'],
+            )
+        self.assertNotIn('parent-ds-key-state', checks)
+        # it's the same without the provider's keys, just why differs
+        checks, _, _ = run(parent_ds=[KSK_DS], keys=None)
+        for id in ('parent-ds-keys', 'dnskey-provider'):
+            self.assertEqual('skipped', checks[id]['status'], id)
+            self.assertTrue(
+                checks[id]['detail'].startswith(
+                    'The provider\'s keys aren\'t available'
+                )
+            )
 
     def test_key_state(self):
         # the only DS is for a retired or unpublished key

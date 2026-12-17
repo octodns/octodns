@@ -565,10 +565,16 @@ def _check_parent_ds(zone, parent_ds_error, method):
             'The zone is signed but has no [[ds]] at the parent yet',
             'Until the parent publishes a DS record for one of the zone\'s '
             'keys, resolvers treat the zone as [[insecure]]. Next step: once '
-            'there are no problems or warnings here, publish the DS records '
-            'that octodns-dnssec --output-format records shows, at the '
-            'parent, usually through your registrar, then run --verify '
-            'again.',
+            'there are no problems or warnings here, publish '
+            + (
+                'a DS record for the zone\'s key signing key, from the '
+                'provider\'s console as the provider reports no keys,'
+                if zone.keys == []
+                else 'the DS records that octodns-dnssec --output-format '
+                'records shows,'
+            )
+            + ' at the parent, usually through your registrar, then run '
+            '--verify again.',
         )
     return _check(
         'parent-ds',
@@ -603,9 +609,40 @@ def _check_parent_ds_digest(zone):
         'and GOST (3) must not be used for DS records any more (RFC 8624), '
         'some validating resolvers ignore them, and a zone whose only DS '
         'records are ignored is treated as insecure. Publish a SHA-256 DS '
-        'for the same key, octodns-dnssec shows it, and then remove this '
-        'one at the parent.',
+        f'for the same key, {_ds_from(zone)}, and then remove this one at '
+        'the parent.',
     )
+
+
+def _no_keys(zone, id, summary):
+    '''
+    The skipped check for a comparison with the provider's keys when there
+    are none to compare with, None when there are.
+    '''
+    if zone.keys is None:
+        detail = (
+            'The provider\'s keys aren\'t available: the zone has no signing '
+            'target, or getting its DNSSEC details failed.'
+        )
+    elif not zone.keys:
+        detail = (
+            'The provider reports no keys for the zone, so there\'s nothing '
+            'to compare with. Some providers don\'t expose their keys, the '
+            'checks against what the nameservers serve still apply.'
+        )
+    else:
+        return None
+    return _check(id, 'skipped', summary, detail)
+
+
+def _ds_from(zone):
+    # where to get the DS record to publish
+    if zone.keys == []:
+        return (
+            'the provider reports no keys, so take it from the provider\'s '
+            'console'
+        )
+    return 'octodns-dnssec shows it'
 
 
 def _key_matches(zone_name, key, ds):
@@ -617,17 +654,13 @@ def _key_matches(zone_name, key, ds):
 def _check_parent_ds_keys(zone):
     if not zone.parent_ds:
         return []
-    if zone.keys is None:
-        return [
-            _check(
-                'parent-ds-keys',
-                'skipped',
-                'The parent\'s [[dss]] weren\'t compared with the provider\'s '
-                'keys',
-                'The provider\'s keys aren\'t available: the zone has no '
-                'signing target, or getting its DNSSEC details failed.',
-            )
-        ]
+    skipped = _no_keys(
+        zone,
+        'parent-ds-keys',
+        'The parent\'s [[dss]] weren\'t compared with the provider\'s keys',
+    )
+    if skipped:
+        return [skipped]
     matched = {}
     unmatched = []
     unverified = []
@@ -1077,15 +1110,13 @@ def _only_unreported_zsks(keys, extra):
 def _check_dnskey_provider(zone):
     if not zone.signed:
         return None
-    if zone.keys is None:
-        return _check(
-            'dnskey-provider',
-            'skipped',
-            'The served [[dnskey]] weren\'t compared with the provider\'s '
-            'keys',
-            'The provider\'s keys aren\'t available: the zone has no signing '
-            'target, or getting its DNSSEC details failed.',
-        )
+    skipped = _no_keys(
+        zone,
+        'dnskey-provider',
+        'The served [[dnskey]] weren\'t compared with the provider\'s keys',
+    )
+    if skipped:
+        return skipped
     served = zone.all_served()
     reported = set()
     missing = []
@@ -1231,8 +1262,7 @@ def _check_chain(zone):
             '[[validating]] can\'t follow the [[chain]] and treat the zone as '
             '[[bogus]]. The DS is usually for an old key or another '
             'provider\'s key. Publish the DS for the current key, '
-            'octodns-dnssec shows it, and remove the old one at the parent.'
-            + extra,
+            f'{_ds_from(zone)}, and remove the old one at the parent.' + extra,
         )
     if stale:
         return _check(

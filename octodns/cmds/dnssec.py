@@ -22,6 +22,17 @@ from octodns.yaml import safe_dump
 _natural = natsort_keygen()
 
 
+def _no_keys_note(state):
+    # a target that's signing without reporting keys may never report any,
+    # some providers don't expose them
+    if state['signing']:
+        return (
+            'No keys reported, the provider may not expose them: take the '
+            'zone\'s DS record from its console'
+        )
+    return 'No keys reported yet'
+
+
 def _yes_no(value):
     if value is None:
         return 'unknown'
@@ -231,7 +242,7 @@ def to_text(details, check_parent, verify=False):
             if state['provider_state'] is not None:
                 lines.append(f'    Provider state: {state["provider_state"]}')
             if not target['keys']:
-                lines.append('    No keys reported yet')
+                lines.append(f'    {_no_keys_note(state)}')
             for key in target['keys']:
                 dnskey = key['dnskey']
                 key_state = (
@@ -338,7 +349,8 @@ def _zone_records(zone_name, zone, check_parent, verify=False):
             )
             continue
         if not target['keys']:
-            notes.append(f'Target {target_id}: no keys reported yet.')
+            note = _no_keys_note(target['state'])
+            notes.append(f'Target {target_id}: {note[0].lower()}{note[1:]}.')
         for key in target['keys']:
             for ds in key['ds']:
                 blocker = publish_blocker(target['state'], key, ds)

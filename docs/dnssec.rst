@@ -1034,17 +1034,26 @@ The checks, by their ``id`` in the JSON output:
   doesn't report are expected: the check is ``ok`` and its summary lists
   their key tags. A served key it doesn't report that has the SEP flag, is
   revoked, or comes alongside a reported zone signing key is still a
-  ``warning``. ``skipped`` without the provider's keys.
+  ``warning``. ``skipped`` without the provider's keys, and when the
+  provider reports no keys at all, as some providers don't expose them.
 
 ``parent-ds-keys``
   The parent's DS records against the provider's keys. ``problem`` when none
   match, ``warning`` when some don't or can't be checked. ``skipped`` without
-  the provider's keys.
+  the provider's keys, and when the provider reports no keys at all, as some
+  providers don't expose them. Skipped comparisons with the provider's keys
+  don't change the verdict, the checks against what the nameservers serve,
+  such as ``chain`` and the signature checks, decide it.
+
+  When the provider reports no keys, the advice on publishing a DS record
+  here and in the other checks says to take it from the provider's console,
+  since ``octodns-dnssec`` has no DS to show.
 
 ``parent-ds-key-state``
   The provider's state for the keys the parent's DS records point at.
   ``warning`` for a DS for a retired or unpublished key while another points
-  at a key in use, ``problem`` when they all point at such keys.
+  at a key in use, ``problem`` when they all point at such keys. Only made
+  when a DS matches one of the provider's keys.
 
 ``parent-ds-digest``
   ``warning`` for a DS at the parent with a SHA-1 or other unsuitable digest
@@ -1441,7 +1450,11 @@ Hooks
   it signs with or publishes. If your API can't show the zone signing keys,
   only the key signing keys, report the keys it has and leave the others
   out, ``octodns-dnssec --verify`` doesn't count served zone signing keys
-  as a mismatch when a provider reports none. Each key is a dict with:
+  as a mismatch when a provider reports none. If your API exposes no keys at
+  all, return an empty list: ``--verify`` then skips its comparisons with the
+  provider's keys and checks what the nameservers serve, and
+  ``octodns-dnssec`` points people at your console for the DS record. Each
+  key is a dict with:
 
   - ``dnskey``: a :class:`~octodns.record.dnskey.DnskeyValue`, a dict with
     ``flags``, ``protocol``, ``algorithm``, and ``public_key``, or DNSKEY

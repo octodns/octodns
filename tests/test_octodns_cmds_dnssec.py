@@ -967,8 +967,22 @@ dnssec:
 
 # DS records for dnssec.example.com.
 # Nothing to publish.
-# Target signer: no keys reported yet.
+# Target signer: no keys reported, the provider may not expose them: take the
+# zone's DS record from its console.
 ''',
+            to_records(details, False),
+        )
+        # it's signing, so the keys may never come, the text says so too
+        self.assertIn(
+            '    No keys reported, the provider may not expose them: take the '
+            'zone\'s DS record from its console\n',
+            to_text(details, False),
+        )
+        # while it isn't signing yet they're just not there yet
+        state = details['dnssec.example.com.']['targets']['signer']['state']
+        state['signing'] = False
+        self.assertIn(
+            '# Target signer: no keys reported yet.\n',
             to_records(details, False),
         )
 
