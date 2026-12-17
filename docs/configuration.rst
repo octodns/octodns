@@ -331,7 +331,16 @@ Validators active in ``strict`` only (stricter replacements):
 +----------------------------+-------------------------------------------------------+
 | ``srv-target-not-cname``   | SRV target must not be a CNAME                        |
 +----------------------------+-------------------------------------------------------+
-| ``glue-for-in-zone-ns``    | In-zone NS targets must have A/AAAA glue records      |
+| ``glue-for-in-zone-ns``    | In-zone NS targets must have A/AAAA glue records;     |
+|                            | skipped by ``octodns-validate`` for zones with        |
+|                            | non-YAML sources                                      |
++----------------------------+-------------------------------------------------------+
+| ``ns-delegation-occlusion``| Records must not exist below an NS delegation (or at  |
+|                            | one, other than NS/DS); glue A/AAAA is exempt         |
++----------------------------+-------------------------------------------------------+
+| ``ds-at-delegation``       | DS records only at delegation points (non-apex name   |
+|                            | with an NS record); skipped by ``octodns-validate``   |
+|                            | for zones with non-YAML sources                       |
 +----------------------------+-------------------------------------------------------+
 | ``target-value-not-ip``    | CNAME/ALIAS/DNAME/PTR target must not be an IP        |
 +----------------------------+-------------------------------------------------------+
@@ -339,6 +348,20 @@ Validators active in ``strict`` only (stricter replacements):
 +----------------------------+-------------------------------------------------------+
 | ``spf-record-type``        | SPF record type is deprecated in favor of TXT         |
 +----------------------------+-------------------------------------------------------+
+
+Alias zones copy record values unchanged, so in-bailiwick glue in the source
+zone (``ns1.sub.unit.tests.``) becomes ``ns1.sub.alias.tests.`` in the alias
+zone, which no NS record targets. ``ns-delegation-occlusion`` flags that
+record, accurately. For an alias zone of a zone with in-bailiwick glue, disable
+the validator for that zone::
+
+  zones:
+    alias.tests.:
+      alias: unit.tests.
+      validators:
+        zone:
+          disable_validators:
+            - ns-delegation-occlusion
 
 To opt into all strict validators at once::
 
@@ -375,11 +398,17 @@ Validators active in ``best-practice`` only:
 +---------------------------------------+-----------------------------------------------+
 | ``cname-target-not-cname``            | CNAME target should not point to a CNAME      |
 +---------------------------------------+-----------------------------------------------+
-| ``mx-target-resolvable-in-zone``      | In-zone MX targets must be resolvable         |
+| ``mx-target-resolvable-in-zone``      | In-zone MX targets must be resolvable; skipped|
+|                                       | by ``octodns-validate`` for zones with        |
+|                                       | non-YAML sources                              |
 +---------------------------------------+-----------------------------------------------+
-| ``srv-target-resolvable-in-zone``     | In-zone SRV targets must be resolvable        |
+| ``srv-target-resolvable-in-zone``     | In-zone SRV targets must be resolvable;       |
+|                                       | skipped by ``octodns-validate`` for zones with|
+|                                       | non-YAML sources                              |
 +---------------------------------------+-----------------------------------------------+
-| ``cname-target-resolvable-in-zone``   | In-zone CNAME targets must be resolvable      |
+| ``cname-target-resolvable-in-zone``   | In-zone CNAME targets must be resolvable;     |
+|                                       | skipped by ``octodns-validate`` for zones with|
+|                                       | non-YAML sources                              |
 +---------------------------------------+-----------------------------------------------+
 
 Validators active in ``best-practice`` only that check the entire zone:
@@ -401,6 +430,11 @@ Validators active in ``best-practice`` only that check the entire zone:
 |                                  | issuewild tag (if any CAA records exist)      |
 +----------------------------------+-----------------------------------------------+
 | ``multi-value-ns``               | Zone must have at least two NS records        |
++----------------------------------+-----------------------------------------------+
+| ``sub-zone-delegation``          | Configured sub-zones must have an NS record   |
+|                                  | delegating to them in the parent zone;        |
+|                                  | skipped by ``octodns-validate`` for zones     |
+|                                  | with non-YAML sources                         |
 +----------------------------------+-----------------------------------------------+
 
 The recommended configuration is to enable both sets::
@@ -439,6 +473,15 @@ validators: a validator with ``sets=None`` (the default) is always active; one
 with an explicit ``sets`` value is activated when any of its sets appears in
 ``manager.enabled``. ``manager.validators`` can still be used to activate a
 validator for additional record types beyond those listed under ``types``.
+
+A custom zone validator that reports records that are *absent* (for example a
+missing NS delegation) may set the class attribute
+``requires_complete_zone = True``. Such validators are skipped when a zone is
+only partially populated, which is the case in ``octodns-validate`` for zones
+with any source other than ``YamlProvider``. Among the built-ins,
+``ds-at-delegation``, ``sub-zone-delegation``, ``glue-for-in-zone-ns``,
+``mx-target-resolvable-in-zone``, ``srv-target-resolvable-in-zone``
+and ``cname-target-resolvable-in-zone`` set it.
 
 Overriding a built-in validator's parameters
 .............................................
