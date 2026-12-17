@@ -408,6 +408,9 @@ Validators active in ``best-practice`` only that check the entire zone:
 +----------------------------------+-----------------------------------------------+
 | ``multi-value-ns``               | Zone must have at least two NS records        |
 +----------------------------------+-----------------------------------------------+
+| ``sub-zone-delegation``          | Configured sub-zones must have an NS record   |
+|                                  | delegating to them in the parent zone         |
++----------------------------------+-----------------------------------------------+
 
 The recommended configuration is to enable both sets::
 

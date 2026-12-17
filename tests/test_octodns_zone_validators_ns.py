@@ -12,6 +12,7 @@ from octodns.zone.ns import (
     MultiValueNsZoneValidator,
     NsDelegationOcclusionZoneValidator,
     NsTargetNotCnameZoneValidator,
+    SubZoneDelegationZoneValidator,
 )
 
 
@@ -323,3 +324,59 @@ class TestDsAtDelegationZoneValidator(TestCase):
         Zone.enable_zone_validators({'strict'})
         active_ids = [v.id for v in Zone.validators.registered()]
         self.assertIn('ds-at-delegation', active_ids)
+
+
+class TestSubZoneDelegationZoneValidator(TestCase):
+    def test_no_sub_zones(self):
+        v = SubZoneDelegationZoneValidator('test')
+        self.assertEqual([], v.validate(Zone('unit.tests.', [])))
+
+    def test_delegated(self):
+        v = SubZoneDelegationZoneValidator('test')
+        zone = Zone('unit.tests.', ['a', 'b'])
+        _add(zone, 'a', 'NS', 'ns1.other.tests.')
+        _add(zone, 'b', 'NS', 'ns1.other.tests.')
+        self.assertEqual([], v.validate(zone))
+
+    def test_missing(self):
+        v = SubZoneDelegationZoneValidator('test')
+        zone = Zone('unit.tests.', ['z', 'a', 'm'])
+        _add(zone, 'm', 'NS', 'ns1.other.tests.')
+        reasons = v.validate(zone)
+        # sorted, and only the undelegated ones
+        self.assertEqual(
+            [
+                'Sub-zone "a.unit.tests." is configured but "unit.tests." has '
+                'no NS record delegating to it',
+                'Sub-zone "z.unit.tests." is configured but "unit.tests." has '
+                'no NS record delegating to it',
+            ],
+            [r.reason for r in reasons],
+        )
+        self.assertEqual(set(), reasons[0].records)
+        self.assertEqual('test', reasons[0].validator_id)
+
+    def test_grandchildren(self):
+        v = SubZoneDelegationZoneValidator('test')
+        # b.a is below the configured sub-zone a so its delegation lives in
+        # a, not here
+        zone = Zone('unit.tests.', ['a', 'b.a'])
+        reasons = v.validate(zone)
+        self.assertEqual(1, len(reasons))
+        self.assertIn('"a.unit.tests."', reasons[0])
+
+        _add(zone, 'a', 'NS', 'ns1.other.tests.')
+        self.assertEqual([], v.validate(zone))
+
+        # a deeper sub-zone with no intermediate sub-zone is still required
+        zone = Zone('unit.tests.', ['b.a'])
+        reasons = v.validate(zone)
+        self.assertEqual(1, len(reasons))
+        self.assertIn('"b.a.unit.tests."', reasons[0])
+
+    def test_registration(self):
+        ids = [v.id for v in Zone.validators.available_validators()]
+        self.assertIn('sub-zone-delegation', ids)
+        Zone.enable_zone_validators({'best-practice'})
+        active_ids = [v.id for v in Zone.validators.registered()]
+        self.assertIn('sub-zone-delegation', active_ids)

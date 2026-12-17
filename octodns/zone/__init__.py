@@ -20,6 +20,7 @@ from .ns import (
     MultiValueNsZoneValidator,
     NsDelegationOcclusionZoneValidator,
     NsTargetNotCnameZoneValidator,
+    SubZoneDelegationZoneValidator,
 )
 from .srv import (
     SrvTargetNotCnameZoneValidator,
@@ -42,5 +43,6 @@ NsDelegationOcclusionZoneValidator
 NsTargetNotCnameZoneValidator
 SrvTargetNotCnameZoneValidator
 SrvTargetResolvableInZoneZoneValidator
+SubZoneDelegationZoneValidator
 SubzoneRecordException
 Zone
