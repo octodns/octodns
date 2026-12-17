@@ -291,3 +291,10 @@ class TestSrvTargetResolvableInZoneZoneValidator(TestCase):
         self.assertEqual(2, len(reasons))
         records_found = {r for reason in reasons for r in reason.records}
         self.assertEqual({srv1, srv2}, records_found)
+
+
+class TestRequiresCompleteZoneSrvTargetResolvableInZoneZoneValidator(TestCase):
+    def test_requires_complete_zone(self):
+        self.assertTrue(
+            SrvTargetResolvableInZoneZoneValidator.requires_complete_zone
+        )

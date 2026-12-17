@@ -15,9 +15,12 @@ from .cname import (
 from .dname import DnameCoexistenceValidator
 from .mail import MailZoneValidator, MxTargetResolvableInZoneZoneValidator
 from .ns import (
+    DsAtDelegationZoneValidator,
     GlueForInZoneNsZoneValidator,
     MultiValueNsZoneValidator,
+    NsDelegationOcclusionZoneValidator,
     NsTargetNotCnameZoneValidator,
+    SubZoneDelegationZoneValidator,
 )
 from .srv import (
     SrvTargetNotCnameZoneValidator,
@@ -28,6 +31,7 @@ CaaZoneValidator
 CnameCoexistenceValidator
 CnameTargetResolvableInZoneZoneValidator
 DnameCoexistenceValidator
+DsAtDelegationZoneValidator
 DuplicateRecordException
 GlueForInZoneNsZoneValidator
 InvalidNameError
@@ -35,8 +39,10 @@ MailZoneValidator
 MultiValueNsZoneValidator
 MxTargetResolvableInZoneZoneValidator
 NoCnameLoopZoneValidator
+NsDelegationOcclusionZoneValidator
 NsTargetNotCnameZoneValidator
 SrvTargetNotCnameZoneValidator
 SrvTargetResolvableInZoneZoneValidator
+SubZoneDelegationZoneValidator
 SubzoneRecordException
 Zone
