@@ -331,7 +331,9 @@ Validators active in ``strict`` only (stricter replacements):
 +----------------------------+-------------------------------------------------------+
 | ``srv-target-not-cname``   | SRV target must not be a CNAME                        |
 +----------------------------+-------------------------------------------------------+
-| ``glue-for-in-zone-ns``    | In-zone NS targets must have A/AAAA glue records      |
+| ``glue-for-in-zone-ns``    | In-zone NS targets must have A/AAAA glue records;     |
+|                            | skipped by ``octodns-validate`` for zones with        |
+|                            | non-YAML sources                                      |
 +----------------------------+-------------------------------------------------------+
 | ``ns-delegation-occlusion``| Records must not exist below an NS delegation (or at  |
 |                            | one, other than NS/DS); glue A/AAAA is exempt         |
@@ -396,11 +398,17 @@ Validators active in ``best-practice`` only:
 +---------------------------------------+-----------------------------------------------+
 | ``cname-target-not-cname``            | CNAME target should not point to a CNAME      |
 +---------------------------------------+-----------------------------------------------+
-| ``mx-target-resolvable-in-zone``      | In-zone MX targets must be resolvable         |
+| ``mx-target-resolvable-in-zone``      | In-zone MX targets must be resolvable; skipped|
+|                                       | by ``octodns-validate`` for zones with        |
+|                                       | non-YAML sources                              |
 +---------------------------------------+-----------------------------------------------+
-| ``srv-target-resolvable-in-zone``     | In-zone SRV targets must be resolvable        |
+| ``srv-target-resolvable-in-zone``     | In-zone SRV targets must be resolvable;       |
+|                                       | skipped by ``octodns-validate`` for zones with|
+|                                       | non-YAML sources                              |
 +---------------------------------------+-----------------------------------------------+
-| ``cname-target-resolvable-in-zone``   | In-zone CNAME targets must be resolvable      |
+| ``cname-target-resolvable-in-zone``   | In-zone CNAME targets must be resolvable;     |
+|                                       | skipped by ``octodns-validate`` for zones with|
+|                                       | non-YAML sources                              |
 +---------------------------------------+-----------------------------------------------+
 
 Validators active in ``best-practice`` only that check the entire zone:
@@ -471,7 +479,9 @@ missing NS delegation) may set the class attribute
 ``requires_complete_zone = True``. Such validators are skipped when a zone is
 only partially populated, which is the case in ``octodns-validate`` for zones
 with any source other than ``YamlProvider``. Among the built-ins,
-``ds-at-delegation`` and ``sub-zone-delegation`` set it.
+``ds-at-delegation``, ``sub-zone-delegation``, ``glue-for-in-zone-ns``,
+``mx-target-resolvable-in-zone``, ``srv-target-resolvable-in-zone``
+and ``cname-target-resolvable-in-zone`` set it.
 
 Overriding a built-in validator's parameters
 .............................................

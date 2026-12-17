@@ -21,7 +21,13 @@ class GlueForInZoneNsZoneValidator(ZoneValidator):
         ``ns1.example.com.`` within the ``example.com.`` zone.
 
     Reference: https://datatracker.ietf.org/doc/html/rfc1033 (Operations)
+
+    Because it reports missing records it requires a complete zone and is
+    skipped when the zone is only partially populated, e.g. by
+    ``octodns-validate`` for zones with non-YAML sources.
     '''
+
+    requires_complete_zone = True
 
     def validate(self, zone):
         reasons = []

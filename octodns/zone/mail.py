@@ -532,7 +532,13 @@ class MxTargetResolvableInZoneZoneValidator(ZoneValidator):
     '''
     Checks that ``MX`` exchanges pointing to targets within the same zone have
     corresponding address records.
+
+    Because it reports missing records it requires a complete zone and is
+    skipped when the zone is only partially populated, e.g. by
+    ``octodns-validate`` for zones with non-YAML sources.
     '''
+
+    requires_complete_zone = True
 
     def validate(self, zone):
         reasons = []
