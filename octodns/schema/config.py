@@ -277,6 +277,16 @@ _AUTO_ARPA_KWARGS = {
 }
 
 
+def _manager_dnssec_def():
+    # Manager-wide DNSSEC config. `strict` (default true) makes cross-target
+    # DNSSEC guardrail violations errors, false logs them as warnings.
+    return {
+        'type': 'object',
+        'additionalProperties': False,
+        'properties': {'strict': {'type': 'boolean'}},
+    }
+
+
 def _manager_def():
     return {
         'type': 'object',
@@ -321,6 +331,7 @@ def _manager_def():
                     '$ref': '#/$defs/pluggable_plan_output'
                 },
             },
+            'dnssec': _manager_dnssec_def(),
         },
     }
 
