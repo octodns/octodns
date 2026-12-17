@@ -219,7 +219,13 @@ class SubZoneDelegationZoneValidator(ZoneValidator):
 
     The reasons carry no records since the NS record that is missing does not
     exist to attach.
+
+    Because it reports a missing NS record it requires a complete zone and is
+    skipped when the zone is only partially populated, e.g. by
+    ``octodns-validate`` for zones with non-YAML sources.
     '''
+
+    requires_complete_zone = True
 
     def validate(self, zone):
         sub_zones = set(zone.sub_zones)
