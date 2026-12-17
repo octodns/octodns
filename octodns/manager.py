@@ -1008,15 +1008,15 @@ class Manager(object):
         force_dnssec_disable=False,
     ):
         self.log.info(
-            'sync: eligible_zones=%s, eligible_targets=%s, dry_run=%s, force=%s, plan_output_fh=%s, checksum=%s, force_dnssec_disable=%s',
+            'sync: eligible_zones=%s, eligible_targets=%s, dry_run=%s, force=%s, plan_output_fh=%s, checksum=%s',
             eligible_zones,
             eligible_targets,
             dry_run,
             force,
             getattr(plan_output_fh, 'name', plan_output_fh.__class__.__name__),
             checksum,
-            force_dnssec_disable,
         )
+        self.log.debug('sync: force_dnssec_disable=%s', force_dnssec_disable)
 
         zones = self.config['zones']
 
