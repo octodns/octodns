@@ -309,7 +309,8 @@ class BaseProvider(BaseSource):
                 desired.remove_record(record)
 
         # enabled: False (or unset) on a provider without DNSSEC support is a
-        # no-op, there's nothing to turn off
+        # no-op, there's nothing to turn off. dnssec.targets scoping already
+        # happened in plan.
         if desired.dnssec.get('enabled') is True and not self.SUPPORTS_DNSSEC:
             msg = f'DNSSEC not supported for {desired.decoded_name}'
             fallback = 'ignoring dnssec config'
@@ -445,7 +446,8 @@ class BaseProvider(BaseSource):
 
         Only called during planning when the provider has ``SUPPORTS_DNSSEC``
         set and the zone's ``dnssec.enabled`` is configured, so it costs one
-        extra lookup per zone per plan only when DNSSEC is configured.
+        extra lookup per zone per plan only when DNSSEC is configured. It
+        isn't called for providers left out of the zone's ``dnssec.targets``.
 
         The returned dict holds observed facts only, it must never depend on
         the zone's desired ``dnssec`` config. Supported keys, all but
@@ -475,8 +477,10 @@ class BaseProvider(BaseSource):
           not even a disable, so make sure a real operation can't leave it
           True forever. An unrecognized status, see below, is the one
           deliberate exception.
-        - **can_stop_signing**: False for providers that always sign the zone
-          (default: True)
+        - **can_stop_signing**: False only when the zone is signed, or will
+          be signed when it's created, and the provider can't turn signing
+          off. True, or leave it out, for an existing zone that isn't signed
+          (default: True).
         - **provider_state**: The provider's raw status string, for display
           (default: None)
 
@@ -567,9 +571,11 @@ class BaseProvider(BaseSource):
         - Enabling: :attr:`DnssecOperation.ENABLE <octodns.provider.base.DnssecOperation.ENABLE>` unless the zone is already signed
           without a pending DS withdrawal. This also covers unknown signing
           state and cancelling a withdrawal.
-        - Disabling a zone that is, or may be, signed: nothing if the
-          provider can't stop signing (see :meth:`supports_warn_or_except`),
-          otherwise :attr:`DnssecOperation.WITHDRAW_DS <octodns.provider.base.DnssecOperation.WITHDRAW_DS>` first when the provider
+        - Disabling: nothing if the provider can't stop signing (see
+          :meth:`supports_warn_or_except`), whatever the zone's current
+          signing state, since a provider that always signs will sign a zone
+          that doesn't exist yet when it's created. Otherwise, for a zone that
+          is, or may be, signed, :attr:`DnssecOperation.WITHDRAW_DS <octodns.provider.base.DnssecOperation.WITHDRAW_DS>` first when the provider
           supports DS withdrawal and hasn't requested it yet, and
           :attr:`DnssecOperation.STOP_SIGNING <octodns.provider.base.DnssecOperation.STOP_SIGNING>` after that. The two are never
           planned together.
@@ -612,13 +618,20 @@ class BaseProvider(BaseSource):
             ):
                 return []
             return [DnssecOperation.ENABLE]
-        if state['signing'] is False:
-            return []
+        # Checked before the signing state, a provider that always signs will
+        # sign a zone that doesn't exist yet as soon as it's created
         if not state['can_stop_signing']:
-            self.supports_warn_or_except(
-                f'DNSSEC can not be disabled for {zone.decoded_name}',
-                'leaving it signed',
+            # only claim it's signed when the provider says it is
+            fallback = (
+                'leaving it signed'
+                if state['signing'] is True
+                else 'leaving signing as is'
             )
+            self.supports_warn_or_except(
+                f'DNSSEC can not be disabled for {zone.decoded_name}', fallback
+            )
+            return []
+        if state['signing'] is False:
             return []
         if (
             self.SUPPORTS_DNSSEC_DS_WITHDRAWAL
@@ -715,7 +728,9 @@ class BaseProvider(BaseSource):
         The planning workflow:
 
         1. Populate existing state from the provider via :meth:`populate`
-        2. Process desired zone via :meth:`_process_desired_zone`
+        2. Process desired zone via :meth:`_process_desired_zone`, after
+           clearing its ``dnssec`` config when the zone's ``dnssec.targets``
+           doesn't list this provider
         3. Process existing zone via :meth:`_process_existing_zone`
         4. Run target zone processors
         5. Run source and target zone processors
@@ -760,6 +775,14 @@ class BaseProvider(BaseSource):
         # now on (in this target) can modify it as they see fit without
         # worrying about impacting other targets.
         desired = desired.copy()
+
+        # The zone's dnssec setting may be scoped to other targets, this one
+        # is then left alone, records only, whatever it supports or is doing.
+        # Done before _process_desired_zone so that subclasses only ever see
+        # this target's setting.
+        dnssec_targets = desired.dnssec.get('targets')
+        if dnssec_targets is not None and self.id not in dnssec_targets:
+            desired.dnssec = {}
 
         desired = self._process_desired_zone(desired)
 

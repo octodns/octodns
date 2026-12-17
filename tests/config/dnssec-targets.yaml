@@ -1,0 +1,59 @@
+providers:
+  in:
+    class: octodns.provider.yaml.YamlProvider
+    directory: tests/config
+    ignore_missing_zones: true
+  records:
+    class: octodns.provider.yaml.YamlProvider
+    directory: tests/config/dnssec-targets
+  signer:
+    class: helpers.DnssecProvider
+  signer2:
+    class: helpers.DnssecProvider
+  # strict_supports, any unsupported dnssec config would raise
+  plain:
+    class: helpers.PlannableProvider
+  # a record-only backup, strict_supports as well
+  backup:
+    class: octodns.provider.yaml.YamlProvider
+    directory: env/YAML_TMP_DIR
+zones:
+  # signer signs, backup is a record-only target
+  scoped.tests.:
+    dnssec:
+      enabled: true
+      targets:
+        - signer
+    sources:
+      - records
+    targets:
+      - signer
+      - backup
+
+  scoped-alias.tests.:
+    alias: scoped.tests.
+
+  # one signer among several capable targets
+  scoped-capable.tests.:
+    dnssec:
+      enabled: true
+      targets:
+        - signer
+    sources:
+      - in
+    targets:
+      - signer
+      - signer2
+      - plain
+
+  # signer2 is left alone
+  scoped-disable.tests.:
+    dnssec:
+      enabled: false
+      targets:
+        - signer
+    sources:
+      - in
+    targets:
+      - signer
+      - signer2
