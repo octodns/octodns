@@ -1,0 +1,6 @@
+---
+? ''
+: type: NS
+  values:
+  - ns1.unit.tests.
+  - ns2.other.tests.
