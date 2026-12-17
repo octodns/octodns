@@ -6,11 +6,14 @@ from contextlib import contextmanager
 from logging import getLogger
 from shutil import rmtree
 from tempfile import mkdtemp
+from unittest.mock import patch
 
+import dns.exception
 import dns.flags
 import dns.message
 import dns.name
 import dns.rcode
+import dns.rdatatype
 import dns.resolver
 import dns.rrset
 
@@ -62,6 +65,99 @@ def resolve_no_ds(qname, rdtype):
     A dns.resolver.resolve side_effect, the parent has no DS for any zone.
     '''
     raise ds_no_answer(qname)
+
+
+def rrset(owner, rdtype, *values, ttl=3600):
+    return dns.rrset.from_text(owner, ttl, 'IN', rdtype, *values)
+
+
+def dns_referral(cut, nameservers, glue=None):
+    '''
+    The parts of a referral to ``cut``'s ``nameservers``, a list of names,
+    for :class:`FakeAuthoritativeServers`. ``glue`` maps a nameserver's name
+    to its addresses.
+    '''
+    additional = []
+    for name, addresses in (glue or {}).items():
+        v4 = [a for a in addresses if ':' not in a]
+        v6 = [a for a in addresses if ':' in a]
+        if v4:
+            additional.append(rrset(name, 'A', *v4))
+        if v6:
+            additional.append(rrset(name, 'AAAA', *v6))
+    return {
+        'authority': [rrset(cut, 'NS', *nameservers)],
+        'additional': additional,
+    }
+
+
+def dns_soa(owner):
+    return rrset(
+        owner,
+        'SOA',
+        'ns.example. hostmaster.example. 1 7200 900 1209600 86400',
+        ttl=900,
+    )
+
+
+class FakeAuthoritativeServers(object):
+    '''
+    Stands in for ``dns.query.udp`` and ``dns.query.tcp``, answering each
+    query with a real ``dns.message`` response built for it.
+
+    ``replies`` maps ``(address, qname, rdtype)`` to the reply: an exception
+    to raise, or a dict of the response's parts, any of ``rcode`` (default
+    NOERROR), ``aa`` (default False), ``tc`` (default False, True only
+    truncates the UDP response, TCP gets it all), ``answer``, ``authority``
+    and ``additional``, lists of rrsets. A query without a reply times out.
+    Each query is recorded in ``asked`` as ``(protocol, address, qname,
+    rdtype)`` and the messages themselves in ``queries``.
+    '''
+
+    def __init__(self, replies):
+        self.replies = {
+            (address, qname.lower(), rdtype): reply
+            for (address, qname, rdtype), reply in replies.items()
+        }
+        self.asked = []
+        self.queries = []
+
+    def _reply(self, protocol, query, where):
+        question = query.question[0]
+        qname = question.name.to_text().lower()
+        rdtype = dns.rdatatype.to_text(question.rdtype)
+        self.asked.append((protocol, where, qname, rdtype))
+        self.queries.append(query)
+        reply = self.replies.get((where, qname, rdtype))
+        if reply is None:
+            raise dns.exception.Timeout(timeout=3)
+        if isinstance(reply, BaseException):
+            raise reply
+        if protocol == 'udp' and reply.get('tc'):
+            raise dns.message.Truncated()
+        response = dns.message.make_response(query)
+        response.set_rcode(reply.get('rcode', dns.rcode.NOERROR))
+        if reply.get('aa'):
+            response.flags |= dns.flags.AA
+        for section in ('answer', 'authority', 'additional'):
+            getattr(response, section).extend(reply.get(section, []))
+        # through the wire format, as dns.query returns it
+        return dns.message.from_wire(response.to_wire())
+
+    def udp(self, query, where, timeout=None, raise_on_truncation=False):
+        assert raise_on_truncation
+        return self._reply('udp', query, where)
+
+    def tcp(self, query, where, timeout=None):
+        return self._reply('tcp', query, where)
+
+    @contextmanager
+    def patch(self):
+        with (
+            patch('dns.query.udp', side_effect=self.udp),
+            patch('dns.query.tcp', side_effect=self.tcp),
+        ):
+            yield self
 
 
 @contextmanager

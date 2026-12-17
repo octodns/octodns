@@ -1,6 +1,7 @@
 manager:
   dnssec:
     strict: false
+    ds_lookup: authoritative
 providers:
   in:
     class: octodns.provider.yaml.YamlProvider

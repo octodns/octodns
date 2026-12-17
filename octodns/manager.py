@@ -19,6 +19,7 @@ import dns.exception
 
 from . import __version__
 from .deprecation import deprecated
+from .dnssec import METHODS as DS_LOOKUP_METHODS
 from .dnssec import parent_ds as lookup_parent_ds
 from .idna import IdnaDict, idna_decode, idna_encode
 from .merge import REGISTRY as merger_registry
@@ -139,7 +140,9 @@ class Manager(object):
         self.enable_checksum = self._config_enable_checksum(
             manager_config, enable_checksum
         )
-        self.dnssec_strict = self._config_dnssec(manager_config)
+        self.dnssec_strict, self.dnssec_ds_lookup = self._config_dnssec(
+            manager_config
+        )
 
         # add our hard-coded environ handler first so that other secret
         # providers can pull in env variables w/it
@@ -265,7 +268,7 @@ class Manager(object):
             raise ManagerException(
                 'Invalid manager dnssec config, must be a mapping'
             )
-        unknown = sorted(set(dnssec) - {'strict'})
+        unknown = sorted(set(dnssec) - {'strict', 'ds_lookup'})
         if unknown:
             raise ManagerException(
                 f'Invalid manager dnssec config, unknown keys: {", ".join(unknown)}'
@@ -275,8 +278,16 @@ class Manager(object):
             raise ManagerException(
                 'Invalid manager dnssec config, strict must be a boolean'
             )
-        self.log.debug('_config_dnssec: strict=%s', strict)
-        return strict
+        ds_lookup = dnssec.get('ds_lookup', 'resolver')
+        if not isinstance(ds_lookup, str) or ds_lookup not in DS_LOOKUP_METHODS:
+            raise ManagerException(
+                'Invalid manager dnssec config, ds_lookup must be one of: '
+                f'{", ".join(sorted(DS_LOOKUP_METHODS))}'
+            )
+        self.log.debug(
+            '_config_dnssec: strict=%s, ds_lookup=%s', strict, ds_lookup
+        )
+        return strict, ds_lookup
 
     def _config_auto_arpa(self, manager_config, auto_arpa=False):
         auto_arpa = auto_arpa or manager_config.get('auto_arpa', False)
@@ -1547,16 +1558,21 @@ class Manager(object):
           :attr:`DnssecOperation.STOP_SIGNING <octodns.provider.base.DnssecOperation.STOP_SIGNING>` while it's True, it
           holds the disable with a warning instead, so this only refuses a
           provider whose own override plans it.
-        - Otherwise one live DS lookup, :func:`octodns.dnssec.parent_ds`, is
-          made, shared across the zone's targets. A failed lookup, or one that
-          finds DS records, is refused. A "no DS" answer from the child side
+        - Otherwise one live DS lookup, :func:`octodns.dnssec.parent_ds`
+          with the ``manager.dnssec.ds_lookup`` method, is made, shared
+          across the zone's targets. A failed lookup, or one that finds DS
+          records, is refused. A "no DS" answer from the child side
           of the delegation, e.g. a server authoritative for the zone with
-          split DNS, counts as a failed lookup.
+          split DNS, counts as a failed lookup, as does an NXDOMAIN from the
+          public parent with ``ds_lookup: authoritative``, e.g. a zone whose
+          parent only exists in internal DNS.
 
         These are safety checks with a limited view. A negative lookup is one
-        resolver's view of the parent, it doesn't prove the DS records have
-        been removed there. The operator must still confirm removal at the
-        parent and let the old DS TTL expire before signing stops.
+        resolver's view of the parent, or with ``ds_lookup: authoritative``
+        the parent's servers' current answer, it doesn't prove resolvers no
+        longer have the DS records cached. The operator must still confirm
+        removal at the parent and let the old DS TTL expire before signing
+        stops.
 
         :param plans: The (target, plan) pairs being synced.
         :type plans: list[tuple]
@@ -1629,7 +1645,7 @@ class Manager(object):
                     )
 
             try:
-                ds = lookup_parent_ds(zone_name)
+                ds = lookup_parent_ds(zone_name, self.dnssec_ds_lookup)
             except dns.exception.DNSException as e:
                 raise DnssecDisableUnsafe(decoded_zone_name, error=e)
             if ds:
@@ -1874,6 +1890,9 @@ class Manager(object):
         - **parent_ds_error**: Why the lookup failed, a str, otherwise None.
           A DS record in the answer that can't be parsed at all fails the
           lookup, the message names the record.
+        - **parent_ds_method**: How the lookup was made, the
+          ``manager.dnssec.ds_lookup`` setting, ``resolver`` or
+          ``authoritative``. None when ``check_parent`` is False.
         - **parent_ds_unmatched**: The entries of ``parent_ds`` that verifiably
           refer to none of the keys in ``targets``, None when ``parent_ds``
           is.
@@ -1886,9 +1905,12 @@ class Manager(object):
           ``error``, since its keys aren't known. None when ``parent_ds`` is.
 
         The lookup, :func:`octodns.dnssec.parent_ds`, is one resolver's view
-        of the parent and may come from its cache. A "no DS" answer from the
-        child side of the delegation, e.g. a server authoritative for the zone
-        with split DNS, is a failed lookup, reported in ``parent_ds_error``.
+        of the parent and may come from its cache, or with ``ds_lookup:
+        authoritative`` the current answer of the parent's authoritative
+        servers. A "no DS" answer from the child side of the delegation, e.g.
+        a server authoritative for the zone with split DNS, is a failed
+        lookup, reported in ``parent_ds_error``, and so is an NXDOMAIN from
+        the public parent with ``ds_lookup: authoritative``.
 
         Errors from a target's state or keys, e.g. an invalid state or keys
         or a provider API error, don't raise, they're reported in the
@@ -2033,9 +2055,11 @@ class Manager(object):
         parent_ds_error = None
         parent_ds_unmatched = None
         parent_ds_unverified = None
+        parent_ds_method = None
         if check_parent:
+            parent_ds_method = self.dnssec_ds_lookup
             try:
-                found = lookup_parent_ds(zone_name)
+                found = lookup_parent_ds(zone_name, self.dnssec_ds_lookup)
             except dns.exception.DNSException as e:
                 parent_ds_error = str(e)
             else:
@@ -2098,6 +2122,7 @@ class Manager(object):
             'targets': target_details,
             'parent_ds': parent_ds,
             'parent_ds_error': parent_ds_error,
+            'parent_ds_method': parent_ds_method,
             'parent_ds_unmatched': parent_ds_unmatched,
             'parent_ds_unverified': parent_ds_unverified,
         }
