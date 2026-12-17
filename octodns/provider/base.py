@@ -489,7 +489,9 @@ class BaseProvider(BaseSource):
         configured, so it costs one extra lookup per zone per plan only when
         DNSSEC is configured. It isn't called for providers left out of the
         zone's ``dnssec.targets``. :meth:`_dnssec_log_ds` also calls it after
-        :attr:`DnssecOperation.ENABLE <octodns.provider.base.DnssecOperation.ENABLE>` is applied.
+        :attr:`DnssecOperation.ENABLE <octodns.provider.base.DnssecOperation.ENABLE>` is applied, and it's called when the zone's
+        DNSSEC details are reported, see
+        :meth:`octodns.manager.Manager.dnssec_details`.
 
         The returned dict holds observed facts only, it must never depend on
         the zone's desired ``dnssec`` config. Supported keys, all but
