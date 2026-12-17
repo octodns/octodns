@@ -235,6 +235,9 @@ class Zone(object):
         # encoded thus we don't have to deal with idna/utf8 collisions
         self._records = defaultdict(set)
         self._root_ns = None
+        # (name, _type) keys of records added with `add_record(lenient=True)`,
+        # zone validator failures that only involve these are warnings
+        self._lenient_adds = set()
         # optional leading . to match empty hostname
         # optional trailing . b/c some sources don't have it on their fqdn
         self._utf8_name_re = re.compile(fr'\.?{idna_decode(name)}?$')
@@ -345,6 +348,20 @@ class Zone(object):
     def available_zone_validators(cls):
         return cls.validators.available_validators()
 
+    def _lenient_keys(self):
+        # shallow copies read through to their origin, same as records/get
+        if self._origin:
+            return self._origin._lenient_keys()
+        return self._lenient_adds
+
+    def _is_lenient_reason(self, reason):
+        # a reason is lenient when it only involves records that were added
+        # with `add_record(lenient=True)`, reasons without records never are
+        if not reason.records:
+            return False
+        keys = self._lenient_keys()
+        return all((r.name, r._type) in keys for r in reason.records)
+
     def validate(self, lenient=False, partial=False):
         reasons = self.validators.process_zone(self, partial=partial)
         if not reasons:
@@ -353,7 +370,7 @@ class Zone(object):
         reasons_to_raise = []
         reasons_to_warn = []
         for reason in reasons:
-            if lenient or reason.lenient:
+            if lenient or reason.lenient or self._is_lenient_reason(reason):
                 reasons_to_warn.append(reason)
             else:
                 reasons_to_raise.append(reason)
@@ -479,7 +496,7 @@ class Zone(object):
         # otherwise we own it
         return True
 
-    def add_record(self, record, replace=False, lenient=False):
+    def add_record(self, record, replace=False, lenient=False, _track=True):
         '''
         Add a DNS record to this zone.
 
@@ -496,6 +513,12 @@ class Zone(object):
                         CNAME coexistence checks). Useful when loading existing
                         data that may not be standards-compliant.
         :type lenient: bool
+        :param _track: Internal. When False the lenient bookkeeping used by
+                       zone validation is left untouched; used when copying
+                       or re-applying records that were already accepted.
+
+        Zone validator failures that only involve records added with
+        ``lenient=True`` are reported as warnings rather than errors.
 
         :raises SubzoneRecordException: If the record belongs in a configured
                                         sub-zone (unless it's an NS/DS record
@@ -578,6 +601,13 @@ class Zone(object):
 
         node.add(record)
 
+        if _track:
+            key = (name, record._type)
+            if lenient:
+                self._lenient_adds.add(key)
+            else:
+                self._lenient_adds.discard(key)
+
     def remove_record(self, record):
         '''
         Remove a DNS record from this zone.
@@ -601,6 +631,7 @@ class Zone(object):
             self._root_ns = None
 
         self._records[record.name].discard(record)
+        self._lenient_adds.discard((record.name, record._type))
 
     # TODO: delete this at v2.0.0rc0
     def _remove_record(self, record):
@@ -781,7 +812,9 @@ class Zone(object):
             if isinstance(change, Delete):
                 self.remove_record(change.existing)
             else:
-                self.add_record(change.new, replace=True, lenient=True)
+                self.add_record(
+                    change.new, replace=True, lenient=True, _track=False
+                )
 
     def hydrate(self):
         '''
@@ -812,8 +845,9 @@ class Zone(object):
         self._origin = None
         for record in origin.records:
             # Use lenient as we're copying origin and should take its records
-            # regardless
-            self.add_record(record, lenient=True)
+            # regardless, but don't let that mark them as leniently added
+            self.add_record(record, lenient=True, _track=False)
+        self._lenient_adds = set(origin._lenient_keys())
         return True
 
     def copy(self):
