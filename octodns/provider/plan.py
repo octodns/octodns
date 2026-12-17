@@ -70,7 +70,7 @@ class DnssecDisableUnsafe(UnsafePlan):
             'cached: remove the DS records at the registrar/parent, confirm '
             'they are gone '
             'there, and wait for their TTL to expire before signing stops. '
-            'Pass --force-dnssec-disable (force_dnssec_disable=True) to skip '
+            'Pass --dnssec-force-disable (force_dnssec_disable=True) to skip '
             'these checks'
         )
         super().__init__(msg)

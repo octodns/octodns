@@ -284,7 +284,7 @@ class Manager(object):
                 'Invalid manager dnssec config, ds_lookup must be one of: '
                 f'{", ".join(sorted(DS_LOOKUP_METHODS))}'
             )
-        self.log.info(
+        self.log.debug(
             '_config_dnssec: strict=%s, ds_lookup=%s', strict, ds_lookup
         )
         return strict, ds_lookup
@@ -1021,15 +1021,15 @@ class Manager(object):
         force_dnssec_disable=False,
     ):
         self.log.info(
-            'sync: eligible_zones=%s, eligible_targets=%s, dry_run=%s, force=%s, plan_output_fh=%s, checksum=%s, force_dnssec_disable=%s',
+            'sync: eligible_zones=%s, eligible_targets=%s, dry_run=%s, force=%s, plan_output_fh=%s, checksum=%s',
             eligible_zones,
             eligible_targets,
             dry_run,
             force,
             getattr(plan_output_fh, 'name', plan_output_fh.__class__.__name__),
             checksum,
-            force_dnssec_disable,
         )
+        self.log.debug('sync: force_dnssec_disable=%s', force_dnssec_disable)
 
         zones = self.config['zones']
 
