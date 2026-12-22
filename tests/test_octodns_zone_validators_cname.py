@@ -380,6 +380,45 @@ class TestCnameTargetResolvableInZoneZoneValidator(TestCase):
         self.assertIn('that does not exist', str(reasons[0]))
         self.assertEqual({alias_bad}, reasons[0].records)
 
+    def test_target_covered_by_wildcard(self):
+        v = CnameTargetResolvableInZoneZoneValidator('test')
+
+        def missing(target, *names):
+            zone = _make_zone('unit.tests.')
+            for name in names:
+                zone.add_record(
+                    _add_record(zone, name, {'type': 'A', 'value': '1.2.3.4'})
+                )
+            cname = _add_record(
+                zone, 'www', {'type': 'CNAME', 'value': f'{target}.unit.tests.'}
+            )
+            zone.add_record(cname)
+            return len(v.validate(zone))
+
+        # covered by the wildcard at the apex, at any depth
+        self.assertEqual(0, missing('app', '*'))
+        self.assertEqual(0, missing('app.eu', '*'))
+        # covered by a wildcard further down
+        self.assertEqual(0, missing('app.eu', '*.eu'))
+        # that wildcard covers neither its parent nor other names
+        self.assertEqual(1, missing('eu', '*.eu'))
+        self.assertEqual(1, missing('app.us', '*.eu'))
+        # eu exists, so the wildcard at the apex doesn't cover names below it
+        self.assertEqual(1, missing('app.eu', '*', 'eu'))
+        # app exists since it has a name below it, so it isn't covered
+        self.assertEqual(1, missing('app', '*', 'db.app'))
+
+    def test_wildcard_does_not_cover_its_own_target(self):
+        v = CnameTargetResolvableInZoneZoneValidator('test')
+        for name, target in (('*', 'app'), ('*.eu', 'app.eu')):
+            zone = _make_zone('unit.tests.')
+            cname = _add_record(
+                zone, name, {'type': 'CNAME', 'value': f'{target}.unit.tests.'}
+            )
+            zone.add_record(cname)
+            # the target would resolve to the wildcard, and so to itself
+            self.assertEqual(1, len(v.validate(zone)))
+
     def test_mixed_cname_alias(self):
         v = CnameTargetResolvableInZoneZoneValidator('test')
         zone = _make_zone('unit.tests.')
