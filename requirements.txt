@@ -4,27 +4,27 @@ alabaster==1.0.0
 anyio==4.16.0
 anysqlite==0.0.5
 attrs==26.1.0
-babel==2.18.0
+babel==2.19.0
 backports-tarfile==1.2.0; python_version=='3.11'
-black==26.10.1
+black==26.12.0
 build==1.6.1
-certifi==2026.10.23
+certifi==2026.11.20
 cffi==2.1.1
 changelet==0.6.1
-charset-normalizer==3.5.2
+charset-normalizer==3.5.3
 click==8.5.1
 comrak==0.0.16
-coverage==7.17.3
-cryptography==50.0.2
+coverage==7.18.0
+cryptography==51.0.1
 dnspython==2.9.2
 docutils==0.22.4
 fqdn==1.6.0
 h11==0.16.0
-hishel==2.0.0
-httpcore2==2.16.0
-httpx2==2.16.0
+hishel==2.1.0
+httpcore2==2.18.1
+httpx2==2.18.1
 id==1.6.1
-idna==3.20
+idna==3.22
 imagesize==2.0.1
 importlib-metadata==10.2.0; python_version=='3.11'
 iniconfig==2.3.1
@@ -47,10 +47,10 @@ msgpack==1.2.4
 mypy-extensions==1.2.0
 myst-parser==5.2.0
 natsort==8.4.0
-nh3==0.3.7
-packaging==26.3
+nh3==0.3.8
+packaging==26.4
 pathspec==1.1.1
-platformdirs==4.14.5
+platformdirs==4.15.1
 pluggy==1.7.0
 pprintpp==0.4.0
 proviso==0.4.0
@@ -66,7 +66,7 @@ pytest-mock==3.17.0
 pytest-socket==0.8.1
 python-dateutil==4.0.0
 pytokens==0.4.1
-pyyaml==6.0.3
+pyyaml==6.0.5
 readme-renderer==46.0
 referencing==0.37.0
 repoze-lru==0.8
@@ -78,9 +78,9 @@ rich==15.0.0
 roman-numerals==4.1.0
 rpds-py==2026.9.1
 secretstorage==3.5.0
-semver==3.1.1
+semver==3.2.1
 setuptools==84.2.1
-snowballstemmer==3.1.1
+snowballstemmer==3.2.1
 sphinx==9.0.4; python_version=='3.11'
 sphinx==9.1.1; python_version=='3.12'
 sphinx==9.2.0; python_version=='3.13' or python_version=='3.14' or python_version=='3.15'
@@ -99,6 +99,6 @@ twine==7.0.0
 typing-extensions==4.16.0
 tzdata==2026.6
 unearth==0.19.0
-urllib3==2.8.0
+urllib3==2.8.1
 wheel==0.48.0
 zipp==4.1.2; python_version=='3.11'
