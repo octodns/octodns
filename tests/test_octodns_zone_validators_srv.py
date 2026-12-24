@@ -292,6 +292,29 @@ class TestSrvTargetResolvableInZoneZoneValidator(TestCase):
         records_found = {r for reason in reasons for r in reason.records}
         self.assertEqual({srv1, srv2}, records_found)
 
+    def test_srv_target_covered_by_wildcard(self):
+        v = SrvTargetResolvableInZoneZoneValidator('test')
+        zone = _make_zone('unit.tests.')
+        srv = _add_record(
+            zone,
+            '_sip._tcp',
+            {
+                'type': 'SRV',
+                'value': {
+                    'priority': 10,
+                    'weight': 60,
+                    'port': 5060,
+                    'target': 'sip.unit.tests.',
+                },
+            },
+        )
+        zone.add_record(srv)
+        self.assertEqual(1, len(v.validate(zone)))
+
+        a = _add_record(zone, '*', {'type': 'A', 'value': '1.2.3.4'})
+        zone.add_record(a)
+        self.assertEqual([], v.validate(zone))
+
 
 class TestRequiresCompleteZoneSrvTargetResolvableInZoneZoneValidator(TestCase):
     def test_requires_complete_zone(self):
