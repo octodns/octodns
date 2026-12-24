@@ -1291,7 +1291,10 @@ Advice on DS records
   No worse means, for each validator policy and nameserver, secure where it
   was secure, otherwise as it was, secure, or insecure for validators that
   treat the SHA-1 algorithms as unsupported, see :ref:`How validation is
-  simulated <how-validation-is-simulated>`. Of the changes that qualify,
+  simulated <how-validation-is-simulated>`. Either way no validator may
+  see the zone as bogus afterwards, on any nameserver, so a zone that's
+  bogus for another reason, such as an expired SOA signature, gets no DS
+  change until that's fixed. Of the changes that qualify,
   the one that leaves the zone secure everywhere, then in the most places,
   then removes the most, then adds nothing is given, and every check that
   advises a change gives that one. When it leaves DS records the checks

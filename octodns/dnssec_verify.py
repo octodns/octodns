@@ -1281,8 +1281,10 @@ class _Zone(object):
           none, when both the RRset with it added and the one after the
           removals are no worse.
 
-        Of those that leave validators seeing it ``secure`` in more places,
-        or remove something, the one that's secure everywhere, then
+        Of those that leave no validator seeing it as bogus anywhere, it's
+        ``secure`` or, for validators that treat the SHA-1 signing
+        algorithms as unsupported, ``insecure``, and that leave it
+        ``secure`` in more places or remove something, the one that's secure everywhere, then
         secure in the most places, then removes the most, then adds
         nothing. None when there's none.
         '''
@@ -1317,10 +1319,17 @@ class _Zone(object):
                 options.append(((ds,), wanted, after))
             elif secure(added) > secure(self.current):
                 options.append(((ds,), [], added))
+        # a change leaves no validator seeing the zone as bogus anywhere,
+        # and does something
         options = [
             option
             for option in options
-            if option[1] or secure(option[2]) > secure(self.current)
+            if all(
+                result == 'secure' or (result == 'insecure' and not policy[1])
+                for policy, servers in option[2].items()
+                for result in servers.values()
+            )
+            and (option[1] or secure(option[2]) > secure(self.current))
         ]
         if options:
             add, remove, _ = max(
