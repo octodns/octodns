@@ -643,22 +643,39 @@ class _Zone(object):
             for ds in parent_ds or []
             if ds.digest_type in DnskeyValue.MATCH_DS_DIGEST_TYPES
         ]
-        # those validators use: they ignore a DS with a weaker digest type
-        # when the parent has one with a stronger type, SHA-1 when there's
-        # SHA-256 (RFC 4509 section 3), and some only use the strongest type
-        # there is, so the chain is judged on the strongest
-        strongest = max(
-            (_DIGEST_STRENGTH[ds.digest_type] for ds in self.checkable_ds),
-            default=None,
-        )
-        self.anchor_ds = [
+        # validators skip a DS whose key algorithm they don't support, and
+        # ignore SHA-1 DS records when there's a SHA-256 or stronger one
+        # (RFC 4509 section 3), the chain's judged on the rest
+        supported = [
             ds
             for ds in self.checkable_ds
-            if _DIGEST_STRENGTH[ds.digest_type] == strongest
+            if ds.algorithm in _SUPPORTED_KEY_ALGORITHMS
         ]
+        stronger = any(ds.digest_type != 1 for ds in supported)
         self.ignored_ds = [
-            ds for ds in self.checkable_ds if ds not in self.anchor_ds
+            ds for ds in self.checkable_ds if ds.digest_type == 1 and stronger
         ]
+        self.anchor_ds = [
+            ds for ds in self.checkable_ds if ds not in self.ignored_ds
+        ]
+        # some validators only use the strongest digest type present, of the
+        # DS records for key algorithms they support
+        self.strongest = max(
+            (
+                _DIGEST_STRENGTH[ds.digest_type]
+                for ds in supported
+                if ds not in self.ignored_ds
+            ),
+            default=None,
+        )
+        self.strict_ds = [
+            ds
+            for ds in supported
+            if _DIGEST_STRENGTH[ds.digest_type] == self.strongest
+        ]
+        # set by the chain check when only validators that use the strongest
+        # digest type fail the zone
+        self.strict_broken = False
 
     def served_keys(self, server):
         return self.served[id(server)]
@@ -679,6 +696,12 @@ _QUERIES = ('soa', 'dnskey', 'ns')
 # How strong each DS digest type that can be checked is, SHA-1, SHA-256
 # and SHA-384.
 _DIGEST_STRENGTH = {1: 1, 2: 2, 4: 3}
+_DIGEST_NAMES = {1: 'SHA-1', 2: 'SHA-256', 4: 'SHA-384'}
+
+# The key algorithms validators support, those dnspython checks: RSASHA1
+# and RSASHA1-NSEC3-SHA1 are still validated, see _SHA1_ALGORITHMS, RSAMD5,
+# DSA and GOST aren't.
+_SUPPORTED_KEY_ALGORITHMS = {5, 7, 8, 10, 13, 14, 15, 16}
 
 
 def _evidence(server):
@@ -964,6 +987,25 @@ def _check_parent_ds_keys(zone, validates=False):
                 ),
             )
         )
+    elif unmatched and _outranks(unmatched, matched, zone.parent_ds):
+        checks.append(
+            _check(
+                'parent-ds-keys',
+                'warning',
+                f'{len(unmatched)} of the parent\'s [[dss]] match no key the '
+                'provider reports',
+                f'{_list(ds.to_rdata_text() for ds in unmatched)}. It has a '
+                'stronger digest type than the DS records that match, and '
+                'validators that only use the strongest digest type, or that '
+                'ignore SHA-1 next to SHA-256, use it instead of those, see '
+                'the chain check. '
+                + _ds_advice(
+                    zone,
+                    'Remove it, or replace it with one for the provider\'s '
+                    'active key, at the parent.',
+                ),
+            )
+        )
     elif unmatched:
         checks.append(
             _check(
@@ -1012,6 +1054,25 @@ def _check_parent_ds_keys(zone, validates=False):
     if matched:
         checks.append(_check_parent_ds_key_state(zone, matched, validates))
     return checks
+
+
+def _outranks(unmatched, matched, parent_ds):
+    '''
+    Whether a DS that matches no key has a stronger digest type, for a key
+    algorithm validators support, than every DS that matches one, then
+    some or all validators use it instead.
+    '''
+    strengths = [
+        _DIGEST_STRENGTH.get(ds.digest_type, 0)
+        for ds in parent_ds
+        if ds.to_rdata_text() in matched
+    ]
+    best = max(strengths, default=0)
+    return any(
+        ds.algorithm in _SUPPORTED_KEY_ALGORITHMS
+        and _DIGEST_STRENGTH.get(ds.digest_type, 0) > best
+        for ds in unmatched
+    )
 
 
 def _check_parent_ds_key_state(zone, matched, validates=False):
@@ -1583,8 +1644,10 @@ def _check_chain(zone):
             'can be checked.',
         )
     broken = []
+    strict = []
     used = set()
     notes = []
+    strict_texts = {ds.to_rdata_text() for ds in zone.strict_ds}
     for server in zone.signed:
         matched, server_notes = _ds_matches(zone, server)
         for note in server_notes:
@@ -1592,6 +1655,8 @@ def _check_chain(zone):
                 notes.append(note)
         if not matched:
             broken.append(_label(server))
+        elif not strict_texts & set(matched):
+            strict.append(_label(server))
         used.update(matched)
     # a DS is only stale when no nameserver serves a key it matches, during
     # a rollover different nameservers may need different ones
@@ -1614,10 +1679,9 @@ def _check_chain(zone):
     if zone.ignored_ds:
         ignored = (
             f' {_list(ds.to_rdata_text() for ds in zone.ignored_ds)} isn\'t '
-            'used: validators ignore a DS with a weaker digest type when the '
-            'parent has one with a stronger type, SHA-1 when there\'s SHA-256 '
-            '(RFC 4509), and some only use the strongest type there is, so '
-            'the chain was judged on those.'
+            'used: validators ignore SHA-1 DS records when the parent has '
+            'SHA-256 or stronger ones (RFC 4509), so the chain was judged on '
+            'those.'
         )
     extra = f' Notes: {"; ".join(notes)}.' if notes else ''
     extra += ignored
@@ -1653,6 +1717,27 @@ def _check_chain(zone):
                 zone,
                 'If it lasts, publish a DS for the key these serve too, '
                 f'{_ds_from(zone)}, or contact the provider.',
+            )
+            + extra,
+        )
+    if strict:
+        zone.strict_broken = True
+        name = _DIGEST_NAMES[zone.strict_ds[0].digest_type]
+        unmatched = sorted(strict_texts - used) or sorted(strict_texts)
+        return _check(
+            'chain',
+            'warning',
+            'The zone fails for validators that only use the parent\'s '
+            'strongest DS digest type',
+            f'On {_list(strict)} none of the parent\'s {name} DS records, its '
+            'strongest digest type, match a served key, a DS of a weaker '
+            'type does. Validators that use any digest type the parent has '
+            'accept the zone, but some only use the strongest type present '
+            f'and treat it as [[bogus]]: {_list(unmatched)}. '
+            + _ds_advice(
+                zone,
+                'Next step: remove these at the parent, or replace them with '
+                f'{name} DS records for the current key, {_ds_from(zone)}.',
             )
             + extra,
         )
@@ -2365,6 +2450,15 @@ def _verdict_summary(zone, checks):
                     + by_id[id]['summary'][1:]
                     + '.',
                 )
+        if zone.strict_broken:
+            return (
+                'secure',
+                'Secure for validators that use any of the parent\'s DS digest '
+                'types: the zone is signed and the [[chain]] from the parent '
+                'to its keys checks out on every nameserver that answered, but '
+                'validators that only use the strongest digest type present '
+                'treat it as [[bogus]], see the chain check.',
+            )
         if 'signature-algorithm' in by_id:
             return (
                 'secure',

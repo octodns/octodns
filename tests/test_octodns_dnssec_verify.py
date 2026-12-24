@@ -1207,12 +1207,11 @@ class TestEvaluateChain(TestCase):
         )
         self.assertEqual('broken', verdict['status'])
 
-        # the same with SHA-384, some validators only use the strongest
-        # digest type there is
-        wrong = DsValue(DsValue.from_rdata_text(f'64661 13 4 {"ab" * 48}'))
-        checks, verdict, _ = run(parent_ds=[KSK_DS, wrong])
-        self.assertEqual('problem', checks['chain']['status'])
-        self.assertEqual('broken', verdict['status'])
+        # a SHA-1 DS for a key algorithm validators don't support doesn't
+        # count as being there
+        odd = DsValue(DsValue.from_rdata_text(f'1234 250 2 {"ab" * 32}'))
+        checks, _, _ = run(parent_ds=[KSK_SHA1, odd])
+        self.assertNotEqual('problem', checks['chain']['status'])
 
         # both right, the SHA-1 one is mentioned, it doesn't change the result
         with patch('octodns.dnssec_verify._load_dnssec', return_value=None):
@@ -1221,6 +1220,51 @@ class TestEvaluateChain(TestCase):
         self.assertEqual('ok', check['status'])
         self.assertIn(
             f'{KSK_SHA1.to_rdata_text()} isn\'t used', check['detail']
+        )
+
+    @needs_cryptography
+    def test_strongest_digest(self):
+        # a wrong SHA-384 DS next to a right SHA-256 one: validators that
+        # only use the strongest digest type fail the zone, the rest accept
+        # it, that's a warning, and the verdict says who it's secure for
+        for wrong in (
+            DsValue(DsValue.from_rdata_text(f'64661 13 4 {"ab" * 48}')),
+            # a stale one for another key
+            DsValue(DsValue.from_rdata_text(f'12345 13 4 {"ab" * 48}')),
+        ):
+            checks, verdict, _ = run(parent_ds=[KSK_DS, wrong], keys=keys())
+            check = checks['chain']
+            self.assertEqual('warning', check['status'])
+            self.assertTrue(
+                check['summary'].endswith(
+                    'fails for validators that only use the parent\'s '
+                    'strongest DS digest type'
+                ),
+                check['summary'],
+            )
+            self.assertIn(wrong.to_rdata_text(), check['detail'])
+            self.assertIn('SHA-384', check['detail'])
+            self.assertEqual('secure', verdict['status'])
+            self.assertTrue(
+                verdict['summary'].startswith(
+                    'Secure for validators that use any of the parent\'s DS '
+                    'digest types:'
+                ),
+                verdict['summary'],
+            )
+            detail = checks['parent-ds-keys']['detail']
+            self.assertNotIn('isn\'t breaking anything', detail)
+            self.assertIn('stronger digest type', detail)
+
+        # a SHA-384 DS for a key algorithm validators don't support is left
+        # out of choosing the strongest type
+        odd = DsValue(DsValue.from_rdata_text(f'1234 250 4 {"ab" * 48}'))
+        checks, verdict, _ = run(parent_ds=[KSK_DS, odd], keys=keys())
+        self.assertNotEqual('problem', checks['chain']['status'])
+        self.assertNotIn('strongest', checks['chain']['summary'])
+        self.assertTrue(verdict['summary'].startswith('Secure: '))
+        self.assertIn(
+            'isn\'t breaking anything', checks['parent-ds-keys']['detail']
         )
 
     def test_unchecked_digest(self):

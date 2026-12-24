@@ -1060,11 +1060,16 @@ The checks, by their ``id`` in the JSON output:
   resolvers accept but usually means the DS is for the ZSK. Only DS records
   of a digest type octoDNS can check, SHA-1, SHA-256 or SHA-384, are
   matched, others are mentioned. ``skipped`` when none of them can be
-  checked, the verdict is then ``Couldn't be verified``. Like validators,
-  it only uses the DS records of the strongest digest type the parent has:
-  validators ignore SHA-1 DS records when there are SHA-256 ones (RFC 4509)
-  and some only use the strongest type, so a right SHA-1 DS doesn't make up
-  for a wrong SHA-256 one. The ones it doesn't use are mentioned. A DS is
+  checked, the verdict is then ``Couldn't be verified``. DS records for a
+  key algorithm validators don't support are left out of the following.
+  Every validator ignores SHA-1 DS records when the parent has SHA-256 or
+  stronger ones (RFC 4509), so a right SHA-1 DS doesn't make up for a wrong
+  SHA-256 one, that's a ``problem``, and the ignored ones are mentioned.
+  Some validators go further and only use the strongest digest type
+  present: when a weaker type's DS matches but none of the strongest type's
+  do, it's a ``warning`` that the zone fails for those validators and works
+  for the rest, with the verdict reading ``Secure for validators that use
+  any of the parent's DS digest types``. Remove or fix the stronger DS. A DS is
   only called left over when no nameserver serves a key it matches, during
   a key change different nameservers may need different DS records, and
   when only some nameservers serve no key a DS matches, it says not to
@@ -1129,7 +1134,9 @@ The checks, by their ``id`` in the JSON output:
 
 ``parent-ds-keys``
   The parent's DS records against the provider's keys. ``problem`` when none
-  match, ``warning`` when some don't or can't be checked, for example a DS of
+  match, ``warning`` when some don't, saying when one that doesn't has a
+  stronger digest type than those that do, see ``chain``, or can't be
+  checked, for example a DS of
   a digest type the provider only reports other DS records for. These
   compare against the provider's API, so when the served zone validates,
   ``chain`` and the signature checks pass, a mismatch is a ``warning``: the
