@@ -2839,12 +2839,16 @@ class TestEvaluateInProgress(TestCase):
             'records shows once the provider reports its keys, at the parent',
             checks['parent-ds']['detail'],
         )
+        # the provider says it isn't signing, though the zone's served
+        # signed, that's no time to publish
         self.assertEqual('pending', verdict['status'])
         self.assertTrue(
             verdict['summary'].endswith(
-                'Next step: publish the DS record at the parent.'
+                'starting with: the provider reports it isn\'t signing the '
+                'zone. Don\'t publish the DS record yet.'
             )
         )
+        self.assertIs(False, verdict['publish_ds'])
         checks, _, _ = run(parent_ds=[KSK_SHA1], keys=[])
         self.assertIn(
             'octodns-dnssec shows it once the provider reports its keys',

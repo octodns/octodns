@@ -915,7 +915,8 @@ Verdicts
     the DS, see `Enabling DNSSEC on a zone`_. It only says so when nothing
     stands in the way: no check is a ``problem`` or ``warning``, the
     nameservers all answered, the signatures were checked, and, from
-    octoDNS's config, the provider's signing state is known. A skipped
+    octoDNS's config, the provider's signing state is known and it reports
+    signing. A skipped
     comparison with the provider's keys doesn't stand in the way. While the
     provider reports a DNSSEC change in progress, it says to run
     ``--verify`` again once it's done instead, don't publish the DS before

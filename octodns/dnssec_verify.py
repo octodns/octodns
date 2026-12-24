@@ -2306,6 +2306,8 @@ def _ds_blockers(zone, checks):
     blockers = [check['summary'] for check in blockers]
     if zone.configured and zone.signing is None:
         blockers.append('the provider\'s signing state isn\'t known')
+    elif zone.configured and zone.signing is False:
+        blockers.append('the provider reports it isn\'t signing the zone')
     return blockers
 
 
