@@ -527,6 +527,8 @@ def _validate(dnssec, rrset, rrsig, dnskeys, now):
              can't check the key's algorithm.
     :raises ImportError: When cryptography isn't available.
     '''
+    if rrsig.algorithm not in _SUPPORTED_KEY_ALGORITHMS:
+        return 'unsupported'
     candidates = [
         key
         for key in dnskeys
@@ -701,10 +703,19 @@ _QUERIES = ('soa', 'dnskey', 'ns')
 _DIGEST_STRENGTH = {1: 1, 2: 2, 4: 3}
 _DIGEST_NAMES = {1: 'SHA-1', 2: 'SHA-256', 4: 'SHA-384'}
 
-# The key algorithms validators support, those dnspython checks: RSASHA1
-# and RSASHA1-NSEC3-SHA1 are still validated, see _SHA1_ALGORITHMS, RSAMD5,
-# DSA and GOST aren't.
-_SUPPORTED_KEY_ALGORITHMS = {5, 7, 8, 10, 13, 14, 15, 16}
+# Signing algorithms that use SHA-1. RFC 9905 deprecates them: DS records
+# mustn't be created for them, and validating resolver operators are to
+# treat them as unsupported, while resolver implementations keep validating
+# them. Many deployed resolvers still do.
+_SHA1_ALGORITHMS = {5: 'RSASHA1', 7: 'RSASHA1-NSEC3-SHA1'}
+
+# The key algorithms validators support, the one definition used both for
+# checking signatures and for which DS records count: RSAMD5, DSA, GOST and
+# unknown algorithms aren't checked and their DS records are disregarded
+# (RFC 6840 section 5.2). The SHA-1 ones are still checked and their DS
+# records still count when choosing the strongest digest type, some
+# validators still use them, the verdict accounts for current guidance.
+_SUPPORTED_KEY_ALGORITHMS = {8, 10, 13, 14, 15, 16} | set(_SHA1_ALGORITHMS)
 
 
 def _evidence(server):
@@ -1790,31 +1801,32 @@ def _check_signatures(zone, dnssec, now):
     assessed, checked = _assess(zone, dnssec, now)
     checks = _check_signed(zone, assessed) if checked else _signatures_skipped()
     checks.append(_check_validity(zone, assessed, now))
-    checks.append(_check_algorithm(zone, assessed))
+    checks.append(_check_algorithm(zone, assessed, now))
     return checks
 
 
-# Signing algorithms that use SHA-1, RFC 9905 deprecates them: zones mustn't
-# be signed with them and validating resolver operators are to treat them as
-# unsupported. Many resolvers still validate them today.
-_SHA1_ALGORITHMS = {5: 'RSASHA1', 7: 'RSASHA1-NSEC3-SHA1'}
-
-
-def _check_algorithm(zone, assessed):
+def _check_algorithm(zone, assessed, now):
     '''
-    A warning when on some server the DNSKEY or SOA records' only
-    signatures that count, and aren't known to be invalid, use a SHA-1
-    signing algorithm, None otherwise. It doesn't need cryptography, a
-    signature's algorithm is in the clear.
+    A warning when on some server the DNSKEY or SOA records' only usable
+    signatures use a SHA-1 signing algorithm, None otherwise. Usable means
+    of those that count, checked valid and in their validity period now;
+    without cryptography, in their validity period and not checked at all.
     '''
     found = set()
     servers = []
     for server, anchors, results in assessed:
         for field, rows in results.items():
+            current = [
+                (rrsig, result)
+                for rrsig, result in _relevant(field, rows, anchors)
+                if not _outside(rrsig, now)
+            ]
             algorithms = {
                 rrsig.algorithm
-                for rrsig, result in _relevant(field, rows, anchors)
-                if result != 'invalid'
+                for rrsig, result in current
+                if result == 'valid'
+            } or {
+                rrsig.algorithm for rrsig, result in current if result is None
             }
             if algorithms and algorithms <= set(_SHA1_ALGORITHMS):
                 found.update(algorithms)
@@ -1829,14 +1841,14 @@ def _check_algorithm(zone, assessed):
     return _check(
         'signature-algorithm',
         'warning',
-        'The zone relies on a SHA-1 signing algorithm, which current guidance '
-        'deprecates',
-        f'On {_list(servers)} the [[chain]] depends on signatures using '
-        f'{names}. RFC 9905 deprecates these: zones mustn\'t be signed with '
-        'them, and resolver operators are told to treat them as unsupported. '
-        'Many resolvers still validate them, some already treat such a zone '
-        'as [[insecure]]. Next step: move the zone to algorithm 13 (ECDSA '
-        'P-256), or 8 (RSA/SHA-256), at the provider'
+        'The zone is only signed with a SHA-1 signing algorithm, which '
+        'current guidance has validators treat as unsupported',
+        f'On {_list(servers)} the only usable signatures use {names}. RFC 9905 '
+        'deprecates these: operators of validating resolvers are to treat '
+        'them as unsupported, so up-to-date validators treat the zone as '
+        '[[insecure]], while resolver software keeps validating them and '
+        'some deployed resolvers still do. Next step: move the zone to '
+        'algorithm 13 (ECDSA P-256), or 8 (RSA/SHA-256), at the provider'
         + ('.' if zone.has_ds else ', before publishing a DS record.'),
     )
 
@@ -2503,6 +2515,17 @@ def _verdict_summary(zone, checks):
                     + by_id[id]['summary'][1:]
                     + '.',
                 )
+        if 'signature-algorithm' in by_id:
+            return (
+                'insecure',
+                'Insecure under current guidance: the zone\'s [[chain]] '
+                'checks out, but it\'s only signed with a SHA-1 algorithm that '
+                'current guidance (RFC 9905) has validators treat as '
+                'unsupported, so up-to-date validators treat the zone as '
+                '[[insecure]], even though some deployed resolvers still '
+                'validate it. Next step: move the zone to algorithm 13 (or 8) '
+                'at the provider, see the signature-algorithm check.',
+            )
         if zone.strict_broken:
             return (
                 'secure',
@@ -2511,16 +2534,6 @@ def _verdict_summary(zone, checks):
                 'to its keys checks out on every nameserver that answered, but '
                 'validators that only use the strongest digest type present '
                 'treat it as [[bogus]], see the chain check.',
-            )
-        if 'signature-algorithm' in by_id:
-            return (
-                'secure',
-                'Secure for resolvers that still accept SHA-1 signing '
-                'algorithms: the zone is signed and the [[chain]] from the '
-                'parent to its keys checks out on every nameserver that '
-                'answered, but it relies on an algorithm current guidance '
-                'deprecates, and some resolvers treat such zones as '
-                '[[insecure]], see the signature-algorithm check.',
             )
         return (
             'secure',

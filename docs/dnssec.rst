@@ -905,9 +905,15 @@ Verdicts
     The zone is signed and the chain of trust from the parent to its keys
     checks out on every nameserver that answered, so validating resolvers
     should accept its answers. There may still be warnings. See What
-    ``--verify`` doesn't check below. When the zone relies on a SHA-1
-    signing algorithm it reads ``Secure for resolvers that still accept
-    SHA-1 signing algorithms``, see ``signature-algorithm``.
+    ``--verify`` doesn't check below.
+
+  ``Insecure under current guidance``
+    The chain of trust checks out, but the zone's only usable signatures use
+    a SHA-1 signing algorithm, see ``signature-algorithm``. RFC 9905 has
+    operators of validating resolvers treat those as unsupported, so
+    up-to-date validators treat the zone as insecure even though some
+    deployed resolvers still validate it. Move the zone to algorithm 13, or
+    8, at the provider. Its JSON status is ``insecure``.
 
   ``Signed, but not validated yet``
     The nameservers serve the zone signed but there's no DS record at the
@@ -1103,13 +1109,17 @@ The checks, by their ``id`` in the JSON output:
   periods of a couple of days, so this doesn't flag them.
 
 ``signature-algorithm``
-  Only made when the chain on some nameserver depends on signatures using
-  RSASHA1 (algorithm 5) or RSASHA1-NSEC3-SHA1 (7). RFC 9905 deprecates these
-  SHA-1 signing algorithms and tells resolver operators to treat them as
-  unsupported. Many resolvers still validate them, some already treat such
-  zones as insecure, so it's a ``warning`` and the verdict reads ``Secure
-  for resolvers that still accept SHA-1 signing algorithms``. Move the zone
-  to algorithm 13, or 8, at the provider. Older algorithms dnspython
+  Only made when on some nameserver the DNSKEY or SOA records' only usable
+  signatures use RSASHA1 (algorithm 5) or RSASHA1-NSEC3-SHA1 (7). Usable
+  means checked valid and in its validity period now, so an expired
+  algorithm 13 signature doesn't count. RFC 9905 deprecates these SHA-1
+  signing algorithms: resolver software keeps validating them, but operators
+  of validating resolvers are to treat them as unsupported. It's a
+  ``warning``, and with a DS at the parent the verdict is ``Insecure under
+  current guidance``. A zone that also has a usable signature with another
+  algorithm is plain ``Secure``. Move the zone to algorithm 13, or 8, at the
+  provider. RFC 9905 also says not to create DS records for these
+  algorithms, so octoDNS doesn't offer one, see ``proposed-ds``. Older algorithms dnspython
   refuses or can't check, such as RSAMD5 (1), DSA (3, 6) and GOST (12),
   leave the signature checks ``skipped`` and the zone ``Couldn't be
   verified``.

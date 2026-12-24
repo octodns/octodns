@@ -1256,16 +1256,31 @@ class TestEvaluateChain(TestCase):
             self.assertNotIn('isn\'t breaking anything', detail)
             self.assertIn('stronger digest type', detail)
 
-        # a SHA-384 DS for a key algorithm validators don't support is left
-        # out of choosing the strongest type
-        odd = DsValue(DsValue.from_rdata_text(f'1234 250 4 {"ab" * 48}'))
+        # a SHA-384 DS for a key algorithm validators don't support, unknown
+        # or refused (DSA, 3), is left out of choosing the strongest type
+        # (RFC 6840 section 5.2)
+        for algorithm in (250, 99, 3):
+            odd = DsValue(
+                DsValue.from_rdata_text(f'1234 {algorithm} 4 {"ab" * 48}')
+            )
+            checks, verdict, _ = run(parent_ds=[KSK_DS, odd], keys=keys())
+            # just a leftover DS, nothing about digest strength
+            self.assertEqual('warning', checks['chain']['status'])
+            self.assertNotIn('strongest', checks['chain']['summary'])
+            self.assertIn('left over', checks['chain']['detail'])
+            self.assertEqual('secure', verdict['status'])
+            self.assertTrue(verdict['summary'].startswith('Secure: '))
+            self.assertIn(
+                'isn\'t breaking anything', checks['parent-ds-keys']['detail']
+            )
+        # one for RSASHA1 (5) counts, some validators still support it, and
+        # those that only use the strongest digest type would fail the zone,
+        # it's a warning rather than a problem either way
+        odd = DsValue(DsValue.from_rdata_text(f'1234 5 4 {"ab" * 48}'))
         checks, verdict, _ = run(parent_ds=[KSK_DS, odd], keys=keys())
-        self.assertNotEqual('problem', checks['chain']['status'])
-        self.assertNotIn('strongest', checks['chain']['summary'])
-        self.assertTrue(verdict['summary'].startswith('Secure: '))
-        self.assertIn(
-            'isn\'t breaking anything', checks['parent-ds-keys']['detail']
-        )
+        self.assertEqual('warning', checks['chain']['status'])
+        self.assertIn('strongest', checks['chain']['summary'])
+        self.assertEqual('secure', verdict['status'])
 
     def test_unchecked_digest(self):
         # the parent's only DS is of a digest type that can't be checked,
@@ -1350,21 +1365,23 @@ def ds_for(key, digest_type=2):
     return value.ds(ZONE, digest_type)
 
 
-def signed_by(served, dnskey_signers, soa_signers):
+def signed_by(served, dnskey_signers, soa_signers, expired=()):
     # server() arguments for a zone serving these keys, its DNSKEY and SOA
-    # records signed by the given ones
+    # records signed by the given ones, those by the keys in expired with
+    # signatures that expired before NOW
     dnssec = _load_dnssec()
     origin = dns.name.from_text(ZONE)
     dnskeys = tuple(key[1].to_text() for key in served)
 
     def sign(rrset_, key):
+        old = any(key is k for k in expired)
         return dnssec.sign(
             rrset_,
             key[0],
             origin,
             key[1],
-            inception=INCEPTION,
-            expiration=EXPIRATION,
+            inception=INCEPTION - 30 * DAY if old else INCEPTION,
+            expiration=INCEPTION + DAY if old else EXPIRATION,
         ).to_text()
 
     dnskey_rrset = rrset(ZONE, 'DNSKEY', *dnskeys)
@@ -1504,9 +1521,9 @@ class TestEvaluateCurrentAndValid(TestCase):
 @needs_cryptography
 class TestEvaluateAlgorithms(TestCase):
     def test_sha1_algorithms(self):
-        # RSASHA1 and RSASHA1-NSEC3-SHA1 still validate for many resolvers,
-        # but they're deprecated and some treat such zones as insecure, it's
-        # no clean pass
+        # RSASHA1 and RSASHA1-NSEC3-SHA1: RFC 9905 has resolver operators
+        # treat them as unsupported, a zone only signed with them is insecure
+        # under current guidance, though many resolvers still validate it
         for algorithm, name in ((5, 'RSASHA1'), (7, 'RSASHA1-NSEC3-SHA1')):
             ksk = make_key(algorithm)
             zsk = make_key(algorithm, flags=256)
@@ -1518,14 +1535,15 @@ class TestEvaluateAlgorithms(TestCase):
             self.assertEqual('warning', check['status'])
             self.assertIn(f'{name} (algorithm {algorithm})', check['detail'])
             self.assertIn('algorithm 13', check['detail'])
-            self.assertEqual('secure', verdict['status'])
+            self.assertEqual('insecure', verdict['status'])
             self.assertTrue(
                 verdict['summary'].startswith(
-                    'Secure for resolvers that still accept SHA-1 signing '
-                    'algorithms:'
+                    'Insecure under current guidance: the zone\'s chain of '
+                    'trust'
                 ),
                 verdict['summary'],
             )
+            self.assertIn('some deployed resolvers', verdict['summary'])
             # without a DS, it's not ready for one
             checks, verdict, _ = run(obs, parent_ds=[])
             self.assertEqual('warning', checks['signature-algorithm']['status'])
@@ -1543,6 +1561,23 @@ class TestEvaluateAlgorithms(TestCase):
         # the DS points at the RSASHA1 key, the DNSKEY records' path does
         checks, _, _ = run(obs, parent_ds=[ds_for(ksk5)])
         self.assertEqual('warning', checks['signature-algorithm']['status'])
+
+    def test_expired_modern_signatures(self):
+        # current algorithm 5 signatures, and algorithm 13 ones that are
+        # valid but expired: only the SHA-1 path is usable now
+        ksk5, zsk5 = make_key(5), make_key(5, flags=256)
+        ksk13, zsk13 = make_key(), make_key(flags=256)
+        kwargs = signed_by(
+            (ksk5, zsk5, ksk13, zsk13),
+            (ksk5, ksk13),
+            (zsk5, zsk13),
+            expired=(ksk13, zsk13),
+        )
+        obs = observed(server(**kwargs), ns2(**kwargs))
+        checks, verdict, _ = run(obs, parent_ds=[ds_for(ksk5), ds_for(ksk13)])
+        self.assertEqual('warning', checks['signature-algorithm']['status'])
+        self.assertEqual('warning', checks['signature-validity']['status'])
+        self.assertEqual('insecure', verdict['status'])
 
 
 @needs_cryptography
