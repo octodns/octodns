@@ -1027,9 +1027,10 @@ The checks, by their ``id`` in the JSON output:
   fails every DS. ``ok`` when they pass, ``info`` when some don't, those are
   left out of ``--output-format records``, and ``warning`` when none does,
   or there's no DS record to publish: publishing one would make the zone
-  bogus. When a DS to publish would only pass with signatures this dnspython
-  can't check, it's a ``warning`` that they couldn't all be checked, and
-  nothing is verified, see ``ds_checked`` below. With DS records at the parent it says to keep them
+  bogus. When any of the provider's DS records, one at the parent already
+  included, would only pass with signatures this dnspython can't check,
+  it's a ``warning`` that they couldn't all be checked, and nothing is
+  verified, see ``ds_checked`` below. With DS records at the parent it says to keep them
   as they are. When different nameservers serve different key signing keys
   it says the zone looks like it has more than one signer, every signer's
   DS would have to be published together, and octoDNS doesn't support that
@@ -1262,40 +1263,54 @@ leave the DS records alone instead. Two exceptions:
 .. _advice-on-ds-records:
 
 Advice on DS records
-  A report gives at most one change to the parent's DS records, and every
-  check that advises changing them gives that change, so what it says to
-  publish and remove is shown to work together. It names the DS records and
-  is only given when the change is shown to keep the zone validating, see
-  :ref:`How validation is simulated <how-validation-is-simulated>`: with the
-  DS RRset that results, for every validator policy, every nameserver that
-  answered has to be secure, or insecure for validators that treat the
-  SHA-1 algorithms as unsupported where it wasn't secure for them before.
-  A change that leaves the zone secure for every policy is preferred.
+  A specific change to the parent's DS records, naming the DS records to
+  publish or remove, is only given for one of three shapes. Otherwise the
+  report says what each DS leads to on each nameserver and not to change
+  the DS records yet, with why.
 
-  The DS records that may be added are SHA-256 ones in place of DS records
-  of an unsuitable digest type for the same key, the provider's DS records
-  nothing holds back, and SHA-256 and SHA-384 ones for each served key whose
-  signature over the DNSKEY records checked out, key signing keys first,
-  never for a SHA-1 algorithm and only for keys the provider reports and
-  doesn't hold back, a retired key for example, when it reports any.
-  Additions are preferred to removals. The DS records it would see gone
-  are those that lead to no key that signs, those that match none of the
-  provider's keys, those for keys it's retiring or doesn't publish, and
-  those of an unsuitable digest type; as many of them as stay proven
-  together are removed. A DS that points at a key the provider still has in
-  use is only removed when another DS for that key stays. When the change
-  leaves some of them, a check about one of those says removing it isn't
-  shown to work yet, and the change ends with making it, then running
+  - Publishing the first DS, when there's none at the parent: the enable
+    flow, see ``parent-ds`` and ``proposed-ds``.
+  - Removing DS records: those that lead to no key that signs the DNSKEY
+    records, match none of the provider's keys, are for keys it's retiring
+    or doesn't publish, or have an unsuitable digest type. All of them, or
+    else only those that lead nowhere, when the DS records left leave the
+    zone no worse on every nameserver for every validator policy. A DS that
+    points at a key the provider still has in use is only removed when
+    another DS for that key stays. Without the provider's keys it's
+    "unless a key rollover that needs it is under way".
+  - A single-key rollover or repair: publishing one new DS, for a key with
+    the SEP flag whose signature over the DNSKEY records checked out on
+    every nameserver, not of a SHA-1 algorithm, that the provider reports
+    active and not as a zone signing key, or any such key when it reports
+    no keys, then removing the old DS records named, or none, once the new
+    one is there. The new DS has to validate the zone on its own, see
+    ``proposed-ds``, and both the RRset with it added and the one after the
+    removals have to leave the zone no worse on every nameserver for every
+    policy. The steps are given in that order.
+
+  No worse means, for each validator policy and nameserver, secure where it
+  was secure, otherwise as it was, secure, or insecure for validators that
+  treat the SHA-1 algorithms as unsupported, see :ref:`How validation is
+  simulated <how-validation-is-simulated>`. Of the changes that qualify,
+  the one that leaves the zone secure everywhere, then in the most places,
+  then removes the most, then adds nothing is given, and every check that
+  advises a change gives that one. When it leaves DS records the checks
+  would see gone, a check about one of those says removing it isn't shown
+  to work yet, and the change ends with making it, then running
   ``--verify`` again.
 
-  When no change is shown to work, the checks say what was seen and not to
-  change the DS records until what stands in the way is resolved, then to
-  run ``--verify`` again, with why: cryptography isn't installed, some
-  nameservers serve the zone unsigned, no nameserver answered enough, or
-  some signatures use an algorithm this dnspython can't check. The
-  exceptions are the ways out above, removing the DS when
-  ``dnssec.enabled`` is ``false``, and removing it when the zone isn't
-  delegated.
+  No change is given unless every nameserver that answered serves the zone
+  signed, they all serve and sign the DNSKEY records with the same keys,
+  and every signature that counts was checked. When none is given the
+  checks say why: cryptography isn't installed, some nameservers serve the
+  zone unsigned, none answered enough, the nameservers disagree, a key
+  change may still be reaching them, the fix needs more than one new DS at
+  once, a signature couldn't be checked, the SOA record's signatures have
+  problems, or the provider's key list and what's served don't line up.
+  The verdict only says to change the DS records when a check gives a
+  change that can be made now. The exceptions are the ways out above,
+  removing the DS when ``dnssec.enabled`` is ``false``, and removing it
+  when the zone isn't delegated.
 
 .. _how-validation-is-simulated:
 
@@ -1385,7 +1400,8 @@ and it says not to, ``null`` when there's one already, and
 the provider's or, when it shows no keys, those computed from the served
 keys, whether or not there's a DS at the parent, and ``ds_checked``,
 whether they could be checked. When they couldn't, for example
-cryptography isn't installed, ``dnssec.enabled`` is ``false``, a DNSSEC
+cryptography isn't installed, a signature one of them leads to uses an
+algorithm this dnspython can't check, ``dnssec.enabled`` is ``false``, a DNSSEC
 operation is in progress or the parent lookup failed, ``publishable_ds``
 lists the provider's DS records already at the parent, publishing those
 changes nothing. ``--output-format records`` only emits the provider's DS

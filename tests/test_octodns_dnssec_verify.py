@@ -1287,10 +1287,9 @@ class TestEvaluateChain(TestCase):
                 ),
                 verdict['summary'],
             )
-            # adding a SHA-384 DS for the key that signs is proven, and
-            # preferred to removing one
+            # removing the wrong one is the change
             self.assertIn(
-                f'Next step: publish {KSK.ds(ZONE, 4).to_rdata_text()}',
+                f'Next step: remove {wrong.to_rdata_text()} at the parent.',
                 check['detail'],
             )
             detail = checks['parent-ds-keys']['detail']
@@ -3794,15 +3793,17 @@ class TestEvaluateReportedCases(TestCase):
         self.assertTrue(
             verdict['summary'].startswith('Secure for validators that use any')
         )
-        # adding a's SHA-384 DS is proven
+        # b's DS leads nowhere, removing it is the change, with the caveat
+        # as the provider's keys aren't known
         self.assertIn(
-            f'Next step: publish {ds_for(a, 4).to_rdata_text()}',
+            f'Next step: remove {ds_for(b, 4).to_rdata_text()} at the parent '
+            'unless a key rollover that needs it is under way.',
             checks['chain']['detail'],
         )
 
     def test_split_strong_anchor(self):
-        # ns1 relies on a's SHA-256 DS, ns2 on b's SHA-384 one: b isn't
-        # named for removal, adding a's SHA-384 DS is what's proven
+        # ns1 relies on a's SHA-256 DS, ns2 on b's SHA-384 one: the servers
+        # disagree, no change is given until they agree
         a, b, zsk = make_key(), make_key(), make_key(flags=256)
         obs = observed(
             server(**signed_by((a, zsk), (a,), (zsk,))),
@@ -3811,10 +3812,11 @@ class TestEvaluateReportedCases(TestCase):
         checks, verdict, _ = run(obs, parent_ds=[ds_for(a), ds_for(b, 4)])
         detail = checks['chain']['detail']
         self.assertEqual('warning', checks['chain']['status'])
+        self.assertEqual([], _changes_advised(checks.values()))
         self.assertIn(
-            f'Next step: publish {ds_for(a, 4).to_rdata_text()}', detail
+            'Don\'t change the DS records at the parent until they agree',
+            detail,
         )
-        self.assertNotIn(f'remove {ds_for(b, 4).to_rdata_text()}', detail)
 
     def test_working_anchor_kept(self):
         # both serve a and b, only b signs, the parent has a's SHA-256 DS
@@ -3840,7 +3842,8 @@ class TestEvaluateReportedCases(TestCase):
             checks['parent-ds-keys']['detail'],
         )
         self.assertIn(
-            'No change to the parent\'s DS records', checks['chain']['detail']
+            'No single change to the parent\'s DS records',
+            checks['chain']['detail'],
         )
 
     def test_replacement_fails_closed(self):
@@ -4015,8 +4018,8 @@ class TestEvaluateReportedCases(TestCase):
 
     def test_provider_key_alongside(self):
         # the parent's only DS is for an old key ns2 still serves and signs
-        # with, ns1 serves the provider's key: publishing the provider's DS
-        # is proven, removing the old one isn't yet
+        # with, ns1 serves the provider's key: the servers disagree, a key
+        # change is still reaching them, nothing's changed until they agree
         new, old, zsk = make_key(), make_key(), make_key(flags=256)
         obs = observed(
             server(**signed_by((new, zsk), (new,), (zsk,))),
@@ -4028,12 +4031,8 @@ class TestEvaluateReportedCases(TestCase):
             keys=[provider_key(new, 'active'), provider_key(zsk, 'active')],
         )
         detail = checks['parent-ds-keys']['detail']
-        self.assertIn(
-            f'Publish {ds_for(new).to_rdata_text()} (key tag '
-            f'{ds_for(new).key_tag}) at the parent.',
-            detail,
-        )
-        self.assertNotIn('then remove', detail)
+        self.assertEqual([], _changes_advised(checks.values()))
+        self.assertIn('a key change may still be reaching them', detail)
 
     def test_digest_replaced_for_key_in_use(self):
         # a SHA-1 DS for the provider's active key: replacing it with a
@@ -4048,11 +4047,13 @@ class TestEvaluateReportedCases(TestCase):
 
     def test_digest_unknown_key(self):
         # an unsuitable DS for a key that isn't served: the zone validates
-        # without it, so it's removed
+        # without it, so it's removed, unless a rollover needs it as the
+        # provider's keys aren't known
         unknown = DsValue(DsValue.from_rdata_text(f'12345 13 3 {"cd" * 32}'))
         checks, _, _ = run(parent_ds=[KSK_DS, unknown])
         self.assertIn(
-            f'Remove {unknown.to_rdata_text()} at the parent.',
+            f'Remove {unknown.to_rdata_text()} at the parent unless a key '
+            'rollover that needs it is under way.',
             checks['parent-ds-digest']['detail'],
         )
 
@@ -4198,14 +4199,17 @@ def _changes_advised(checks):
 
 
 def _no_worse(before, after):
-    # every policy and server secure after, or insecure for validators that
-    # treat the SHA-1 algorithms as unsupported where it wasn't secure
+    # every policy and server secure after where it was before, otherwise as
+    # it was, secure, or insecure for validators that treat the SHA-1
+    # algorithms as unsupported
     return all(
         result == 'secure'
         or (
-            result == 'insecure'
-            and not policy[1]
-            and before[policy][i] != 'secure'
+            before[policy][i] != 'secure'
+            and (
+                result == before[policy][i]
+                or (result == 'insecure' and not policy[1])
+            )
         )
         for policy, results in after.items()
         for i, result in enumerate(results)
@@ -4276,6 +4280,11 @@ class TestEvaluateProperties(TestCase):
             'a+bpub': [provider_key(a, 'active'), provider_key(b, 'published')],
             'a+k5': [provider_key(a, 'active'), provider_key(k5, 'active')],
         }
+        states = {
+            'normal': {},
+            'changing': {'in_progress': True},
+            'stopping': {'enabled': False},
+        }
         layouts = self.layouts()
         built = {}
         for name, layout in layouts.items():
@@ -4287,18 +4296,15 @@ class TestEvaluateProperties(TestCase):
                     served, dnskey_signers, soa_signers, expired=expired
                 )
         pairs = list(itertools.combinations_with_replacement(layouts, 2))
-        grid = list(itertools.product(pairs, ds_sets, providers, (False, True)))
-        cases = random.Random(1512).sample(grid, 700)
-        # every layout pair is in at least once
-        cases += [
-            (pair, 'a+b4', 'a', False)
-            for pair in pairs
-            if not any(case[0] == pair for case in cases)
-        ]
+        grid = list(
+            itertools.product(pairs, ds_sets, providers, (False, True), states)
+        )
+        cases = random.Random(1512).sample(grid, 900)
         b_tag = (ds_for(b).key_tag, 13)
         start = clock()
         changed = 0
-        for (first, second), ds_name, provider, b_unsupported in cases:
+        for case in cases:
+            (first, second), ds_name, provider, b_unsupported, state = case
             servers = []
             for name, address, layout in (
                 (NS[0], '10.3.0.1', first),
@@ -4313,7 +4319,6 @@ class TestEvaluateProperties(TestCase):
             obs = observed(*servers)
             parent_ds = ds_sets[ds_name]
             unsupported = (b_tag,) if b_unsupported else ()
-            case = (first, second, ds_name, provider, b_unsupported)
 
             real = dnssec_verify._validate
 
@@ -4329,13 +4334,16 @@ class TestEvaluateProperties(TestCase):
                     keys=providers[provider],
                     signing=True,
                     configured=True,
-                    enabled=True,
+                    **{'enabled': True, **states[state]},
                 )
-            before = _oracle(parent_ds, obs, unsupported)
+            # how this host sees it, a signature it can't check fails, and
+            # how a validator that checks every signature does
+            local = _oracle(parent_ds, obs, unsupported)
+            before = _oracle(parent_ds, obs)
             # (a) plain secure means secure everywhere for every policy
             if verdict['summary'].startswith('Secure: '):
                 self.assertTrue(
-                    all(r == 'secure' for rs in before.values() for r in rs),
+                    all(r == 'secure' for rs in local.values() for r in rs),
                     case,
                 )
             # (b) every publishable DS validates alone, or is at the parent
@@ -4359,21 +4367,37 @@ class TestEvaluateProperties(TestCase):
                 for _, adds, removes in advised
             }
             self.assertLessEqual(len(plans), 1, (case, advised))
-            # (c) all of it applied together leaves the zone validating
-            # wherever it did, and everywhere it can
-            if plans:
-                changed += 1
-                adds, removes = plans.pop()
-                after = [
-                    ds for ds in parent_ds if ds.to_rdata_text() not in removes
-                ] + [
-                    DsValue(DsValue.from_rdata_text(text))
-                    for text in adds
-                    if text not in present
-                ]
+            # (i) the verdict only points at a change the checks give
+            if 'change the DS records as' in verdict['summary']:
+                self.assertTrue(plans, case)
+            if not plans:
+                continue
+            changed += 1
+            # nothing's changed while the provider's applying a change, nor
+            # published while signing's being turned off
+            self.assertNotEqual('changing', state, (case, advised))
+            adds, removes = next(iter(plans))
+            if state == 'stopping':
+                self.assertFalse(adds, (case, advised))
+            # (h) what's published isn't what proposed-ds says not to
+            for text in adds:
+                self.assertNotIn(
+                    text,
+                    (checks.get('proposed-ds') or {}).get('detail') or '',
+                    case,
+                )
+            # (c, f, g) each step, the RRset with the additions and then the
+            # one without the removals, leaves the zone no worse for a
+            # validator that checks every signature
+            added = parent_ds + [
+                DsValue(DsValue.from_rdata_text(text))
+                for text in adds
+                if text not in present
+            ]
+            after = [ds for ds in added if ds.to_rdata_text() not in removes]
+            for step in (added, after):
                 self.assertTrue(
-                    _no_worse(before, _oracle(after, obs, unsupported)),
-                    (case, advised),
+                    _no_worse(before, _oracle(step, obs)), (case, advised)
                 )
         elapsed = clock() - start
         # the sample does produce advice to check, quickly enough
@@ -4415,7 +4439,7 @@ class TestEvaluateProofCases(TestCase):
         self.assertEqual('broken', verdict['status'])
         details = _all_details(checks)
         self.assertNotIn(f'ublish {ds_for(a).to_rdata_text()}', details)
-        self.assertIn('No change to the parent\'s DS records', details)
+        self.assertIn('No single change to the parent\'s DS records', details)
         self.assertIn(
             'would leave the SOA record without a valid signature',
             checks['proposed-ds']['detail'],
@@ -4499,7 +4523,8 @@ class TestEvaluateProofCases(TestCase):
     def test_one_change_per_report(self):
         # a, b and c at the parent, served everywhere, b and c sign the
         # DNSKEY records, b the SOA; the provider has a active, b retired and
-        # doesn't report c: removing b or c is each fine alone, not both
+        # doesn't report c: removing b or c is each fine alone, not both.
+        # Its active key a doesn't sign, so that's described, no change
         a, b, c = self.a, self.b, self.c
         obs = self.both((a, b, c), (b, c), (b,))
         parent_ds = [ds_for(a), ds_for(b), ds_for(c)]
@@ -4508,19 +4533,12 @@ class TestEvaluateProofCases(TestCase):
             parent_ds=parent_ds,
             keys=[provider_key(a, 'active'), provider_key(b, 'retired')],
         )
-        advised = _changes_advised(listed)
-        self.assertTrue(advised)
-        self.assertEqual(
-            1, len({(adds, removes) for _, adds, removes in advised})
+        self.assertEqual([], _changes_advised(listed))
+        self.assertIn(
+            'the provider\'s key list and what the nameservers serve and sign '
+            'with don\'t line up',
+            _all_details(checks),
         )
-        _, adds, removes = advised[0]
-        self.assertEqual((), adds)
-        self.assertEqual(1, len(removes))
-        after = [ds for ds in parent_ds if ds.to_rdata_text() not in removes]
-        self.assertTrue(_no_worse(_oracle(parent_ds, obs), _oracle(after, obs)))
-        details = _all_details(checks)
-        self.assertIn('Make this change, then run --verify again.', details)
-        self.assertIn('isn\'t shown to keep the zone validating yet', details)
 
     def test_retired_key_not_added(self):
         a, b, c, z = self.a, self.b, self.c, self.z
@@ -4540,12 +4558,9 @@ class TestEvaluateProofCases(TestCase):
             self.assertNotIn(
                 f'ublish {ds_for(a, digest_type).to_rdata_text()}', details
             )
-        # b's SHA-384 DS in its place
+        # c's leads nowhere, it's removed
         self.assertIn(
-            f'ublish {ds_for(b, 4).to_rdata_text()} (key tag '
-            f'{ds_for(b).key_tag}) at the parent, then remove '
-            f'{ds_for(c, 4).to_rdata_text()}',
-            details,
+            f'Remove {ds_for(c, 4).to_rdata_text()} at the parent.', details
         )
         # a's SHA-1 DS: not replaced with a SHA-256 one for a
         checks, _, _ = run(
@@ -4643,3 +4658,346 @@ class TestEvaluateProofCases(TestCase):
         self.assertIn(
             'change the DS records as the chain check says', verdict['summary']
         )
+
+
+@needs_cryptography
+class TestEvaluateNarrowAdvice(TestCase):
+    # a specific DS change is only given when every server serves the zone
+    # signed, they agree, nothing that counts is unverified, and it's
+    # removing DS records or a single-key rollover or repair; otherwise the
+    # report describes and says why not to change them yet
+
+    @classmethod
+    def setUpClass(cls):
+        cls.a, cls.b, cls.c = make_key(), make_key(), make_key()
+        cls.z = make_key(flags=256)
+        cls.k5, cls.z5 = make_key(5), make_key(5, flags=256)
+
+    def both(self, *args, **kwargs):
+        kwargs_ = signed_by(*args, **kwargs)
+        return observed(server(**kwargs_), ns2(**kwargs_))
+
+    def unsupported(self, key_):
+        # dnspython can't check this key's signatures here
+        tag = ds_for(key_).key_tag
+        real = dnssec_verify._validate
+
+        def validate(dnssec, rrset_, rrsig, keys_, now):
+            if rrsig.key_tag == tag:
+                return 'unsupported'
+            return real(dnssec, rrset_, rrsig, keys_, now)
+
+        return patch('octodns.dnssec_verify._validate', validate)
+
+    def configured(self, obs, **kwargs):
+        kwargs.setdefault('signing', True)
+        kwargs.setdefault('configured', True)
+        kwargs.setdefault('enabled', True)
+        return run(obs, **kwargs)
+
+    def test_unverified_anchor_kept(self):
+        # signed with algorithms 5 and 13, DS records for both, the provider
+        # leaves out the algorithm 13 key or retires it, whose signature
+        # can't be checked here: its DS isn't removed, it may well work
+        a, z, k5, z5 = self.a, self.z, self.k5, self.z5
+        obs = self.both((a, z, k5, z5), (a, k5), (z, z5))
+        for provider in (
+            [provider_key(k5, 'active'), provider_key(z5, 'active')],
+            [
+                provider_key(a, 'retired'),
+                provider_key(k5, 'active'),
+                provider_key(z5, 'active'),
+            ],
+        ):
+            with self.unsupported(a):
+                checks, verdict, listed = self.configured(
+                    obs, parent_ds=[ds_for(a), ds_for(k5)], keys=provider
+                )
+            self.assertEqual('unverified', verdict['status'])
+            self.assertEqual([], _changes_advised(listed))
+            self.assertIn('can\'t check', _all_details(checks))
+
+    def test_no_change_needing_two_new_ds(self):
+        # ns1 signs with a and c, ns2 with b and c, the parent only has c's
+        # SHA-1 DS: publishing a or b first would break the other server
+        a, b, c, z = self.a, self.b, self.c, self.z
+        obs = observed(
+            server(**signed_by((a, b, c, z), (a, c), (z,))),
+            ns2(**signed_by((a, b, c, z), (b, c), (z,))),
+        )
+        checks, _, listed = self.configured(
+            obs,
+            parent_ds=[sha1_ds(c)],
+            keys=[
+                provider_key(a, 'active'),
+                provider_key(b, 'active'),
+                provider_key(c, 'retired'),
+            ],
+        )
+        self.assertEqual([], _changes_advised(listed))
+        self.assertIn(
+            'Don\'t change the DS records at the parent until they agree',
+            checks['parent-ds-digest']['detail'],
+        )
+
+    def test_no_joint_pair(self):
+        # a stale DS, ns1 signs with a, ns2 with b: it'd take both new DS
+        # records at once, that's said, and proposed-ds agrees
+        a, b, z = self.a, self.b, self.z
+        obs = observed(
+            server(**signed_by((a, z), (a,), (z,))),
+            ns2(**signed_by((b, z), (b,), (z,))),
+        )
+        checks, verdict, listed = self.configured(
+            obs,
+            parent_ds=[OTHER_DS],
+            keys=[provider_key(a, 'active'), provider_key(b, 'active')],
+        )
+        self.assertEqual('broken', verdict['status'])
+        self.assertEqual([], _changes_advised(listed))
+        self.assertIn(
+            'this needs more than one DS change at once',
+            checks['chain']['detail'],
+        )
+        self.assertIn(
+            'Keep the DS records at the parent as they are',
+            checks['proposed-ds']['detail'],
+        )
+
+    def test_rollover_step_guarded(self):
+        # signed with algorithms 13 and 5, only the algorithm 5 DS
+        a, z, k5, z5 = self.a, self.z, self.k5, self.z5
+        obs = self.both((a, z, k5, z5), (a, k5), (z, z5))
+        provider = [
+            provider_key(a, 'active'),
+            provider_key(k5, 'active'),
+            provider_key(z, 'active'),
+            provider_key(z5, 'active'),
+        ]
+        # signing's being turned off: nothing's published, the config check
+        # says to remove the DS
+        checks, verdict, listed = self.configured(
+            obs, parent_ds=[ds_for(k5)], keys=provider, enabled=False
+        )
+        self.assertEqual([], _changes_advised(listed))
+        self.assertIn(
+            'dnssec.enabled is false, so signing is being turned off',
+            checks['signature-algorithm']['detail'],
+        )
+        self.assertIn('Remove', checks['config']['detail'])
+        # a change in progress: wait, in the check and the verdict
+        checks, verdict, listed = self.configured(
+            obs, parent_ds=[ds_for(k5)], keys=provider, in_progress=True
+        )
+        self.assertEqual([], _changes_advised(listed))
+        self.assertIn(
+            'The provider is still applying a DNSSEC change',
+            checks['signature-algorithm']['detail'],
+        )
+        self.assertNotIn('change the DS records', verdict['summary'])
+        # the provider leaves out the algorithm 13 key: no change, and the
+        # verdict doesn't say there is one, nor to move algorithm
+        checks, verdict, listed = self.configured(
+            obs, parent_ds=[ds_for(k5)], keys=provider[1:]
+        )
+        self.assertEqual([], _changes_advised(listed))
+        self.assertNotIn('change the DS records', verdict['summary'])
+        self.assertNotIn('move the zone', verdict['summary'])
+        self.assertIn('See the signature-algorithm check', verdict['summary'])
+        self.assertNotIn(
+            'move the zone', checks['signature-algorithm']['detail']
+        )
+
+    def test_unchecked_at_parent(self):
+        # the provider and the parent both have a's DS, whose signature
+        # can't be checked here: nothing counts as checked, with or without
+        # a checked second key b
+        a, b, z = self.a, self.b, self.z
+        for served, provider in (
+            ((a, z), [provider_key(a, 'active'), provider_key(z, 'active')]),
+            (
+                (a, b, z),
+                [
+                    provider_key(a, 'active'),
+                    provider_key(b, 'active'),
+                    provider_key(z, 'active'),
+                ],
+            ),
+        ):
+            obs = self.both(served, served[:-1], (z,))
+            with self.unsupported(a):
+                checks, verdict, _ = self.configured(
+                    obs, parent_ds=[ds_for(a)], keys=provider
+                )
+            self.assertIs(False, verdict['ds_checked'])
+            self.assertEqual(
+                [ds_for(a).to_rdata_text()], verdict['publishable_ds']
+            )
+            check = checks['proposed-ds']
+            self.assertEqual('warning', check['status'])
+            self.assertIn(f'key tag {ds_for(a).key_tag}', check['detail'])
+
+    def test_rollover_in_the_middle(self):
+        a, b, z = self.a, self.b, self.z
+        provider = [
+            provider_key(a, 'retired'),
+            provider_key(b, 'active'),
+            provider_key(z, 'active'),
+        ]
+        # both sign, only a's DS: publish b's, then remove a's
+        checks, verdict, _ = self.configured(
+            self.both((a, b, z), (a, b), (z,)),
+            parent_ds=[ds_for(a)],
+            keys=provider,
+        )
+        self.assertEqual('secure', verdict['status'])
+        detail = checks['parent-ds-key-state']['detail']
+        self.assertIn(
+            f'Publish {ds_for(b).to_rdata_text()} (key tag '
+            f'{ds_for(b).key_tag}) at the parent, then remove '
+            f'{ds_for(a).to_rdata_text()} once the new one is there.',
+            detail,
+        )
+        self.assertNotIn('disagree', detail)
+        # only a signs so far: keep as they are, nothing disagrees
+        checks, verdict, listed = self.configured(
+            self.both((a, b, z), (a,), (z,)),
+            parent_ds=[ds_for(a)],
+            keys=provider,
+        )
+        self.assertEqual([], _changes_advised(listed))
+        detail = checks['parent-ds-key-state']['detail']
+        self.assertIn('doesn\'t sign the zone\'s keys yet, so keep', detail)
+        self.assertNotIn('disagree', detail)
+
+    def test_no_ds_for_a_zone_signing_key(self):
+        # a's DS at the parent, the DNSKEY records only signed by the ZSK: no
+        # DS for the ZSK, it'd go dead at its next roll
+        a, z = self.a, self.z
+        obs = self.both((a, z), (z,), (z,))
+        for provider in (
+            [provider_key(a, 'active'), provider_key(z, 'active')],
+            None,
+        ):
+            checks, verdict, listed = run(
+                obs, parent_ds=[ds_for(a)], keys=provider
+            )
+            self.assertEqual('broken', verdict['status'])
+            self.assertEqual([], _changes_advised(listed))
+
+    def test_prepublished_removal_caveat(self):
+        # a DS for a key that isn't served yet: without the provider's keys
+        # removing it comes with the rollover caveat, with them, when it
+        # says the key's published, it's left
+        a, b, z = self.a, self.b, self.z
+        obs = self.both((a, z), (a,), (z,))
+        checks, _, _ = run(obs, parent_ds=[ds_for(a), ds_for(b)])
+        self.assertIn(
+            f'Remove {ds_for(b).to_rdata_text()} at the parent unless a key '
+            'rollover that needs it is under way.',
+            checks['chain']['detail'],
+        )
+        checks, _, listed = self.configured(
+            obs,
+            parent_ds=[ds_for(a), ds_for(b)],
+            keys=[
+                provider_key(a, 'active'),
+                provider_key(b, 'published'),
+                provider_key(z, 'active'),
+            ],
+        )
+        self.assertEqual([], _changes_advised(listed))
+
+    def test_ordinary_flows(self):
+        a, b, z = self.a, self.b, self.z
+        # a KSK rollover, step by step, the provider has a then b
+        steps = (
+            # b pre-published: nothing to do
+            ((a, b, z), (a,), [ds_for(a)], ('active', 'published'), None),
+            # both sign, a retired: publish b's, then remove a's
+            (
+                (a, b, z),
+                (a, b),
+                [ds_for(a)],
+                ('retired', 'active'),
+                ((ds_for(b),), (ds_for(a),)),
+            ),
+            # DS records for both, a retired: remove a's
+            (
+                (a, b, z),
+                (a, b),
+                [ds_for(a), ds_for(b)],
+                ('retired', 'active'),
+                ((), (ds_for(a),)),
+            ),
+            # a gone: remove its DS
+            (
+                (b, z),
+                (b,),
+                [ds_for(a), ds_for(b)],
+                (None, 'active'),
+                ((), (ds_for(a),)),
+            ),
+        )
+        for served, signers, parent_ds, (state_a, state_b), want in steps:
+            provider = [provider_key(z, 'active')]
+            if state_a:
+                provider.append(provider_key(a, state_a))
+            provider.append(provider_key(b, state_b))
+            checks, verdict, listed = self.configured(
+                self.both(served, signers, (z,)),
+                parent_ds=parent_ds,
+                keys=provider,
+            )
+            self.assertEqual('secure', verdict['status'])
+            advised = {
+                (adds, removes) for _, adds, removes in _changes_advised(listed)
+            }
+            if want is None:
+                self.assertEqual(set(), advised)
+            else:
+                self.assertEqual(
+                    {
+                        (
+                            tuple(ds.to_rdata_text() for ds in want[0]),
+                            tuple(ds.to_rdata_text() for ds in want[1]),
+                        )
+                    },
+                    advised,
+                )
+        # secure with a KSK and ZSK, a CSK, hidden keys and a provider that
+        # only reports its KSK: nothing to change
+        for served, signers, soa, provider in (
+            (
+                (a, z),
+                (a,),
+                (z,),
+                [provider_key(a, 'active'), provider_key(z, 'active')],
+            ),
+            ((a,), (a,), (a,), [provider_key(a, 'active')]),
+            ((a, z), (a,), (z,), []),
+            ((a, z), (a,), (z,), [provider_key(a, 'active')]),
+        ):
+            checks, verdict, listed = self.configured(
+                self.both(served, signers, soa),
+                parent_ds=[ds_for(a)],
+                keys=provider,
+            )
+            self.assertEqual('secure', verdict['status'], provider)
+            self.assertEqual([], _changes_advised(listed))
+        # enabling: no DS yet, publish it
+        checks, verdict, _ = self.configured(
+            self.both((a, z), (a,), (z,)),
+            parent_ds=[],
+            keys=[provider_key(a, 'active'), provider_key(z, 'active')],
+        )
+        self.assertIs(True, verdict['publish_ds'])
+        self.assertEqual([ds_for(a).to_rdata_text()], verdict['publishable_ds'])
+        # disabling with the DS still there: remove it, the config check says
+        checks, verdict, _ = self.configured(
+            self.both((a, z), (a,), (z,)),
+            parent_ds=[ds_for(a)],
+            keys=[provider_key(a, 'active'), provider_key(z, 'active')],
+            enabled=False,
+        )
+        self.assertIn('Remove it at the parent', checks['config']['detail'])

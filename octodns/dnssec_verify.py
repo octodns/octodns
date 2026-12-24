@@ -84,9 +84,10 @@ _REMOVAL_OK = ('DS withdrawal requested', 'the target isn\'t signing')
 def _ds_advice(zone, advice, remove=False, emergency=False, alternative=None):
     '''
     Every instruction to publish, replace or remove a DS record at the
-    parent goes through here. While the provider's applying a DNSSEC change,
-    or its state holds DS records back, it's to wait instead, with the
-    reason. Removing one is still advised when the provider's state calls
+    parent goes through here, see :func:`_action` for the same rules. While
+    the provider's applying a DNSSEC change, or its state holds DS records
+    back, it's to wait instead, with the reason, and while the config says
+    not to sign the zone nothing's published. Removing one is still advised when the provider's state calls
     for it, a DS withdrawal was requested or it isn't signing, unless a
     change is in progress.
 
@@ -102,6 +103,12 @@ def _ds_advice(zone, advice, remove=False, emergency=False, alternative=None):
     )
     if zone.changing:
         hold = _WAIT_DS + (way_out if emergency else '')
+    elif zone.stopping and not remove:
+        # signing is being turned off, the config check says what's next
+        hold = (
+            'dnssec.enabled is false, so signing is being turned off, see '
+            'the config check: don\'t publish a DS record at the parent.'
+        )
     elif zone.ds_blocker in _REMOVAL_OK:
         if remove:
             return advice
@@ -124,10 +131,11 @@ def _ds_advice(zone, advice, remove=False, emergency=False, alternative=None):
     return f'{alternative} {hold}' if alternative else hold
 
 
-def _change_text(change):
+def _change_text(change, caveat=False):
     '''
     The advice for a change to the parent's DS RRset, (add, remove), see
-    :meth:`_Zone.fix`.
+    :meth:`_Zone.plan`, in the order to make it. With caveat, removing is
+    only once no key rollover needs them, the provider's keys aren't known.
     '''
     add, remove = change
     parts = []
@@ -145,6 +153,13 @@ def _change_text(change):
             f'then remove {removed} once the new one is there'
             if add
             else f'remove {removed} at the parent'
+            + (
+                ' unless a key rollover that needs '
+                + ('it' if len(remove) == 1 else 'them')
+                + ' is under way'
+                if caveat
+                else ''
+            )
         )
     text = ', '.join(parts) + '.'
     return text[0].upper() + text[1:]
@@ -181,17 +196,55 @@ def _unproven(zone):
             'records at the parent until every nameserver serves it signed, '
             'then run --verify again.'
         )
-    if zone.uncertain:
+    blocked = zone.blocked()
+    if blocked == 'multiple':
+        return (
+            'The nameservers sign the zone\'s keys with different key signing '
+            'keys, and no one key signs them on all of them, so this needs '
+            'more than one DS change at once. Don\'t change the DS records at '
+            'the parent one at a time: contact the provider, or ask the '
+            'registry whether it can replace the DS set in one update, then '
+            'run --verify again.'
+        )
+    if blocked == 'disagree':
+        return (
+            'The nameservers don\'t all serve, or sign the zone\'s keys with, '
+            'the same keys, see the dnskey-consistent and chain checks, a key '
+            'change may still be reaching them. Don\'t change the DS records '
+            'at the parent until they agree, then run --verify again.'
+        )
+    if blocked == 'uncertain':
         return (
             'Some of the zone\'s signatures use an algorithm this dnspython '
             'can\'t check, so --verify can\'t show that changing the DS '
             'records at the parent is safe. Don\'t change them based on this.'
         )
+    if any(
+        result == 'soa'
+        for results in zone.current.values()
+        for result in results.values()
+    ):
+        return (
+            'The zone\'s SOA record has no valid signature in its validity '
+            'period that every validator accepts, see the signature checks, '
+            'so no DS record can be shown to work. Don\'t change the DS '
+            'records at the parent until that\'s fixed, then run --verify '
+            'again.'
+        )
+    if zone.keys:
+        return (
+            'No single change to the parent\'s DS records could be shown to '
+            'keep the zone validating on every nameserver: the provider\'s '
+            'key list and what the nameservers serve and sign with don\'t '
+            'line up, see the parent-ds-keys and dnskey-provider checks. '
+            'Don\'t change the DS records until they do, then run --verify '
+            'again.'
+        )
     return (
-        'No change to the parent\'s DS records could be shown to keep the zone '
-        'validating on every nameserver, so don\'t change them until the '
-        'provider\'s keys and what the nameservers serve agree, then run '
-        '--verify again.'
+        'No single change to the parent\'s DS records could be shown to keep '
+        'the zone validating on every nameserver, so keep them as they are '
+        'until a key that signs the zone\'s keys on every nameserver is in '
+        'place, then run --verify again.'
     )
 
 
@@ -206,11 +259,11 @@ def _plan_advice(zone, concern=(), prefix=''):
     :return: The advice and whether it only removes DS records.
     '''
     plan = zone.plan()
-    if not plan or not (plan[0] or plan[1]):
+    if not plan:
         return _unproven(zone), False
     add, remove = plan
     removed = {_ds_key(ds) for ds in remove}
-    text = _change_text(plan)
+    text = _change_text(plan, caveat=not zone.keys)
     if prefix:
         text = prefix + text[0].lower() + text[1:]
     if zone.leftover():
@@ -230,10 +283,59 @@ def _planned(zone, concern=(), prefix='', emergency=False):
     return _ds_advice(zone, text, remove=remove, emergency=emergency)
 
 
-def _changes(zone):
-    # whether the report's change changes anything, see :meth:`_Zone.plan`
+def _action(zone):
+    '''
+    The report's change, see :meth:`_Zone.plan`, when it can be made now,
+    else None: not while the provider's applying a DNSSEC change, the config
+    says not to sign the zone or the provider's state holds DS records back,
+    when :func:`_ds_advice` says to wait or not to publish instead. What the
+    verdict says next comes from this.
+    '''
+    if zone.changing or zone.stopping or zone.ds_blocker:
+        return None
+    return zone.plan()
+
+
+def _removes(zone, old):
+    # whether the report's change removes these DS records
     plan = zone.plan()
-    return bool(plan and (plan[0] or plan[1]))
+    return bool(plan) and {_ds_key(ds) for ds in plan[1]} >= {
+        _ds_key(ds) for ds in old
+    }
+
+
+def _modern_addition(plan):
+    # whether a change publishes a DS for a key not of a SHA-1 algorithm
+    return bool(plan) and any(
+        ds.algorithm not in _SHA1_ALGORITHMS for ds in plan[0]
+    )
+
+
+def _algorithm_step(zone, move):
+    '''
+    The next step when validators can't use the parent's DS records for the
+    algorithms they support: the report's change when it publishes a DS for
+    a key of another algorithm than the SHA-1 ones, else moving the zone to
+    such an algorithm when it isn't signed with one throughout, else what
+    the report says about the DS records.
+    '''
+    if _modern_addition(zone.plan()):
+        return _planned(zone, prefix='Next step: ')
+    if not zone.modern():
+        return move
+    return _planned(zone)
+
+
+def _algorithm_verdict(zone, check):
+    # the verdict's side of :func:`_algorithm_step`, from :func:`_action`
+    if _modern_addition(_action(zone)):
+        return f'Next step: change the DS records as the {check} check says.'
+    if not zone.modern():
+        return (
+            'Next step: move the zone to algorithm 13 (or 8) at the provider, '
+            f'see the {check} check.'
+        )
+    return f'See the {check} check for what to do.'
 
 
 # The results of :meth:`_Zone.validators` for which the parent's DS records
@@ -993,55 +1095,6 @@ class _Zone(object):
             and ds_matches_key(self.zone_name, key, ds)
         ]
 
-    def proven(self, add=(), remove=(), strict=False):
-        '''
-        Whether changing the parent's DS RRset, adding and removing these,
-        is shown to keep the zone validating: for every validator policy, on
-        every nameserver that answered, ``secure`` afterwards, see
-        :meth:`validators`, or, unless strict, ``insecure`` for validators
-        that treat the SHA-1 signing algorithms as unsupported where it
-        wasn't ``secure`` for them before, see :meth:`plan` for when the
-        signatures couldn't be checked. Never when a DS to remove points at
-        a key the provider still has in use and no other DS left does.
-        '''
-        removed = {_ds_key(ds) for ds in remove}
-        after = [
-            ds for ds in self.parent_ds if _ds_key(ds) not in removed
-        ] + list(add)
-        for ds in remove:
-            for key in self.in_use(ds):
-                if not any(
-                    ds_matches_key(self.zone_name, key, other)
-                    for other in after
-                ):
-                    return False
-        for policy, servers in self.validators(after).items():
-            for sid, result in servers.items():
-                if result == 'secure' or (
-                    not strict
-                    and result == 'insecure'
-                    and not policy[1]
-                    and self.current[policy][sid] != 'secure'
-                ):
-                    continue
-                return False
-        return True
-
-    def allowed(self, value, ds):
-        '''
-        Whether nothing the provider reports holds back a DS for a served
-        key, see :func:`octodns.dnssec.key_ds_blocker`: one of the keys it
-        reports is this one and its state allows it. Without the provider's
-        keys only the key's algorithm and the digest type count.
-        '''
-        if not self.keys:
-            return key_ds_blocker({'state': 'active'}, ds) is None
-        return any(
-            key_ds_blocker(key, ds) is None
-            for key in self.keys
-            if ds_matches_key(self.zone_name, key, value.ds(self.zone_name))
-        )
-
     def wanted(self):
         '''
         The parent's DS records the checks would see gone, in order: those
@@ -1084,99 +1137,203 @@ class _Zone(object):
             if _ds_key(ds) not in seen and not seen.add(_ds_key(ds))
         ]
 
-    def additions(self):
+    def no_worse(self, after):
         '''
-        The DS records that could be added at the parent, those not there
-        already: SHA-256 ones in place of those of an unsuitable digest type
-        for the same served key, the provider's that nothing holds back,
-        then SHA-256 and SHA-384 ones for each served key whose signature
-        over the DNSKEY records checked out on some server, key signing keys
-        first, of those the
-        provider's state allows, see :meth:`allowed`.
+        Whether how validators see the zone with another DS RRset, see
+        :meth:`validators`, is no worse than with the parent's for every
+        policy on every server: ``secure`` where it was, otherwise as it
+        was, ``secure``, or ``insecure`` for validators that treat the SHA-1
+        signing algorithms as unsupported.
         '''
-        present = {_ds_key(ds) for ds in self.parent_ds or []}
-        candidates = []
-        for ds in self.parent_ds:
-            if ds.digest_type in DnskeyValue.DS_DIGEST_TYPES:
-                continue
-            for value in self.all_served().values():
-                if (
-                    _eligible_key(value)
-                    and (value.key_tag, value.algorithm)
-                    == (ds.key_tag, ds.algorithm)
-                    and value.matches_ds(self.zone_name, ds) is not False
+        return all(
+            result == 'secure'
+            or (
+                self.current[policy][sid] != 'secure'
+                and (
+                    result == self.current[policy][sid]
+                    or (result == 'insecure' and not policy[1])
+                )
+            )
+            for policy, servers in after.items()
+            for sid, result in servers.items()
+        )
+
+    def _after(self, add=(), remove=()):
+        # how validators would see the zone after a change, None when a DS
+        # to remove points at a key the provider still has in use and no
+        # DS left does
+        removed = {_ds_key(ds) for ds in remove}
+        after = [
+            ds for ds in self.parent_ds if _ds_key(ds) not in removed
+        ] + list(add)
+        for ds in remove:
+            for key in self.in_use(ds):
+                if not any(
+                    ds_matches_key(self.zone_name, key, other)
+                    for other in after
                 ):
-                    candidates.append((value, value.ds(self.zone_name, 2)))
-        candidates += [(None, ds) for ds in _provider_ds(self)]
-        computed = []
-        for server in self.signed:
-            for text, signs in self.signers[id(server)].items():
-                if signs != 'valid':
-                    continue
-                value = self.served_keys(server)[text]
-                for digest_type in DnskeyValue.DS_DIGEST_TYPES:
-                    computed.append(
-                        (value, value.ds(self.zone_name, digest_type))
-                    )
-        # key signing keys first
-        candidates += sorted(computed, key=lambda c: not c[0].sep)
+                    return None
+        return self.validators(after)
+
+    def rollover_ds(self):
+        '''
+        The DS records one of which may be published in a single-key
+        rollover or repair, see :meth:`plan`: for a key signing key, a
+        served key with the SEP flag whose signature over the DNSKEY records
+        checked out on every server, not of a SHA-1 signing algorithm, that
+        the provider reports active and not as a zone signing key, or any
+        such key when it reports no keys. The provider's DS records for it
+        first, then SHA-256 and SHA-384 ones, those not at the parent.
+        '''
+        present = {_ds_key(ds) for ds in self.parent_ds}
+        server = self.signed[0]
         ret = []
-        for value, ds in candidates:
-            if _ds_key(ds) in present:
+        for text, signs in self.signers[id(server)].items():
+            value = self.served_keys(server)[text]
+            if signs != 'valid' or not value.sep:
                 continue
-            if value is not None and not self.allowed(value, ds):
+            reported = [
+                key
+                for key in self.keys or []
+                if ds_matches_key(self.zone_name, key, value.ds(self.zone_name))
+            ]
+            if self.keys and not any(
+                key['state'] == 'active' and key.get('role') != 'zsk'
+                for key in reported
+            ):
                 continue
-            present.add(_ds_key(ds))
-            ret.append(ds)
+            candidates = [ds for key in reported for ds in key['ds']]
+            candidates += [
+                value.ds(self.zone_name, digest_type)
+                for digest_type in DnskeyValue.DS_DIGEST_TYPES
+            ]
+            for ds in candidates:
+                if (
+                    _ds_key(ds) not in present
+                    and key_ds_blocker({'state': 'active'}, ds) is None
+                ):
+                    present.add(_ds_key(ds))
+                    ret.append(ds)
         return ret
+
+    def blocked(self):
+        '''
+        Why no change to the parent's DS records can be given, see
+        :meth:`plan`, None when one may be: ``unchecked`` when the
+        signatures couldn't be checked, ``unsigned`` when some server
+        serves the zone unsigned, ``multiple`` when the servers sign with
+        different key signing keys, no one key signs on all of them and none
+        validates now, so more than one new DS would be needed at once,
+        ``disagree`` when they serve or sign with different keys otherwise,
+        ``uncertain`` when a signature that counts couldn't be checked.
+        '''
+        if not self.checked:
+            return 'unchecked'
+        if self.unsigned:
+            return 'unsigned'
+        views = []
+        for server in self.signed:
+            sid = id(server)
+            served = self.served_keys(server)
+            views.append(
+                (
+                    frozenset(
+                        text
+                        for text, value in served.items()
+                        if _eligible_key(value)
+                    ),
+                    frozenset(
+                        text
+                        for text, signs in self.signers[sid].items()
+                        if signs == 'valid'
+                    ),
+                )
+            )
+        if len(set(views)) > 1:
+            seps = [
+                {text for text in signers if self.served_keys(server)[text].sep}
+                for server, (_, signers) in zip(self.signed, views)
+            ]
+            if (
+                all(seps)
+                and not set.intersection(*seps)
+                and 'secure' not in self.current[_ANY].values()
+            ):
+                return 'multiple'
+            return 'disagree'
+        if self.uncertain:
+            return 'uncertain'
+        return None
 
     def plan(self):
         '''
         The one change to the parent's DS RRset the report gives, as (add,
         remove), every check that gives DS change advice renders it, see
-        :func:`_plan_advice`, so what it says is proven together. A change
-        that leaves the zone ``secure`` for every policy is looked for
-        first, then one that's :meth:`proven`. Of the additions that are
-        proven on their own, none, each, then two together, the first that
-        lets the most of the DS records :meth:`wanted` gone be removed with
-        it, else the first with the removals it needs. None when no change
-        is proven, an empty change when none is needed.
+        :func:`_plan_advice`. Only when nothing stands in the way, see
+        :meth:`blocked`, and the parent has DS records, a first one is the
+        enable flow's, and only of two shapes:
+
+        - removing DS records :meth:`wanted` gone, all of them or else only
+          those that lead to no key that signs, when the rest leave the
+          zone :meth:`no_worse`;
+        - publishing one DS from :meth:`rollover_ds` that would validate
+          the zone on its own, then removing those :meth:`wanted` gone, or
+          none, when both the RRset with it added and the one after the
+          removals are no worse.
+
+        Of those that leave validators seeing it ``secure`` in more places,
+        or remove something, the one that's secure everywhere, then
+        secure in the most places, then removes the most, then adds
+        nothing. None when there's none.
         '''
         if self._plan is not False:
             return self._plan
         self._plan = None
-        if not self.checked:
+        if self.blocked() or not self.parent_ds:
             return None
-        pool = self.additions()
+
+        def secure(results):
+            return sum(
+                result == 'secure'
+                for servers in results.values()
+                for result in servers.values()
+            )
+
+        total = len(_POLICIES) * len(self.signed)
         wanted = self.wanted()
-        options = [()] + [(ds,) for ds in pool]
-        options += [
-            (first, second)
-            for i, first in enumerate(pool)
-            for second in pool[i + 1 :]
+        dead = [ds for ds in wanted if not self.anchoring(ds)[0]]
+        options = []
+        for remove in (wanted, dead):
+            after = self._after(remove=remove) if remove else None
+            if after and self.no_worse(after):
+                options.append(((), remove, after))
+                break
+        for ds in self.rollover_ds():
+            added = self._after(add=(ds,))
+            if not self.no_worse(added) or _alone(self, ds):
+                continue
+            after = self._after(add=(ds,), remove=wanted) if wanted else None
+            if after and self.no_worse(after):
+                options.append(((ds,), wanted, after))
+            elif secure(added) > secure(self.current):
+                options.append(((ds,), [], added))
+        options = [
+            option
+            for option in options
+            if option[1] or secure(option[2]) > secure(self.current)
         ]
-
-        def removals(add, strict):
-            remove = []
-            for ds in wanted:
-                if self.proven(add, remove + [ds], strict):
-                    remove.append(ds)
-            return remove
-
-        for strict in (True, False):
-            for add in options:
-                if self.proven(add, (), strict):
-                    remove = removals(add, strict)
-                    if self._plan is None or len(remove) > len(self._plan[1]):
-                        self._plan = (add, remove)
-            if self._plan is not None:
-                return self._plan
-            for add in options:
-                remove = removals(add, strict)
-                if remove and self.proven(add, remove, strict):
-                    self._plan = (add, remove)
-                    return self._plan
-        return None
+        if options:
+            add, remove, _ = max(
+                options,
+                key=lambda option: (
+                    secure(option[2]) == total,
+                    secure(option[2]),
+                    len(option[1]),
+                    -len(option[0]),
+                ),
+            )
+            self._plan = (add, remove)
+        return self._plan
 
     def modern(self):
         '''
@@ -1192,6 +1349,23 @@ class _Zone(object):
             )
             for server in self.signed
         )
+
+    def incoming(self):
+        '''
+        Whether a key signing key the provider has in use is served but
+        doesn't sign the DNSKEY records on every signed server yet.
+        '''
+        for key in self.keys or []:
+            if key['state'] != 'active' or key.get('role') == 'zsk':
+                continue
+            for server in self.signed:
+                for text, value in self.served_keys(server).items():
+                    if value.sep and ds_matches_key(
+                        self.zone_name, key, value.ds(self.zone_name)
+                    ):
+                        if self.signers[id(server)].get(text) != 'valid':
+                            return True
+        return False
 
     def leftover(self):
         # the DS records :meth:`wanted` gone that the plan leaves
@@ -1592,7 +1766,12 @@ def _check_parent_ds_keys(zone, validates=False):
                 'None of the parent\'s [[dss]] match a key the provider '
                 'reports, though the zone validates',
                 f'{_list(ds.to_rdata_text() for ds in unmatched)}. '
-                + _LIST_DISAGREES,
+                + (
+                    'They\'re likely for an old key. '
+                    + _planned(zone, unmatched)
+                    if _removes(zone, unmatched)
+                    else _LIST_DISAGREES
+                ),
             )
         )
     elif unmatched and not matched and not zone.anchor_ds:
@@ -1675,16 +1854,6 @@ def _check_parent_ds_keys(zone, validates=False):
     return checks
 
 
-def _provider_ds(zone):
-    # the DS records the provider reports that nothing holds back
-    return [
-        ds
-        for key in zone.keys or []
-        for ds in key['ds']
-        if key_ds_blocker(key, ds) is None
-    ]
-
-
 def _check_parent_ds_key_state(zone, matched, validates=False):
     retired = []
     unpublished = []
@@ -1734,8 +1903,21 @@ def _check_parent_ds_key_state(zone, matched, validates=False):
             'The parent\'s [[dss]] only point at keys the provider is '
             'retiring or doesn\'t publish, though the zone validates',
             detail
-            + _LIST_DISAGREES.replace(
-                'serve a key these match', 'serve and sign with these keys'
+            + (
+                _planned(zone, old)
+                if _removes(zone, old)
+                else (
+                    (
+                        'The key the provider has in use doesn\'t sign the '
+                        'zone\'s keys yet, so keep the DS records at the parent '
+                        'as they are until it does, then run --verify again.'
+                    )
+                    if zone.incoming()
+                    else _LIST_DISAGREES.replace(
+                        'serve a key these match',
+                        'serve and sign with these keys',
+                    )
+                )
             ),
         )
     return _check(
@@ -2322,12 +2504,11 @@ def _check_chain(zone):
             'Validators disregard a DS for a key algorithm they don\'t '
             'support, and treat a zone with no other as [[insecure]] (RFC 6840 '
             'section 5.2), so the zone isn\'t validated. '
-            + (
-                _planned(zone, prefix='Next step: ')
-                if _changes(zone)
-                else 'Next step: move the zone to algorithm 13 (ECDSA P-256), '
-                'or 8 (RSA/SHA-256), at the provider, then run --verify '
-                'again, it says which DS to use.'
+            + _algorithm_step(
+                zone,
+                'Next step: move the zone to algorithm 13 (ECDSA P-256), or 8 '
+                '(RSA/SHA-256), at the provider, then run --verify again, it '
+                'says which DS to use.',
             )
             + extra,
         )
@@ -2339,7 +2520,7 @@ def _check_chain(zone):
     unmatched = all(seen[id(s)] == 'unmatched' for s in broken)
     if broken and len(broken) == len(zone.signed):
         advice, remove = _plan_advice(zone)
-        if not _changes(zone) and not zone.changing and not zone.ds_blocker:
+        if not zone.plan() and not zone.changing and not zone.ds_blocker:
             advice += (
                 ' If the zone has to resolve before then, removing the DS at '
                 'the parent is the way out.'
@@ -2534,10 +2715,6 @@ def _check_algorithm_ds(zone):
         for algorithm, name in _SHA1_ALGORITHMS.items()
     )
     if not _eligible_ds(zone.parent_ds, _CURRENT_ANY):
-        plan = zone.plan()
-        modern = plan and any(
-            ds.algorithm not in _SHA1_ALGORITHMS for ds in plan[0]
-        )
         return _check(
             'signature-algorithm',
             'warning',
@@ -2555,11 +2732,10 @@ def _check_algorithm_ds(zone):
             'up-to-date validators treat the zone as [[insecure]], while '
             'resolver software keeps validating them and some deployed '
             'resolvers still do. '
-            + (
-                _planned(zone, prefix='Next step: ')
-                if modern
-                else 'Next step: move the zone to algorithm 13 (ECDSA P-256), '
-                'or 8 (RSA/SHA-256), at the provider.'
+            + _algorithm_step(
+                zone,
+                'Next step: move the zone to algorithm 13 (ECDSA P-256), or 8 '
+                '(RSA/SHA-256), at the provider.',
             ),
         )
     failing = []
@@ -2757,8 +2933,7 @@ def _check_proposed_ds(zone):
     for name, ds in candidates:
         reasons = _alone(zone, ds)
         if [result for result, _ in reasons] == ['unverified']:
-            if _ds_key(ds) not in present:
-                unchecked.append(f'{name} {reasons[0][1]}')
+            unchecked.append(f'{name} {reasons[0][1]}')
         elif reasons:
             failed.append(
                 f'{name} {" and ".join(reason for _, reason in reasons)}'
@@ -3347,13 +3522,7 @@ def _verdict_summary(zone, checks):
             'insecure',
             'Insecure: the parent\'s [[dss]] are all for key algorithms '
             'validators don\'t support, so they disregard them and treat the '
-            'zone as [[insecure]]. '
-            + (
-                'Next step: change the DS records as the chain check says.'
-                if _changes(zone)
-                else 'Next step: move the zone to algorithm 13 (or 8) at the '
-                'provider, see the chain check.'
-            ),
+            'zone as [[insecure]]. ' + _algorithm_verdict(zone, 'chain'),
         )
     if zone.has_ds:
         for id in ('dnskey-signature', 'soa-signature'):
@@ -3392,14 +3561,8 @@ def _verdict_summary(zone, checks):
                 + ' that current guidance (RFC 9905) has validators treat as '
                 'unsupported, so up-to-date validators treat the zone as '
                 '[[insecure]], even though some deployed resolvers still '
-                'validate it. Next step: '
-                + (
-                    'change the DS records as the signature-algorithm check '
-                    'says.'
-                    if zone.modern()
-                    else 'move the zone to algorithm 13 (or 8) at the '
-                    'provider, see the signature-algorithm check.'
-                ),
+                'validate it. '
+                + _algorithm_verdict(zone, 'signature-algorithm'),
             )
         if zone.strict_broken:
             return (
