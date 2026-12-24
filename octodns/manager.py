@@ -743,11 +743,12 @@ class Manager(object):
         populated = None
         if snapshot:
             # this zone has aliases, which need its records from before any
-            # processors run. The records are copied as well, so that a
-            # processor changing one in place doesn't change the snapshot
-            populated = self.get_zone(zone_name)
-            for record in zone.records:
-                populated.add_record(record.copy(zone=populated), lenient=True)
+            # processors run. An unhydrated copy reads through to `zone` and
+            # would see the processors' changes, so hydrate it now. The
+            # snapshot shares its records with `zone`, which is safe as
+            # processors must not modify records directly, see BaseProcessor
+            populated = zone.copy()
+            populated.hydrate()
 
         for processor in processors:
             try:
