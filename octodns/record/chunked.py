@@ -302,8 +302,9 @@ class _ChunkedValue(str):
         if not self._processed:
             return self.process([self.format(**params)])[0]
         # Quotes in the template are literal, but params may add quoted chunks.
-        # Mask the literal ones so that processing only sees the latter.
-        mask = '\0'
+        # Mask the literal ones so that processing only sees the latter. The mask
+        # is a private use character since values have to be ASCII.
+        mask = '\ue000'
         value = self.replace('"', mask).format(**params)
         wrapping = ''
         while len(value) >= 2 and value[0] == value[-1] == mask:

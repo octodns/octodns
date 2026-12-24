@@ -131,6 +131,10 @@ class TestRecordChunked(TestCase):
         got = TxtValue('"{a}" "{b}"').template({'a': 'foo', 'b': 'bar'})
         self.assertEqual('foobar', got)
 
+    def test_chunked_value_template_control_characters(self):
+        value = _ChunkedValue.process(['""x\0{a}""'])[0]
+        self.assertEqual('"x\0a\0b"', value.template({'a': 'a\0b'}))
+
     def test_chunked_value_process_other_str_subclass(self):
         class Other(str):
             _processed = True
