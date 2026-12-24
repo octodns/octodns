@@ -1423,6 +1423,84 @@ class TestEvaluateAnchors(TestCase):
         self.assertEqual('broken', verdict['status'])
 
 
+# a DSA (algorithm 3) key, which dnspython's policy refuses, and a signature
+# by it
+DSA_KEY = '256 3 3 ' + 'A' * 86 + '=='
+
+
+def dsa_rrsig(type_covered):
+    tag = DnskeyValue(DnskeyValue.from_rdata_text(DSA_KEY)).key_tag
+    return (
+        f'{type_covered} 3 2 3600 20260131000000 20260101000000 {tag} '
+        f'signed.tests. {"A" * 86}=='
+    )
+
+
+@needs_cryptography
+class TestEvaluateCurrentAndValid(TestCase):
+    def test_expired_valid_and_current_unsupported(self):
+        # the SOA's algorithm 13 signature is valid but expired, its
+        # algorithm 3 one is current but can't be checked: no signature is
+        # both, the zone's bogus
+        dnssec = _load_dnssec()
+        ksk = make_key()
+        zsk = make_key(flags=256)
+        dnskeys = (ksk[1].to_text(), zsk[1].to_text(), DSA_KEY)
+        origin = dns.name.from_text(ZONE)
+        dnskey_rrsig = dnssec.sign(
+            rrset(ZONE, 'DNSKEY', *dnskeys),
+            ksk[0],
+            origin,
+            ksk[1],
+            inception=INCEPTION,
+            expiration=EXPIRATION,
+        ).to_text()
+        expired = dnssec.sign(
+            rrset(ZONE, 'SOA', SIGNED_SOA),
+            zsk[0],
+            origin,
+            zsk[1],
+            inception=INCEPTION - 30 * DAY,
+            expiration=INCEPTION + DAY,
+        ).to_text()
+        kwargs = {
+            'dnskeys': dnskeys,
+            'dnskey_rrsigs': (dnskey_rrsig,),
+            'soa_rrsigs': (expired, dsa_rrsig('SOA')),
+        }
+        obs = observed(server(**kwargs), ns2(**kwargs))
+        checks, verdict, _ = run(obs, parent_ds=[ds_for(ksk)])
+        self.assertEqual('problem', checks['signature-validity']['status'])
+        self.assertIn(
+            f'SOA signature by key tag {DnskeyValue(DnskeyValue.from_rdata_text(zsk[1].to_text())).key_tag} expired',
+            checks['signature-validity']['detail'],
+        )
+        self.assertEqual('broken', verdict['status'])
+
+        # the algorithm 3 signature alone, current, can't be checked
+        kwargs['soa_rrsigs'] = (dsa_rrsig('SOA'),)
+        obs = observed(server(**kwargs), ns2(**kwargs))
+        checks, verdict, _ = run(obs, parent_ds=[ds_for(ksk)])
+        self.assertEqual('skipped', checks['soa-signature']['status'])
+        # the DNSKEY records' signature is the one judged
+        self.assertEqual('ok', checks['signature-validity']['status'])
+        self.assertEqual('unverified', verdict['status'])
+
+        # nothing that counts can be checked anywhere, the validity periods
+        # aren't judged either
+        dnssec = _load_dnssec()
+        fake = SimpleNamespace(
+            validate_rrsig=dnssec.validate_rrsig,
+            UnsupportedAlgorithm=dnssec.UnsupportedAlgorithm,
+            ValidationFailure=dnssec.ValidationFailure,
+            default_policy=SimpleNamespace(ok_to_validate=lambda key: False),
+        )
+        with patch('octodns.dnssec_verify._load_dnssec', return_value=fake):
+            checks, verdict, _ = run(parent_ds=[KSK_DS])
+        self.assertEqual('skipped', checks['signature-validity']['status'])
+        self.assertEqual('unverified', verdict['status'])
+
+
 @needs_cryptography
 class TestEvaluateAlgorithms(TestCase):
     def test_sha1_algorithms(self):

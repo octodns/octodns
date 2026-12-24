@@ -2263,9 +2263,18 @@ def _check_validity(zone, assessed, now):
     for server, anchors, results in assessed:
         for field, rows in results.items():
             relevant = _relevant(field, rows, anchors) or rows
-            candidates = [
-                rrsig for rrsig, result in relevant if result != 'invalid'
-            ] or [rrsig for rrsig, _ in relevant]
+            if all(result is None for _, result in relevant):
+                # not checked cryptographically, the windows alone
+                candidates = [rrsig for rrsig, _ in relevant]
+            else:
+                # a signature counts when it checks out, judged on its own
+                # validity period, one that can't be checked or doesn't
+                # check out lends it none, the signature checks report those
+                candidates = [
+                    rrsig for rrsig, result in relevant if result == 'valid'
+                ]
+                if not candidates:
+                    continue
             good = [rrsig for rrsig in candidates if not _outside(rrsig, now)]
             notes = {_outside(rrsig, now) for rrsig, _ in rows} - {None}
             if not good:
@@ -2315,6 +2324,15 @@ def _check_validity(zone, assessed, now):
             'a signature in its validity period, and resolvers only need one, '
             'so this doesn\'t break anything. A signer normally drops old '
             'signatures when it re-signs, if this lasts, ask the provider.',
+        )
+    if earliest is None:
+        return _check(
+            'signature-validity',
+            'skipped',
+            'The [[rrsig]]\' validity periods weren\'t judged',
+            'None of the signatures that count could be checked, see the '
+            'signature checks, and a signature\'s validity period only '
+            'counts for one that checks out.',
         )
     if soon:
         return _check(
