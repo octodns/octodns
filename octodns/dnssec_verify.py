@@ -560,6 +560,13 @@ class _Zone(object):
                     served[value.to_rdata_text()] = value
             self.served[id(server)] = served
         self.has_ds = bool(parent_ds)
+        # the parent's DS records of a digest type that can be checked
+        # against a key
+        self.checkable_ds = [
+            ds
+            for ds in parent_ds or []
+            if ds.digest_type in DnskeyValue.MATCH_DS_DIGEST_TYPES
+        ]
 
     def served_keys(self, server):
         return self.served[id(server)]
@@ -1375,6 +1382,18 @@ def _check_chain(zone):
         )
     if not zone.has_ds or not zone.signed:
         return None
+    if not zone.checkable_ds:
+        return _check(
+            'chain',
+            'skipped',
+            'The parent\'s [[dss]] weren\'t checked against the keys the '
+            'nameservers serve',
+            'None of them uses a digest type octoDNS can check, SHA-1, '
+            'SHA-256 or SHA-384: '
+            f'{_list(ds.to_rdata_text() for ds in zone.parent_ds)}. See the '
+            'parent-ds-digest check, a SHA-256 DS record for the zone\'s key '
+            'can be checked.',
+        )
     broken = []
     stale = set()
     notes = []
@@ -1385,7 +1404,7 @@ def _check_chain(zone):
                 notes.append(note)
         if not matched:
             broken.append(_label(server))
-        for ds in zone.parent_ds:
+        for ds in zone.checkable_ds:
             if ds.to_rdata_text() not in matched:
                 stale.add(ds.to_rdata_text())
     unverifiable = [
@@ -1453,15 +1472,9 @@ def _check_signatures(zone, dnssec, now):
     '''
     if not zone.signed:
         return []
-    checks = []
-    if dnssec is None:
-        checks.extend(_signatures_skipped())
-    else:
-        try:
-            checks.extend(_check_signed(zone, dnssec, now))
-        except ImportError:
-            checks.extend(_signatures_skipped())
-    checks.append(_check_validity(zone, now))
+    assessed, checked = _assess(zone, dnssec, now)
+    checks = _check_signed(zone, assessed) if checked else _signatures_skipped()
+    checks.append(_check_validity(zone, assessed, now))
     return checks
 
 
@@ -1484,42 +1497,102 @@ def _signatures_skipped():
     ]
 
 
-def _results(dnssec, server, field, now):
-    rrset = server[field]
-    return [
-        (rrsig, _validate(dnssec, rrset, rrsig, server['dnskey'], now))
-        for rrsig in server[f'{field}_rrsig']
-    ]
+def _anchors(zone, server):
+    '''
+    The (key tag, algorithm) of the keys a server serves that the parent's
+    DS records anchor, None when there are no DS records that can be
+    checked, then any of the zone's keys will do.
+    '''
+    if not zone.checkable_ds:
+        return None
+    matched, _ = _ds_matches(zone, server)
+    return {(value.key_tag, value.algorithm) for value in matched.values()}
 
 
-def _check_signed(zone, dnssec, now):
+def _assess(zone, dnssec, now):
+    '''
+    Check every DNSKEY and SOA signature each signed server serves.
+
+    :return: A list of (server, anchors, results) with results mapping
+             ``dnskey`` and ``soa`` to a list of (rrsig, result), result as
+             :func:`_validate` returns it or None when it couldn't be
+             checked, and whether signatures could be checked at all.
+    '''
+    checked = dnssec is not None
+    assessed = []
+    for server in zone.signed:
+        results = {}
+        for field in ('dnskey', 'soa'):
+            rows = []
+            for rrsig in server[f'{field}_rrsig']:
+                result = None
+                if checked:
+                    try:
+                        result = _validate(
+                            dnssec, server[field], rrsig, server['dnskey'], now
+                        )
+                    except ImportError:
+                        checked = False
+                rows.append((rrsig, result))
+            results[field] = rows
+        assessed.append((server, _anchors(zone, server), results))
+    if not checked:
+        # cryptography went missing part way, nothing counts as checked
+        for _, _, results in assessed:
+            for field, rows in results.items():
+                results[field] = [(rrsig, None) for rrsig, _ in rows]
+    return assessed, checked
+
+
+def _relevant(field, rows, anchors):
+    # the signatures that count, the DNSKEY set has to be signed by a key
+    # the parent's DS anchors
+    if field == 'dnskey' and anchors is not None:
+        return [
+            (rrsig, result)
+            for rrsig, result in rows
+            if (rrsig.key_tag, rrsig.algorithm) in anchors
+        ]
+    return rows
+
+
+def _outcome(rows, anchored):
+    '''
+    ``valid`` when a signature that counts checks out, ``unsupported`` when
+    none does because of an algorithm this dnspython can't check, those
+    that count when they're anchored, all of them otherwise, else
+    ``invalid``.
+    '''
+    results = [result for _, result in rows]
+    if 'valid' in results:
+        return 'valid'
+    if anchored:
+        unsupported = 'unsupported' in results
+    else:
+        unsupported = bool(results) and all(
+            result == 'unsupported' for result in results
+        )
+    return 'unsupported' if unsupported else 'invalid'
+
+
+def _check_signed(zone, assessed):
     dnskey_bad = []
     dnskey_unsupported = []
     soa_bad = []
     soa_unsupported = []
-    for server in zone.signed:
-        anchors = None
-        if zone.has_ds:
-            matched, _ = _ds_matches(zone, server)
-            anchors = {(v.key_tag, v.algorithm) for v in matched.values()}
-        results = _results(dnssec, server, 'dnskey', now)
-        valid = [
-            rrsig
-            for rrsig, result in results
-            if result == 'valid'
-            and (anchors is None or (rrsig.key_tag, rrsig.algorithm) in anchors)
-        ]
-        if not valid:
-            if any(result == 'unsupported' for _, result in results):
-                dnskey_unsupported.append(_label(server))
-            else:
-                dnskey_bad.append(_label(server))
-        results = _results(dnssec, server, 'soa', now)
-        if not any(result == 'valid' for _, result in results):
-            if any(result == 'unsupported' for _, result in results):
-                soa_unsupported.append(_label(server))
-            else:
-                soa_bad.append(_label(server))
+    for server, anchors, results in assessed:
+        outcome = _outcome(
+            _relevant('dnskey', results['dnskey'], anchors), anchors is not None
+        )
+        if outcome == 'unsupported':
+            dnskey_unsupported.append(_label(server))
+        elif outcome == 'invalid':
+            dnskey_bad.append(_label(server))
+        outcome = _outcome(results['soa'], False)
+        if outcome == 'unsupported':
+            soa_unsupported.append(_label(server))
+        elif outcome == 'invalid':
+            soa_bad.append(_label(server))
 
     severity = 'problem' if zone.has_ds else 'warning'
     consequence = (
@@ -1531,7 +1604,7 @@ def _check_signed(zone, dnssec, now):
     checks = []
     signer = (
         'the key the parent\'s [[ds]] points at'
-        if zone.has_ds
+        if zone.checkable_ds
         else 'one of the zone\'s keys'
     )
     if dnskey_bad:
@@ -1598,39 +1671,62 @@ def _check_signed(zone, dnssec, now):
     return checks
 
 
-def _check_validity(zone, now):
-    expired = set()
-    future = set()
+def _outside(rrsig, now):
+    # why a signature is outside its validity period, None when it isn't
+    type_text = dns.rdatatype.to_text(rrsig.type_covered)
+    what = f'{type_text} signature by key tag {rrsig.key_tag}'
+    if rrsig.expiration < now:
+        return f'{what} expired {_when(rrsig.expiration)}'
+    if rrsig.inception > now:
+        return f'{what} only valid from {_when(rrsig.inception)}'
+    return None
+
+
+def _check_validity(zone, assessed, now):
+    '''
+    Per server and record set, the signatures that count have to include
+    one in its validity period, one that isn't known to be invalid if
+    there's any. Others outside theirs alongside a good one are left over
+    and harmless, resolvers only need one.
+    '''
+    bad = set()
+    leftover = set()
     soon = set()
     earliest = None
-    for server in zone.signed:
-        for field in ('dnskey_rrsig', 'soa_rrsig'):
-            for rrsig in server[field]:
-                type_text = dns.rdatatype.to_text(rrsig.type_covered)
-                what = f'{type_text} signature by key tag {rrsig.key_tag}'
-                if rrsig.expiration < now:
-                    expired.add(f'{what} expired {_when(rrsig.expiration)}')
-                elif rrsig.inception > now:
-                    future.add(
-                        f'{what} only valid from {_when(rrsig.inception)}'
-                    )
-                elif (
-                    rrsig.expiration - now < SIGNATURE_EXPIRY_WARNING
-                    and (rrsig.expiration - now) * 4
-                    < rrsig.expiration - rrsig.inception
-                ):
-                    soon.add(f'{what} expires {_when(rrsig.expiration)}')
-                if earliest is None or rrsig.expiration < earliest:
-                    earliest = rrsig.expiration
+    for server, anchors, results in assessed:
+        for field, rows in results.items():
+            relevant = _relevant(field, rows, anchors) or rows
+            candidates = [
+                rrsig for rrsig, result in relevant if result != 'invalid'
+            ] or [rrsig for rrsig, _ in relevant]
+            good = [rrsig for rrsig in candidates if not _outside(rrsig, now)]
+            notes = {_outside(rrsig, now) for rrsig, _ in rows} - {None}
+            if not good:
+                bad.update(_outside(rrsig, now) for rrsig in candidates)
+                continue
+            leftover.update(notes)
+            best = max(good, key=lambda rrsig: rrsig.expiration)
+            if (
+                best.expiration - now < SIGNATURE_EXPIRY_WARNING
+                and (best.expiration - now) * 4
+                < best.expiration - best.inception
+            ):
+                type_text = dns.rdatatype.to_text(best.type_covered)
+                soon.add(
+                    f'{type_text} signature by key tag {best.key_tag} '
+                    f'expires {_when(best.expiration)}'
+                )
+            if earliest is None or best.expiration < earliest:
+                earliest = best.expiration
     severity = 'problem' if zone.has_ds else 'warning'
-    if expired or future:
-        notes = sorted(expired) + sorted(future)
+    if bad:
         return _check(
             'signature-validity',
             severity,
             'Some of the zone\'s [[rrsig]] are expired or not valid yet',
-            f'{"; ".join(notes)}. Resolvers refuse signatures outside their '
-            'validity period'
+            f'{"; ".join(sorted(bad))}, with no other signature in its '
+            'validity period for the same records. Resolvers refuse '
+            'signatures outside their validity period'
             + (
                 ', so the zone is [[bogus]] for them.'
                 if zone.has_ds
@@ -1641,6 +1737,17 @@ def _check_validity(zone, now):
             'isn\'t valid yet usually means this host\'s or the signer\'s '
             'clock is wrong, an expired one that re-signing has stopped. '
             'Contact the provider.',
+        )
+    if leftover:
+        return _check(
+            'signature-validity',
+            'warning',
+            'Some served [[rrsig]] are expired or not valid yet, alongside '
+            'valid ones',
+            f'{"; ".join(sorted(leftover))}. Every signed record set also has '
+            'a signature in its validity period, and resolvers only need one, '
+            'so this doesn\'t break anything. A signer normally drops old '
+            'signatures when it re-signs, if this lasts, ask the provider.',
         )
     if soon:
         return _check(
@@ -1736,7 +1843,7 @@ def _verdict(zone, checks):
     for check in checks:
         if check['status'] == 'problem':
             return 'broken', f'Broken: {check["summary"]}.'
-    for id in ('parent-ds', 'delegation', 'nameservers-answer'):
+    for id in ('parent-ds', 'delegation', 'nameservers-answer', 'chain'):
         check = by_id.get(id)
         if check and check['status'] == 'skipped':
             return 'unverified', f'Couldn\'t be verified: {check["summary"]}.'

@@ -1019,19 +1019,28 @@ The checks, by their ``id`` in the JSON output:
   DS records match on some or all nameservers, the zone is bogus there.
   ``warning`` when some of them match no served key, usually left over from
   an old key, or when the matching key doesn't have the SEP flag, which
-  resolvers accept but usually means the DS is for the ZSK.
+  resolvers accept but usually means the DS is for the ZSK. Only DS records
+  of a digest type octoDNS can check, SHA-1, SHA-256 or SHA-384, are
+  matched, others are mentioned. ``skipped`` when none of them can be
+  checked, the verdict is then ``Couldn't be verified``.
 
 ``dnskey-signature`` and ``soa-signature``
   The signatures over the DNSKEY records, which must be made by the key the
   parent's DS points at, and over the SOA record, which must be made by one
   of the served keys, checked cryptographically on each nameserver. With a
-  DS a bad signature is a ``problem``, without one a ``warning``.
-  ``skipped`` when cryptography isn't installed, see below, or the key's
-  algorithm can't be checked.
+  DS a bad signature is a ``problem``, without one a ``warning``. One valid
+  signature is enough. ``skipped`` when cryptography isn't installed, see
+  below, or the signatures that count use an algorithm this dnspython can't
+  check: for the DNSKEY records those by the key the DS points at, otherwise
+  all of them, so another key's unsupported algorithm doesn't hide a bad
+  signature.
 
 ``signature-validity``
-  The validity periods of those signatures. Expired or not valid yet is a
-  ``problem`` with a DS and a ``warning`` without one. Expiring within 3 days
+  The validity periods of those signatures, per nameserver and record set.
+  When none of the signatures that count is in its validity period, it's a
+  ``problem`` with a DS and a ``warning`` without one. An expired signature
+  served alongside a valid one in its period is a ``warning``: resolvers only
+  need one, but a signer normally drops old signatures. Expiring within 3 days
   while in the last quarter of its validity period is a ``warning``, re-signing
   may have stopped. Signers that sign answers as they're asked for use
   periods of a couple of days, so this doesn't flag them.

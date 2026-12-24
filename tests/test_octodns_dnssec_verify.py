@@ -1161,13 +1161,35 @@ class TestEvaluateChain(TestCase):
         self.assertNotIn('Notes:', check['detail'])
         self.assertEqual('secure', verdict['status'])
 
-        # with a note, a DS that can't be checked
-        checks, _, _ = run(parent_ds=[KSK_DS, GOST_DS])
+        # a DS that can't be checked isn't stale, it's judged on the one
+        # that can and mentioned
+        checks, verdict, _ = run(parent_ds=[KSK_DS, GOST_DS])
         check = checks['chain']
         self.assertEqual('warning', check['status'])
+        self.assertTrue(check['summary'].endswith('with a caveat'))
+        self.assertTrue(
+            check['detail'].startswith(
+                f'{GOST_DS.to_rdata_text()} can\'t be checked'
+            )
+        )
+        self.assertEqual('secure', verdict['status'])
+
+    def test_unchecked_digest(self):
+        # the parent's only DS is of a digest type that can't be checked,
+        # nothing was matched, so the chain isn't called broken
+        checks, verdict, _ = run(parent_ds=[GOST_DS])
+        check = checks['chain']
+        self.assertEqual('skipped', check['status'])
         self.assertIn(
-            f' Notes: {GOST_DS.to_rdata_text()} can\'t be checked',
-            check['detail'],
+            'None of them uses a digest type octoDNS can check', check['detail']
+        )
+        self.assertIn(GOST_DS.to_rdata_text(), check['detail'])
+        self.assertEqual('warning', checks['parent-ds-digest']['status'])
+        self.assertEqual('unverified', verdict['status'])
+        self.assertTrue(
+            verdict['summary'].startswith(
+                'Couldn\'t be verified: The parent\'s DS records'
+            )
         )
 
     @needs_cryptography
@@ -1337,12 +1359,20 @@ class TestEvaluateSignatures(TestCase):
             check = checks['signature-validity']
             self.assertEqual(status, check['status'])
             self.assertIn('are expired or not valid yet', check['summary'])
+            # with a DS only the signatures by the key it anchors count
+            # for the DNSKEY set
             self.assertTrue(
                 check['detail'].startswith(
-                    'DNSKEY signature by key tag 56390 expired 2026-01-31 '
-                    '00:00 UTC; DNSKEY signature by key tag 64661 expired '
-                    '2026-01-31 00:00 UTC; SOA signature by key tag 56390 '
-                    'expired 2026-01-31 00:00 UTC. '
+                    (
+                        ''
+                        if parent_ds
+                        else 'DNSKEY signature by key tag 56390 expired '
+                        '2026-01-31 00:00 UTC; '
+                    )
+                    + 'DNSKEY signature by key tag 64661 expired 2026-01-31 '
+                    '00:00 UTC; SOA signature by key tag 56390 expired '
+                    '2026-01-31 00:00 UTC, with no other signature in its '
+                    'validity period for the same records. '
                 ),
                 check['detail'],
             )
@@ -1371,6 +1401,85 @@ class TestEvaluateSignatures(TestCase):
             check['detail'],
         )
         self.assertEqual('secure', verdict['status'])
+
+    def fake_dnssec(self, results):
+        # validates by key tag, a missing one is valid
+        dnssec = _load_dnssec()
+
+        def validate_rrsig(rrset, rrsig, keys, now=None, **kwargs):
+            result = results.get(rrsig.key_tag)
+            if result == 'invalid':
+                raise dnssec.ValidationFailure('bad')
+            if result == 'unsupported':
+                raise dnssec.UnsupportedAlgorithm('nope')
+
+        return SimpleNamespace(
+            validate_rrsig=validate_rrsig,
+            UnsupportedAlgorithm=dnssec.UnsupportedAlgorithm,
+            ValidationFailure=dnssec.ValidationFailure,
+        )
+
+    def test_unsupported_masks_nothing(self):
+        # the key the DS anchors signs invalidly, another's signature uses an
+        # algorithm that can't be checked, that doesn't hide the bad one
+        fake = self.fake_dnssec({64661: 'invalid', 56390: 'unsupported'})
+        with patch('octodns.dnssec_verify._load_dnssec', return_value=fake):
+            checks, verdict, _ = run(parent_ds=[KSK_DS])
+            self.assertEqual('problem', checks['dnskey-signature']['status'])
+            self.assertEqual('broken', verdict['status'])
+            # the SOA's only signature can't be checked, that's skipped
+            self.assertEqual('skipped', checks['soa-signature']['status'])
+            # without a DS any key will do, only all of them unsupported
+            # counts as unsupported
+            checks, _, _ = run(parent_ds=[])
+            self.assertEqual('warning', checks['dnskey-signature']['status'])
+
+        # the anchored key's signature can't be checked, that's skipped
+        fake = self.fake_dnssec({64661: 'unsupported', 56390: 'invalid'})
+        with patch('octodns.dnssec_verify._load_dnssec', return_value=fake):
+            checks, verdict, _ = run(parent_ds=[KSK_DS])
+        self.assertEqual('skipped', checks['dnskey-signature']['status'])
+        self.assertEqual('problem', checks['soa-signature']['status'])
+
+    def test_leftover_signature(self):
+        # an expired signature alongside a valid one in its validity period,
+        # resolvers only need one
+        expired = DNSKEY_RRSIG_KSK.replace('20260131000000', '20260110000000')
+        obs = observed(
+            server(dnskey_rrsigs=(DNSKEY_RRSIG_KSK, expired, DNSKEY_RRSIG_ZSK))
+        )
+        with patch(
+            'octodns.dnssec_verify._load_dnssec',
+            return_value=self.fake_dnssec({}),
+        ):
+            checks, verdict, _ = run(obs, parent_ds=[KSK_DS])
+        check = checks['signature-validity']
+        self.assertEqual('warning', check['status'])
+        self.assertTrue(
+            check['summary'].endswith(
+                'are expired or not valid yet, alongside valid ones'
+            )
+        )
+        self.assertTrue(
+            check['detail'].startswith(
+                'DNSKEY signature by key tag 64661 expired 2026-01-10 00:00 '
+                'UTC. Every signed record set also has a signature in its '
+                'validity period'
+            )
+        )
+        self.assertEqual('secure', verdict['status'])
+
+        # a valid one by a key the DS doesn't anchor doesn't count for the
+        # DNSKEY set
+        with patch(
+            'octodns.dnssec_verify._load_dnssec',
+            return_value=self.fake_dnssec({}),
+        ):
+            checks, _, _ = run(
+                observed(server(dnskey_rrsigs=(expired, DNSKEY_RRSIG_ZSK))),
+                parent_ds=[KSK_DS],
+            )
+        self.assertEqual('problem', checks['signature-validity']['status'])
 
     def test_short_validity(self):
         # an online signer's signatures, valid for 2 days, halfway through
