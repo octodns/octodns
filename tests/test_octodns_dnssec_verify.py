@@ -2391,6 +2391,25 @@ class TestObserve(TestCase):
             _untrusted('[Errno 1] a\nb \u2028 [[[x'),
         )
 
+    def test_evaluate_escapes(self):
+        # observed that didn't come from observe, its text is escaped too,
+        # escaping twice changes nothing
+        hostile = 'a[[rrsig]]\n.tests.'
+        self.assertEqual(_untrusted(hostile), _untrusted(_untrusted(hostile)))
+        obs = observed(
+            server(),
+            unsigned(name=hostile, address='10.3.0.9', error=None),
+            nameservers=(NS[0], hostile),
+            nameserver_errors={hostile: 'x[[ds]]'},
+        )
+        obs['delegation']['parent'] = 'te[[sts.'
+        with patch('octodns.dnssec_verify._load_dnssec', return_value=None):
+            checks, _ = evaluate(ZONE, obs, parent_ds=[], now=NOW)
+        text = ' '.join(f'{c["summary"]} {c["detail"] or ""}' for c in checks)
+        self.assertIn('a\\091[rrsig]]\\010.tests. (10.3.0.9)', text)
+        self.assertNotIn('a[[', text)
+        self.assertNotIn('signatures (RRSIG', text.split('a\\091')[0][-5:])
+
     def test_gloss_unknown_term(self):
         # a marker that isn't a term is left alone
         self.assertEqual('[[foo]] DS record', _gloss('[[foo]] [[ds]]', {'ds'}))

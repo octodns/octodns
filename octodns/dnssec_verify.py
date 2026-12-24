@@ -2570,6 +2570,41 @@ def _verdict_summary(zone, checks):
     )
 
 
+def _escaped(observed):
+    '''
+    A copy of what :func:`observe` saw with the text from DNS answers in it
+    escaped, see :func:`_untrusted`. observe already escapes it, escaping
+    again changes nothing, this covers what came from elsewhere.
+    '''
+
+    def text(value):
+        return None if value is None else _untrusted(value)
+
+    ret = dict(observed)
+    delegation = observed['delegation']
+    if delegation is not None:
+        ret['delegation'] = {
+            **delegation,
+            'parent': text(delegation['parent']),
+            'nameservers': [text(n) for n in delegation['nameservers']],
+        }
+    ret['delegation_error'] = text(observed['delegation_error'])
+    if observed['not_delegated'] is not None:
+        ret['not_delegated'] = {
+            **observed['not_delegated'],
+            'parent': text(observed['not_delegated']['parent']),
+        }
+    ret['nameserver_errors'] = {
+        text(name): text(error)
+        for name, error in observed['nameserver_errors'].items()
+    }
+    ret['servers'] = [
+        {**server, 'name': text(server['name']), 'error': text(server['error'])}
+        for server in observed['servers']
+    ]
+    return ret
+
+
 def evaluate(
     zone_name,
     observed,
@@ -2586,10 +2621,14 @@ def evaluate(
 ):
     '''
     Run the checks on what :func:`observe` saw, see :func:`verify_zone`
-    for the arguments and what's returned.
+    for the arguments and what's returned. ``observed`` is meant to come
+    from :func:`observe`, which escapes the text from DNS answers in it,
+    names and errors, so it can't add to or break the checks' text; it's
+    escaped again here in case it came from elsewhere.
     '''
     if now is None:
         now = time()
+    observed = _escaped(observed)
     not_delegated = observed['not_delegated']
     if parent_ds is None and not_delegated and not not_delegated['exists']:
         # the parent's servers said the name doesn't exist, so there's no DS
