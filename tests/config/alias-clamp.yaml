@@ -1,0 +1,23 @@
+---
+providers:
+  in:
+    class: octodns.provider.yaml.YamlProvider
+    directory: tests/config/alias-processors
+  dump:
+    class: octodns.provider.yaml.YamlProvider
+    directory: env/YAML_TMP_DIR
+    supports_root_ns: False
+processors:
+  clamp:
+    class: octodns.processor.clamp.TtlClampProcessor
+    min_ttl: 7200
+zones:
+  alias.tests.:
+    alias: src.tests.
+  src.tests.:
+    processors:
+      - clamp
+    sources:
+      - in
+    targets:
+      - dump

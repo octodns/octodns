@@ -1052,6 +1052,31 @@ zones:
             written['0.0.10.in-addr.arpa.']['4']['values'],
         )
 
+    def test_alias_snapshot_copies_records(self):
+        populate_and_plan = Manager._populate_and_plan
+        ttls = {}
+
+        def spy(manager, zone_name, *args, desired=None, **kwargs):
+            if desired:
+                # what the alias is handed, before its processors run
+                ttls.update({r.name: r.ttl for r in desired.records})
+            return populate_and_plan(
+                manager, zone_name, *args, desired=desired, **kwargs
+            )
+
+        with patch.object(Manager, '_populate_and_plan', spy):
+            written = self._sync_and_load(
+                'alias-clamp.yaml', ('alias.tests.', 'src.tests.')
+            )
+
+        # TtlClampProcessor changes records in place, that must not reach the
+        # records the alias starts from
+        self.assertEqual({'_acme-challenge': 3600, 'www': 3600}, ttls)
+        # both zones are clamped once their processors have run
+        for data in written.values():
+            self.assertEqual(7200, data['www']['ttl'])
+            self.assertEqual(7200, data['_acme-challenge']['ttl'])
+
     def test_alias_snapshot_only_for_aliased_zones(self):
         populate_and_plan = Manager._populate_and_plan
         snapshots = {}
