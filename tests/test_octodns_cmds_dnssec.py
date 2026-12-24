@@ -159,6 +159,27 @@ class TestCmdDnssec(TestCase):
         ):
             self.assertEqual(expected, publish_blocker(state, key, SHA256))
 
+        # a key using a SHA-1 signing algorithm gets no DS, whatever the
+        # digest type (RFC 9905), after the target's and key's state and
+        # before the digest type
+        for algorithm, name in ((5, 'RSASHA1'), (7, 'RSASHA1-NSEC3-SHA1')):
+            for digest in (2, 1):
+                ds = DsValue(
+                    DsValue.from_rdata_text(
+                        f'1234 {algorithm} {digest} '
+                        + ('ef' * (32 if digest == 2 else 20))
+                    )
+                )
+                self.assertEqual(
+                    f'don\'t publish, {name} (algorithm {algorithm}) must not '
+                    'be used for a DS',
+                    publish_blocker(_state(), active, ds),
+                )
+                self.assertEqual(
+                    'don\'t publish, the key is retired',
+                    publish_blocker(_state(), {'state': 'retired'}, ds),
+                )
+
         # a DS with a digest type other than SHA-256 or SHA-384, SHA-1, GOST
         # or an unassigned one, after the target's and key's state
         unassigned = DsValue(

@@ -1562,6 +1562,69 @@ class TestEvaluateAlgorithms(TestCase):
         checks, _, _ = run(obs, parent_ds=[ds_for(ksk5)])
         self.assertEqual('warning', checks['signature-algorithm']['status'])
 
+    def test_no_sha1_algorithm_ds(self):
+        # signed with algorithm 5 or 7 and 13, every signature current, no
+        # DS at the parent: only the algorithm 13 key's DS is offered, RFC
+        # 9905 says not to create DS records for the SHA-1 algorithms
+        for algorithm in (5, 7):
+            legacy = make_key(algorithm)
+            modern = make_key()
+            kwargs = signed_by(
+                (legacy, modern), (legacy, modern), (legacy, modern)
+            )
+            obs = observed(server(**kwargs), ns2(**kwargs))
+            # from the served keys
+            checks, verdict, _ = run(obs, parent_ds=[])
+            self.assertNotIn('signature-algorithm', checks)
+            self.assertIs(True, verdict['publish_ds'])
+            tag = ds_for(modern).key_tag
+            self.assertTrue(
+                checks['proposed-ds']['summary'].endswith(f'key tag {tag}'),
+                checks['proposed-ds']['summary'],
+            )
+            # from the provider's keys
+            provider_keys = [
+                {
+                    'key_tag': key_tag,
+                    'state': 'active',
+                    'dnskey': value,
+                    'ds': [value.ds(ZONE)],
+                }
+                for key_tag, value in (
+                    (v.key_tag, v)
+                    for v in (
+                        DnskeyValue(DnskeyValue.from_rdata_text(k[1].to_text()))
+                        for k in (legacy, modern)
+                    )
+                )
+            ]
+            checks, verdict, _ = run(
+                obs,
+                parent_ds=[],
+                keys=provider_keys,
+                signing=True,
+                configured=True,
+                enabled=True,
+            )
+            self.assertIs(True, verdict['publish_ds'])
+            self.assertEqual(
+                [ds_for(modern).to_rdata_text()], verdict['publishable_ds']
+            )
+
+        # only algorithm 5 keys: nothing to offer, it's not ready for a DS
+        ksk, zsk = make_key(5), make_key(5, flags=256)
+        kwargs = signed_by((ksk, zsk), (ksk,), (zsk,))
+        obs = observed(server(**kwargs), ns2(**kwargs))
+        checks, verdict, _ = run(obs, parent_ds=[])
+        check = checks['proposed-ds']
+        self.assertEqual('warning', check['status'])
+        self.assertEqual(
+            'None of the served keys can have a DS record', check['summary']
+        )
+        self.assertIn('RFC 9905', check['detail'])
+        self.assertIs(False, verdict['publish_ds'])
+        self.assertIsNone(verdict['publishable_ds'])
+
     def test_expired_modern_signatures(self):
         # current algorithm 5 signatures, and algorithm 13 ones that are
         # valid but expired: only the SHA-1 path is usable now

@@ -596,10 +596,12 @@ METHODS = {
 
 def key_ds_blocker(key, ds):
     '''
-    The first reason, from the key's state and then the DS's digest type,
-    not to publish one of a key's DS records at the parent, None when
-    there's none. Only SHA-256 and SHA-384 are suitable, SHA-1 must not be
-    used for a DS, see RFC 8624 section 3.3. The target's state comes
+    The first reason, from the key's state, then its algorithm and then the
+    DS's digest type, not to publish one of a key's DS records at the
+    parent, None when there's none. DS records mustn't be created for the
+    SHA-1 signing algorithms, RSASHA1 (5) and RSASHA1-NSEC3-SHA1 (7), see
+    RFC 9905 section 2. Only SHA-256 and SHA-384 digests are suitable, SHA-1
+    must not be used for a DS, see RFC 8624 section 3.3. The target's state comes
     first, see :func:`octodns.cmds.dnssec.publish_blocker`.
 
     :param key: The key's entry, see
@@ -611,6 +613,11 @@ def key_ds_blocker(key, ds):
         return 'don\'t publish, the key is retired'
     if key['state'] == 'unpublished':
         return 'don\'t publish, the key isn\'t in the zone\'s DNSKEY set'
+    if ds.algorithm in DnskeyValue.NO_DS_ALGORITHMS:
+        return (
+            f'don\'t publish, {DnskeyValue.NO_DS_ALGORITHMS[ds.algorithm]} '
+            f'(algorithm {ds.algorithm}) must not be used for a DS'
+        )
     if ds.digest_type == 1:
         return 'don\'t publish, SHA-1 must not be used for a DS'
     if ds.digest_type not in DnskeyValue.DS_DIGEST_TYPES:

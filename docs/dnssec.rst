@@ -348,7 +348,9 @@ Enabling DNSSEC on a zone
      DnssecProvider DS records for dnssec.tests. are not ready to publish at the parent, a DNSSEC operation is in progress; run octodns-dnssec later to get them
 
    If the provider hasn't generated the keys yet, it logs that they aren't
-   available yet instead.
+   available yet instead. A key using RSASHA1 (algorithm 5) or
+   RSASHA1-NSEC3-SHA1 (7) gets a warning in place of its DS records, RFC 9905
+   says DS records mustn't be created for them.
 
 #. Wait for the provider to finish. Run this until the target shows
    ``Signing: yes`` and ``In progress: no``, and lists a DS record for one of
@@ -510,10 +512,12 @@ a DS line explains it:
   A DS that the parent publishes for this key, but that octoDNS didn't
   compute, for example one with a different digest type.
 
-``don't publish, the target isn't signing``, ``don't publish, the target's signing state is unknown``, ``don't publish, a DNSSEC operation is in progress``, ``don't publish, DS withdrawal requested``, ``don't publish, the key is retired``, ``don't publish, the key isn't in the zone's DNSKEY set``, ``don't publish, SHA-1 must not be used for a DS``, ``don't publish, digest type 3 isn't suitable for a DS``
+``don't publish, the target isn't signing``, ``don't publish, the target's signing state is unknown``, ``don't publish, a DNSSEC operation is in progress``, ``don't publish, DS withdrawal requested``, ``don't publish, the key is retired``, ``don't publish, the key isn't in the zone's DNSKEY set``, ``don't publish, RSASHA1 (algorithm 5) must not be used for a DS``, ``don't publish, RSASHA1-NSEC3-SHA1 (algorithm 7) must not be used for a DS``, ``don't publish, SHA-1 must not be used for a DS``, ``don't publish, digest type 3 isn't suitable for a DS``
   Don't publish this DS at the parent now. Only the first reason that applies
-  is shown, the target's state first, then the key's, then the DS's digest
-  type. Only SHA-256 (2) and SHA-384 (4) are suitable for a DS, RFC 8624 says
+  is shown, the target's state first, then the key's, then the key's
+  algorithm, then the DS's digest type. RFC 9905 says DS records mustn't be
+  created for the SHA-1 signing algorithms, RSASHA1 (5) and
+  RSASHA1-NSEC3-SHA1 (7), whatever their digest type. Only SHA-256 (2) and SHA-384 (4) are suitable for a DS, RFC 8624 says
   SHA-1 (1) and GOST (3) must not be used. A SHA-1 DS gets the SHA-1 reason,
   and a DS with any other digest type gets the second digest-type reason,
   which names the type. Only a provider's DS for a key reported only by its
@@ -1009,12 +1013,14 @@ The checks, by their ``id`` in the JSON output:
   Only made for a signed zone with no DS at the parent. Before saying to
   publish a DS record it checks the key each one would point at: the DS
   records the provider reports for keys nothing holds back or, when it
-  shows no keys, the served key signing keys. A key passes when every signed
+  shows no keys, the served key signing keys, leaving out those using
+  RSASHA1 (5) or RSASHA1-NSEC3-SHA1 (7), which RFC 9905 says mustn't get a
+  DS. A key passes when every signed
   nameserver serves it and it validly signs the DNSKEY records there.
   ``ok`` when they pass, ``info`` when some of the provider's don't, those
   are left out of ``--output-format records``, and ``warning`` when none
-  does, or the provider reports no DS record to publish: publishing one
-  would make the zone bogus. When different nameservers serve different
+  does, or there's no DS record to publish: publishing one would make the
+  zone bogus. When different nameservers serve different
   key signing keys it says the zone looks like it has more than one signer,
   every signer's DS would have to be published together, and octoDNS
   doesn't support that yet.

@@ -1925,6 +1925,35 @@ class TestBaseProvider(TestCase):
             ],
             logs.output,
         )
+        # a key using RSASHA1 (5) or RSASHA1-NSEC3-SHA1 (7) gets no DS
+        # logged whatever the digest type, RFC 9905 says DS records mustn't
+        # be created for them, the other keys' are still logged
+        for algorithm, name in ((5, 'RSASHA1'), (7, 'RSASHA1-NSEC3-SHA1')):
+            provider.dnssec_keys_data['example.net.'] = [
+                {'ds': [f'1234 {algorithm} 2 {"cd" * 32}']},
+                {'ds': [self.DNSSEC_KSK_DS]},
+            ]
+            with self.assertLogs('DnssecProvider', level='INFO') as logs:
+                self.assertEqual([ds], provider._dnssec_log_ds(zone))
+            self.assertEqual(
+                [
+                    f'WARNING:DnssecProvider:test key 1234 for example.net. '
+                    f'uses {name} (algorithm {algorithm}), RFC 9905 says not '
+                    'to publish a DS for it, move the zone to another '
+                    'algorithm',
+                    self._dnssec_ds_log(self.DNSSEC_KSK_DS),
+                ],
+                logs.output,
+            )
+        # alone, that's the warning and nothing else
+        provider.dnssec_keys_data['example.net.'] = [
+            {'ds': [f'1234 5 2 {"cd" * 32}']}
+        ]
+        with self.assertLogs('DnssecProvider', level='INFO') as logs:
+            self.assertEqual([], provider._dnssec_log_ds(zone))
+        self.assertEqual(1, len(logs.output))
+        self.assertIn('RFC 9905', logs.output[0])
+
         # alongside a SHA-256 DS only the SHA-256 one is logged
         provider.dnssec_keys_data['example.net.'] = [
             {'ds': [f'55648 13 3 {"cd" * 32}', self.DNSSEC_KSK_DS]}

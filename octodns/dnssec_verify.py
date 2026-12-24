@@ -707,7 +707,7 @@ _DIGEST_NAMES = {1: 'SHA-1', 2: 'SHA-256', 4: 'SHA-384'}
 # mustn't be created for them, and validating resolver operators are to
 # treat them as unsupported, while resolver implementations keep validating
 # them. Many deployed resolvers still do.
-_SHA1_ALGORITHMS = {5: 'RSASHA1', 7: 'RSASHA1-NSEC3-SHA1'}
+_SHA1_ALGORITHMS = DnskeyValue.NO_DS_ALGORITHMS
 
 # The key algorithms validators support, the one definition used both for
 # checking signatures and for which DS records count: RSAMD5, DSA, GOST and
@@ -1885,6 +1885,10 @@ def _proposed(zone):
         and not value.flags & DnskeyValue.REVOKE_FLAG
     ]
     usable = [value for value in usable if value.sep] or usable
+    # DS records mustn't be created for the SHA-1 signing algorithms
+    usable = [
+        value for value in usable if value.algorithm not in _SHA1_ALGORITHMS
+    ]
     return [
         (
             f'key tag {value.key_tag}',
@@ -1940,13 +1944,27 @@ def _check_proposed_ds(zone, dnssec, now):
             _check(
                 'proposed-ds',
                 'warning',
-                'The provider reports no DS record to publish',
-                'None of the provider\'s keys has a DS record that can be '
-                'published, its key signing keys are retired, not published or '
-                'only have DS records of unsuitable digest types. Check the '
-                'zone\'s keys at the provider before publishing a DS record.',
+                (
+                    'The provider reports no DS record to publish'
+                    if zone.keys
+                    else 'None of the served keys can have a DS record'
+                ),
+                (
+                    'None of the provider\'s keys has a DS record that can be '
+                    'published, its key signing keys are retired, not '
+                    'published, use a SHA-1 signing algorithm (RSASHA1 or '
+                    'RSASHA1-NSEC3-SHA1, RFC 9905 says not to create DS '
+                    'records for them) or only have DS records of unsuitable '
+                    'digest types.'
+                    if zone.keys
+                    else 'The served keys all use a SHA-1 signing algorithm, '
+                    'RSASHA1 or RSASHA1-NSEC3-SHA1, and RFC 9905 says not to '
+                    'create DS records for them.'
+                )
+                + ' Check the zone\'s keys at the provider before publishing '
+                'a DS record.',
             ),
-            [],
+            [] if zone.keys else None,
         )
     passed = []
     tags = []

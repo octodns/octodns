@@ -136,6 +136,10 @@ class DnskeyValue(EqualityTupleMixin, dict):
     # see RFC 8624 section 3.3
     DS_DIGEST_TYPES = {2: 'SHA-256', 4: 'SHA-384'}
 
+    # Key algorithms DS records mustn't be created for, the SHA-1 signing
+    # algorithms, see RFC 9905 section 2
+    NO_DS_ALGORITHMS = {5: 'RSASHA1', 7: 'RSASHA1-NSEC3-SHA1'}
+
     # DS digest types matches_ds() can verify, to their hash, SHA-1 included
     # since a parent may still publish one
     MATCH_DS_DIGEST_TYPES = {1: sha1, 2: sha256, 4: sha384}

@@ -1028,7 +1028,10 @@ class BaseProvider(BaseSource):
         Otherwise it logs one INFO line per DS record from :meth:`dnssec_keys`
         of a key that's ``active`` or in an unknown state, as DS RDATA
         presentation text. ``published``, ``retired`` and ``unpublished``
-        keys are skipped, see :meth:`_dnssec_keys`. DS records whose digest
+        keys are skipped, see :meth:`_dnssec_keys`. Keys using RSASHA1 (5) or
+        RSASHA1-NSEC3-SHA1 (7) get a warning instead, RFC 9905 says DS
+        records mustn't be created for them, see
+        :attr:`octodns.record.dnskey.DnskeyValue.NO_DS_ALGORITHMS`. DS records whose digest
         type isn't in
         :attr:`octodns.record.dnskey.DnskeyValue.DS_DIGEST_TYPES`, SHA-256
         and SHA-384, only possible for keys reported only by their DS, are
@@ -1078,6 +1081,18 @@ class BaseProvider(BaseSource):
                 key['state'] not in (DnssecKeyState.ACTIVE, None)
                 or not key['ds']
             ):
+                continue
+            algorithm = key['ds'][0].algorithm
+            if algorithm in DnskeyValue.NO_DS_ALGORITHMS:
+                warned = True
+                self.log.warning(
+                    '%s key %d for %s uses %s (algorithm %d), RFC 9905 says not to publish a DS for it, move the zone to another algorithm',
+                    self.id,
+                    key['key_tag'],
+                    zone.decoded_name,
+                    DnskeyValue.NO_DS_ALGORITHMS[algorithm],
+                    algorithm,
+                )
                 continue
             key_dss = [
                 ds
