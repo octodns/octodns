@@ -130,6 +130,8 @@ class TestAutoArpa(TestCase):
             },
             aa._records,
         )
+        # the geo values must not end up in the record's own values
+        self.assertEqual(['1.2.3.4', '1.2.3.5'], record.values)
 
     def test_dynamic(self):
         zone = Zone('unit.tests.', [])
@@ -180,6 +182,8 @@ class TestAutoArpa(TestCase):
                 aa._records[f'{zone}'], 999
             )
             self.assertEqual([(3600, 'dynamic.unit.tests.')], unique_values)
+        # the pool values must not end up in the record's own values
+        self.assertEqual(['1.2.3.4', '1.2.3.5'], record.values)
 
     def test_multiple_names(self):
         zone = Zone('unit.tests.', [])
