@@ -159,3 +159,49 @@ class TestClampProcessor(TestCase):
         self.assertIsNot(processed['high'], high)
         # records that didn't need clamping are left as-is
         self.assertIs(processed['ok'], ok)
+
+    def test_processor_only_changes_ttl(self):
+        "Test the processor leaves the values of clamped records unchanged"
+        processor = TtlClampProcessor('test', min_ttl=300)
+
+        zone = Zone('unit.tests.', [])
+        datas = {
+            # values that don't survive a round trip through Record.copy
+            'empty': {'type': 'TXT', 'ttl': 60, 'value': ''},
+            'some-empty': {'type': 'TXT', 'ttl': 60, 'values': ['', 'foo']},
+            'quoted': {'type': 'TXT', 'ttl': 60, 'value': '""foo""'},
+            'spf': {'type': 'SPF', 'ttl': 60, 'values': ['', '""foo""']},
+            # multi-value and single-value records
+            'a': {'type': 'A', 'ttl': 60, 'values': ['1.2.3.4', '2.3.4.5']},
+            'cname': {'type': 'CNAME', 'ttl': 60, 'value': 'unit.tests.'},
+        }
+        originals = {}
+        for name, data in datas.items():
+            record = Record.new(zone, name, data, lenient=True)
+            zone.add_record(record)
+            originals[name] = record
+        expected = {
+            'empty': [''],
+            'some-empty': ['', 'foo'],
+            'quoted': ['"foo"'],
+            'spf': ['', '"foo"'],
+            'a': ['1.2.3.4', '2.3.4.5'],
+        }
+        # make sure we're starting with what we expect
+        for name, values in expected.items():
+            self.assertEqual(values, originals[name].values)
+
+        processed_zone = processor.process_source_zone(zone.copy(), None)
+
+        processed = {r.name: r for r in processed_zone.records}
+        self.assertEqual(len(datas), len(processed))
+        for name, record in processed.items():
+            original = originals[name]
+            self.assertIsNot(record, original)
+            self.assertEqual(300, record.ttl)
+            self.assertEqual(60, original.ttl)
+        for name, values in expected.items():
+            self.assertEqual(values, processed[name].values)
+            # the list isn't shared with the original
+            self.assertIsNot(processed[name].values, originals[name].values)
+        self.assertEqual('unit.tests.', processed['cname'].value)

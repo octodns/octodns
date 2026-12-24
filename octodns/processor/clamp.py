@@ -71,8 +71,14 @@ class TtlClampProcessor(BaseProcessor):
                 )
                 # Records must not be modified in place, they may be shared
                 # with other zones, so clamp a copy and replace the original
-                record = record.copy()
-                record.ttl = clamped_ttl
-                desired.add_record(record, replace=True, lenient=lenient)
+                clamped = record.copy()
+                clamped.ttl = clamped_ttl
+                if hasattr(record, 'values'):
+                    # copy rebuilds the record from its data, which drops
+                    # empty values and strips another layer of wrapping
+                    # quotes from chunked ones, carry the originals over so
+                    # that only the TTL differs
+                    clamped.values = list(record.values)
+                desired.add_record(clamped, replace=True, lenient=lenient)
 
         return desired
