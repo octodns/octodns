@@ -139,6 +139,8 @@ def _gloss(text, seen):
         return None
 
     def replace(match):
+        if match.group(1) not in _TERMS:
+            return match.group(0)
         words, key = _TERMS[match.group(1)]
         if key in seen:
             return words
@@ -146,6 +148,31 @@ def _gloss(text, seen):
         return f'{words} ({_GLOSSES[key]})'
 
     return _TERM_RE.sub(replace, text)
+
+
+def _untrusted(text):
+    '''
+    Text that came from DNS answers, names and error messages, made safe to
+    put in a check: a ``[`` followed by another, which could start a
+    [[term]] marker, and anything that isn't printable, such as a newline,
+    are escaped the way DNS presentation format escapes a byte, ``\\DDD``,
+    so it can't add an explanation or break a line of the text or records
+    output.
+    '''
+
+    def escape(c):
+        return f'\\{ord(c):03d}' if ord(c) < 256 else f'\\u{ord(c):04x}'
+
+    text = ''.join(c if c.isprintable() else escape(c) for c in text)
+    return _MARKER_START_RE.sub(r'\\091', text)
+
+
+_MARKER_START_RE = re.compile(r'\[(?=\[)')
+
+
+def _name_text(name):
+    # a dnspython name from a DNS answer, as text that's safe in a check
+    return _untrusted(name.to_text())
 
 
 def _check(id, status, summary, detail=None):
@@ -169,7 +196,8 @@ def _when(timestamp):
 def _error(e):
     if isinstance(e, dns.exception.Timeout):
         return 'no answer, timed out'
-    return str(e) or e.__class__.__name__
+    # exceptions about DNS answers may quote the names in them
+    return _untrusted(str(e)) or e.__class__.__name__
 
 
 def _label(server):
@@ -273,7 +301,7 @@ def _probe(decoded_zone_name, name, ns_name, address, in_parent):
     without recursion.
     '''
     server = {
-        'name': ns_name.to_text(),
+        'name': _name_text(ns_name),
         'address': address,
         'in_parent': in_parent,
         'status': 'ok',
@@ -295,7 +323,7 @@ def _probe(decoded_zone_name, name, ns_name, address, in_parent):
             response, rrset, rrsig = _ask(name, rdtype, address)
         except OSError as e:
             server['status'] = 'unreachable'
-            server['error'] = f'can\'t be reached from here: {e}'
+            server['error'] = f'can\'t be reached from here: {_error(e)}'
             break
         except (EOFError, dns.exception.DNSException) as e:
             server['status'] = 'no-answer'
@@ -391,13 +419,15 @@ def observe(zone_name, method='resolver'):
         lookup = _IterativeLookup(decoded_zone_name, context='verify')
         parent, ns_names, glue, shared = lookup.delegation(name, start=start)
     except NotDelegatedError as e:
-        observed['delegation_error'] = str(e)
+        observed['delegation_error'] = _error(e)
         observed['not_delegated'] = {
-            'parent': e.parent.to_text(),
+            'parent': _name_text(e.parent),
             'exists': e.exists,
         }
         log.info(
-            'verify: zone=%s, not delegated: %s', decoded_zone_name, str(e)
+            'verify: zone=%s, not delegated: %s',
+            decoded_zone_name,
+            observed['delegation_error'],
         )
         return observed
     except dns.exception.DNSException as e:
@@ -409,8 +439,8 @@ def observe(zone_name, method='resolver'):
         )
         return observed
     observed['delegation'] = {
-        'parent': parent.to_text(),
-        'nameservers': [n.to_text() for n in ns_names],
+        'parent': _name_text(parent),
+        'nameservers': [_name_text(n) for n in ns_names],
         'shared': shared,
     }
 
@@ -422,12 +452,12 @@ def observe(zone_name, method='resolver'):
                     addresses = _addresses(decoded_zone_name, ns_name, method)
                 except dns.exception.DNSException as e:
                     observed['nameserver_errors'][
-                        ns_name.to_text()
+                        _name_text(ns_name)
                     ] = f'couldn\'t look up its addresses: {_error(e)}'
                     continue
                 if not addresses:
                     observed['nameserver_errors'][
-                        ns_name.to_text()
+                        _name_text(ns_name)
                     ] = 'it has no addresses'
                     continue
             for address in addresses:
@@ -605,7 +635,8 @@ def _check_parent_ds(zone, parent_ds_error, method):
             'parent-ds',
             'skipped',
             'Couldn\'t look up the zone\'s [[dss]] at the parent',
-            f'The lookup failed: {parent_ds_error}. Without it there\'s no '
+            f'The lookup failed: {_untrusted(parent_ds_error)}. Without it '
+            'there\'s no '
             'telling whether [[validating]] expect the zone to be signed, so '
             f'the [[chain]] wasn\'t checked. {hint}',
         )
@@ -928,7 +959,9 @@ def _check_undelegated(zone):
     not_delegated = zone.observed['not_delegated']
     parent = not_delegated['parent']
     zone_name = zone.zone_name
-    label = dns.name.from_text(zone_name).relativize(dns.name.from_text(parent))
+    label = _name_text(
+        dns.name.from_text(zone_name).relativize(dns.name.from_text(parent))
+    )
     if not_delegated['exists']:
         found = (
             f'The nameservers for {parent} answer for {zone_name} themselves '
@@ -999,7 +1032,7 @@ def _check_delegation(zone):
     by_server = {}
     for server in zone.answered:
         if server['ns'] is not None:
-            names = tuple(sorted(r.target.to_text() for r in server['ns']))
+            names = tuple(sorted(_name_text(r.target) for r in server['ns']))
             by_server.setdefault(names, []).append(_label(server))
     if not by_server:
         return _check(

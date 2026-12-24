@@ -88,12 +88,22 @@ def publish_blocker(state, key, ds):
     return None
 
 
+def _printable(line):
+    # wrapping turns ASCII whitespace into spaces, anything else that isn't
+    # printable, e.g. a Unicode line separator in an error message, is
+    # escaped so it can't end a YAML comment or upset a terminal
+    return ''.join(c if c.isprintable() else f'\\u{ord(c):04x}' for c in line)
+
+
 def _comment(text):
-    return [f'# {line}' for line in wrap(text, 78, break_long_words=False)]
+    return [
+        f'# {_printable(line)}'
+        for line in wrap(text, 78, break_long_words=False)
+    ]
 
 
 def _wrap(text, indent, hanging=2):
-    return wrap(
+    lines = wrap(
         text,
         80,
         initial_indent=' ' * indent,
@@ -101,6 +111,7 @@ def _wrap(text, indent, hanging=2):
         break_long_words=False,
         break_on_hyphens=False,
     )
+    return [_printable(line) for line in lines]
 
 
 # how each check status is labelled and counted, most severe first

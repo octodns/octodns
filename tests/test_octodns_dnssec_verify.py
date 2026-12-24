@@ -31,6 +31,7 @@ from octodns.dnssec_verify import (
     _load_dnssec,
     _probe,
     _resolver_parent_servers,
+    _untrusted,
     evaluate,
     observe,
     verify_zone,
@@ -1691,6 +1692,48 @@ class TestObserve(TestCase):
             'failed: [Errno 111] Connection refused',
             server['error'],
         )
+
+    def test_hostile_names(self):
+        # names in DNS answers can hold any byte, a [[term]] marker or a
+        # newline in one is shown escaped and doesn't crash or rewrite the
+        # report
+        hostile = '\\091\\091foo\\093\\093.elsewhere.example.'
+        newline = 'a\\010\\091\\091rrsig\\093\\093.elsewhere.example.'
+        replies = {
+            ('10.0.0.1', ZONE, 'NS'): dns_referral(
+                'tests.', ['ns.tests.'], {'ns.tests.': [TLD]}
+            ),
+            (TLD, ZONE, 'NS'): dns_referral(
+                ZONE, [NS[0], hostile], {NS[0]: [NS1]}
+            ),
+            **signed_server(NS1, ns=(NS[0], newline)),
+        }
+        obs, _, _, _ = self.observe(replies)
+        checks, verdict = evaluate(ZONE, obs, parent_ds=[], now=NOW)
+        text = ' '.join(f'{c["summary"]} {c["detail"] or ""}' for c in checks)
+        self.assertIn('\\091[foo]].elsewhere.example.', text)
+        self.assertIn('a\\010\\091[rrsig]].elsewhere.example.', text)
+        self.assertNotIn('\n', text)
+        self.assertNotIn('[[', text + verdict['summary'])
+        # the escaped name is still the name, the delegation's and the
+        # zone's NS records compare
+        delegation = next(c for c in checks if c['id'] == 'delegation')
+        self.assertIn(
+            'Only at the parent: \\091[foo]].elsewhere.example.',
+            delegation['detail'],
+        )
+
+    def test_untrusted(self):
+        # error messages aren't escaped by dnspython, anything unprintable is
+        # escaped here, single brackets are left alone
+        self.assertEqual(
+            '[Errno 1] a\\010b \\u2028 \\091\\091[x',
+            _untrusted('[Errno 1] a\nb \u2028 [[[x'),
+        )
+
+    def test_gloss_unknown_term(self):
+        # a marker that isn't a term is left alone
+        self.assertEqual('[[foo]] DS record', _gloss('[[foo]] [[ds]]', {'ds'}))
 
     @needs_cryptography
     def test_authoritative(self):

@@ -29,6 +29,8 @@ from helpers import (
 )
 
 from octodns.cmds.dnssec import (
+    _comment,
+    _wrap,
     main,
     publish_blocker,
     to_json,
@@ -706,6 +708,17 @@ def _fragment(output, zone_name):
         for fragment in output.split('\n\n')
         if fragment.startswith(f'# DS records for {zone_name}')
     )
+
+
+class TestCmdDnssecOutputSafety(TestCase):
+    def test_unprintable(self):
+        # a line separator or other character that isn't printable can't end
+        # a YAML comment or reach the terminal raw, wrapping already turns
+        # ASCII whitespace into spaces
+        self.assertEqual(
+            ['# a b \\u2028c \\u0085d'], _comment('a\nb \u2028c \x85d')
+        )
+        self.assertEqual(['  a \\u001b[31m'], _wrap('a \x1b[31m', 2))
 
 
 class TestCmdDnssecRecords(TestCase):

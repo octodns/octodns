@@ -1145,6 +1145,10 @@ How the checks are made
   requested, over UDP and over TCP when an answer is truncated, since a
   recursive resolver can't show differences between nameservers.
 
+  Names and error messages from DNS answers are shown in DNS presentation
+  format: a byte that isn't printable, such as a newline, shows as
+  ``\DDD``, its decimal value, and so does a ``[`` followed by another.
+
 Network requirements
   ``--verify`` needs outbound access to port 53, over UDP and TCP, to the
   zone's nameservers and, with ``ds_lookup: authoritative``, to servers
