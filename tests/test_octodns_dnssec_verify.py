@@ -2,6 +2,7 @@
 #
 #
 
+import re
 from datetime import datetime, timezone
 from types import SimpleNamespace
 from unittest import TestCase
@@ -1942,6 +1943,170 @@ class TestEvaluateChangingDs(TestCase):
         with patch('octodns.dnssec_verify._load_dnssec', return_value=None):
             checks, _, _ = run(parent_ds=[OTHER_DS], keys=keys())
         self.assertIn('Publish the DS', checks['chain']['detail'])
+
+
+# An instruction to publish, replace or remove a DS record: an imperative
+# publish, remove or replace of a record, not "Don't publish a DS",
+# "publishing one" or "removing the DS ... is the way out".
+_DS_MUTATION = re.compile(
+    r"(?<!n't )\b(?:[Pp]ublish|[Rr]emove|[Rr]eplace) "
+    r"(?:a|the|it|these|this|them|one)\b"
+)
+_DS_REMOVAL = re.compile(r"(?<!n't )\b[Rr]emove (?:it|these|the DS)\b")
+
+
+class TestEvaluateDsGuard(TestCase):
+    # while the provider's applying a DNSSEC change, or its state holds DS
+    # records back, no check or verdict says to publish, replace or remove
+    # one. The exception: a removal when the provider's own state says the
+    # DS should go, DS withdrawal requested, or that it isn't signing.
+    REMOVAL_OK = ('DS withdrawal requested', 'the target isn\'t signing')
+
+    def scenarios(self):
+        undelegated = observed()
+        undelegated['not_delegated'] = {'parent': 'tests.', 'exists': True}
+        mixed = observed(
+            server(), ns2(dnskeys=(), dnskey_rrsigs=(), soa_rrsigs=())
+        )
+        all_unsigned = observed(
+            unsigned(), unsigned(name=NS[1], address='10.3.0.2')
+        )
+        for obs in (observed(), undelegated, mixed, all_unsigned):
+            for parent_ds in (
+                [],
+                [KSK_DS],
+                [OTHER_DS],
+                [KSK_DS, OTHER_DS],
+                [KSK_SHA1],
+                [ZSK_DS],
+                [KSK_DS, ZSK_DS],
+                [
+                    KSK_DS,
+                    DsValue(DsValue.from_rdata_text(f'12345 13 4 {"ab" * 48}')),
+                ],
+                [GOST_DS],
+            ):
+                for ksk_state in ('active', 'retired', 'published'):
+                    for enabled in (True, False, None):
+                        yield obs, parent_ds, ksk_state, enabled
+
+    def guarded(self, in_progress, ds_blocker):
+        found = []
+        for obs, parent_ds, ksk_state, enabled in self.scenarios():
+            for signing in (True, False):
+                with patch(
+                    'octodns.dnssec_verify._load_dnssec', return_value=None
+                ):
+                    _, verdict, checks = run(
+                        obs,
+                        parent_ds=parent_ds,
+                        keys=keys(ksk_state=ksk_state),
+                        signing=signing,
+                        enabled=enabled,
+                        configured=True,
+                        in_progress=in_progress,
+                        ds_blocker=ds_blocker,
+                    )
+                texts = [
+                    (check['id'], check['detail'] or '') for check in checks
+                ]
+                texts += [(check['id'], check['summary']) for check in checks]
+                texts.append(('verdict', verdict['summary']))
+                for id, text in texts:
+                    for sentence in re.split(r'(?<=\.) ', text):
+                        if not _DS_MUTATION.search(sentence):
+                            continue
+                        if (
+                            not in_progress
+                            and ds_blocker in self.REMOVAL_OK
+                            and _DS_REMOVAL.search(sentence)
+                            and not re.search(
+                                r'[Pp]ublish |[Rr]eplace ', sentence
+                            )
+                        ):
+                            continue
+                        found.append((ds_blocker, id, sentence))
+        return found
+
+    def test_in_progress(self):
+        self.assertEqual(
+            [], self.guarded(True, 'a DNSSEC operation is in progress')
+        )
+
+    def test_blockers(self):
+        for blocker in (
+            'DS withdrawal requested',
+            'the target isn\'t signing',
+            'the target\'s signing state is unknown',
+        ):
+            self.assertEqual([], self.guarded(None, blocker))
+
+    def test_unguarded(self):
+        # without either, the advice is there, the sweep sees it
+        found = []
+        for obs, parent_ds, ksk_state, enabled in self.scenarios():
+            with patch('octodns.dnssec_verify._load_dnssec', return_value=None):
+                _, verdict, checks = run(
+                    obs,
+                    parent_ds=parent_ds,
+                    keys=keys(ksk_state=ksk_state),
+                    signing=True,
+                    enabled=enabled,
+                    configured=True,
+                )
+            found += [
+                check['id']
+                for check in checks
+                if _DS_MUTATION.search(check['detail'] or '')
+            ]
+        for id in (
+            'chain',
+            'config',
+            'delegation',
+            'nameservers-signed',
+            'parent-ds',
+            'parent-ds-digest',
+            'parent-ds-key-state',
+            'parent-ds-keys',
+        ):
+            self.assertIn(id, found)
+
+    def test_emergency(self):
+        # the zone's bogus and removing the DS is the way out, that's said
+        # after the wait
+        obs = observed(unsigned(), unsigned(name=NS[1], address='10.3.0.2'))
+        checks, _, _ = run(
+            obs,
+            parent_ds=[KSK_DS],
+            signing=True,
+            enabled=True,
+            configured=True,
+            in_progress=True,
+        )
+        detail = checks['nameservers-signed']['detail']
+        self.assertEqual('problem', checks['nameservers-signed']['status'])
+        self.assertIn(TestEvaluateChangingDs.WAIT, detail)
+        self.assertTrue(
+            detail.endswith(
+                'If the zone has to resolve before then, removing the DS at '
+                'the parent is the way out.'
+            ),
+            detail,
+        )
+        # a withdrawal requested: removing it is what the provider wants
+        checks, _, _ = run(
+            obs,
+            parent_ds=[KSK_DS],
+            signing=True,
+            enabled=False,
+            configured=True,
+            ds_blocker='DS withdrawal requested',
+        )
+        self.assertIn(
+            'remove the DS at the parent',
+            checks['nameservers-signed']['detail'],
+        )
+        self.assertIn('Remove the DS at the parent', checks['config']['detail'])
 
 
 class TestEvaluateUnusableKeys(TestCase):

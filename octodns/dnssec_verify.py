@@ -76,10 +76,42 @@ _WAIT_DS = (
 )
 
 
-def _ds_advice(zone, advice):
-    # advice to change the parent's DS records, unless the provider is still
-    # changing things, then it's to wait
-    return _WAIT_DS if zone.changing else advice
+# The provider states in which removing a DS record is what the provider's
+# state itself calls for, see BaseProvider.dnssec_ds_blocker.
+_REMOVAL_OK = ('DS withdrawal requested', 'the target isn\'t signing')
+
+
+def _ds_advice(zone, advice, remove=False, emergency=False, alternative=None):
+    '''
+    Every instruction to publish, replace or remove a DS record at the
+    parent goes through here. While the provider's applying a DNSSEC change,
+    or its state holds DS records back, it's to wait instead, with the
+    reason. Removing one is still advised when the provider's state calls
+    for it, a DS withdrawal was requested or it isn't signing, unless a
+    change is in progress.
+
+    :param remove: Whether the advice only removes DS records.
+    :param emergency: Whether removing the DS is the way out of the zone
+                      being bogus now, then that's said after the wait.
+    :param alternative: The part of the advice that doesn't change DS
+                        records, said before the wait in its place.
+    '''
+    if zone.changing:
+        hold = _WAIT_DS
+    elif zone.ds_blocker and not (remove and zone.ds_blocker in _REMOVAL_OK):
+        hold = (
+            f'The provider\'s state says {zone.ds_blocker}: don\'t change DS '
+            'records at the parent until that\'s resolved, then run --verify '
+            'again.'
+        )
+    else:
+        return advice
+    if emergency:
+        hold += (
+            ' If the zone has to resolve before then, removing the DS at the '
+            'parent is the way out.'
+        )
+    return f'{alternative} {hold}' if alternative else hold
 
 
 def _stopping(zone):
@@ -1040,6 +1072,7 @@ def _check_parent_ds_keys(zone, validates=False):
                     zone,
                     'Remove it at the parent once you\'re sure nothing uses '
                     'it.',
+                    remove=True,
                 ),
             )
         )
@@ -1132,6 +1165,7 @@ def _check_parent_ds_key_state(zone, matched, validates=False):
             + _ds_advice(
                 zone,
                 'Once the key rollover is done, remove these at the parent.',
+                remove=True,
             ),
         )
     if validates:
@@ -1192,8 +1226,13 @@ def _check_undelegated(zone):
             'alongside a [[delegation]], so this one has no effect yet. Next '
             f'step: add NS records for {zone_name} to {parent}, pointing at '
             f'the signing provider\'s nameservers. {octodns}, next to the DS '
-            'record. If the zone isn\'t meant to be delegated, remove the DS '
-            'record instead.',
+            'record. '
+            + _ds_advice(
+                zone,
+                'If the zone isn\'t meant to be delegated, remove the DS record '
+                'instead.',
+                remove=True,
+            ),
         )
     return _check(
         'delegation',
@@ -1201,9 +1240,12 @@ def _check_undelegated(zone):
         'The zone isn\'t delegated from its parent',
         f'{found}, so resolvers don\'t use the zone or its nameservers yet. '
         f'Next step: add NS records for {zone_name} to {parent}, pointing at '
-        f'the provider\'s nameservers. {octodns}. Publish a DS record only '
-        'once the [[delegation]] is in place and --verify shows the zone '
-        'served signed.',
+        f'the provider\'s nameservers. {octodns}. '
+        + _ds_advice(
+            zone,
+            'Publish a DS record only once the [[delegation]] is in place and '
+            '--verify shows the zone served signed.',
+        ),
     )
 
 
@@ -1385,9 +1427,16 @@ def _check_nameservers_signed(zone):
                 'the zone signed',
                 f'{"; ".join(unsigned)}. [[validating]] expect '
                 '[[rrsig]] because of the DS record, find none, and treat '
-                'the zone as [[bogus]]. Finish turning signing on at the '
-                'provider whose nameservers these are, or remove the DS at '
-                'the parent.',
+                'the zone as [[bogus]]. '
+                + _ds_advice(
+                    zone,
+                    'Finish turning signing on at the provider whose '
+                    'nameservers these are, or remove the DS at the parent.',
+                    remove=True,
+                    emergency=True,
+                    alternative='Finish turning signing on at the provider '
+                    'whose nameservers these are.',
+                ),
             )
         if zone.stopping and zone.signing:
             return _check(
@@ -1440,8 +1489,15 @@ def _check_nameservers_signed(zone):
             'for some users some of the time. This happens when more than '
             'one provider serves the zone but only one signs it. Take the '
             'unsigned provider\'s nameservers out of the zone\'s '
-            '[[delegation]], at the parent and in the zone\'s NS records, '
-            'or remove the DS until they\'re gone.',
+            + _ds_advice(
+                zone,
+                '[[delegation]], at the parent and in the zone\'s NS records, '
+                'or remove the DS until they\'re gone.',
+                remove=True,
+                emergency=True,
+                alternative='[[delegation]], at the parent and in the zone\'s '
+                'NS records.',
+            ),
         )
     if zone.changing or zone.stopping:
         return _check(
@@ -1458,9 +1514,14 @@ def _check_nameservers_signed(zone):
         'Some nameservers serve the zone unsigned',
         f'{"; ".join(unsigned)}. That\'s harmless while there\'s no DS '
         'record at the parent, but publishing one now would break the zone '
-        'for resolvers that reach these. Make sure only the signing '
-        'provider\'s nameservers are in the zone\'s [[delegation]] before you '
-        'publish a DS.',
+        'for resolvers that reach these. '
+        + _ds_advice(
+            zone,
+            'Make sure only the signing provider\'s nameservers are in the '
+            'zone\'s [[delegation]] before you publish a DS.',
+            alternative='Make sure only the signing provider\'s nameservers '
+            'are in the zone\'s [[delegation]].',
+        ),
     )
 
 
@@ -1772,6 +1833,7 @@ def _check_chain(zone):
                 zone,
                 'Remove it at the parent unless a key rollover that needs it '
                 'is under way.',
+                remove=True,
             )
             + extra,
         )
@@ -2410,18 +2472,29 @@ def _check_config(zone, enabled):
                 f'dnssec.enabled is {value} and the zone isn\'t signed, but '
                 'the parent has a [[ds]]',
                 'Resolvers expect signatures because of the DS record and '
-                'treat the unsigned zone as [[bogus]]. Remove the DS at the '
-                'parent, or set dnssec.enabled: true and sync to sign the '
-                'zone again.',
+                'treat the unsigned zone as [[bogus]]. '
+                + _ds_advice(
+                    zone,
+                    'Remove the DS at the parent, or set dnssec.enabled: true '
+                    'and sync to sign the zone again.',
+                    remove=True,
+                    emergency=True,
+                    alternative='Set dnssec.enabled: true and sync to sign the '
+                    'zone again.',
+                ),
             )
         if enabled is False:
             return _check(
                 'config',
                 'warning',
                 'dnssec.enabled is false, but the parent still has a [[ds]]',
-                'Signing can\'t stop safely while the DS record is there. '
-                'Remove it at the parent and wait at least its TTL first; '
-                'octodns-sync refuses to stop signing while it finds a DS.',
+                'Signing can\'t stop safely while the DS record is there, '
+                'octodns-sync refuses to stop signing while it finds a DS. '
+                + _ds_advice(
+                    zone,
+                    'Remove it at the parent and wait at least its TTL first.',
+                    remove=True,
+                ),
             )
     if enabled is True and not zone.signed and zone.changing:
         return _check(

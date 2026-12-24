@@ -1207,6 +1207,18 @@ parent, such as a broken chain or bad signatures, stay problems, but
 instead of saying to publish, replace or remove DS records they say to wait
 for the provider to finish and run ``--verify`` again before changing them.
 
+The same goes when the provider's state holds DS records back, the reasons
+``--output-format records`` gives, such as a DS withdrawal requested: no
+check or verdict says to publish, replace or remove a DS, they say why to
+leave the DS records alone instead. Two exceptions:
+
+- Removing a DS is still advised when the provider's state calls for it, a
+  DS withdrawal was requested or the provider isn't signing, unless a change
+  is in progress.
+- When the zone is bogus because a DS is at the parent but the nameservers,
+  or some of them, serve it unsigned, they say to wait and then that removing
+  the DS is the way out if the zone has to resolve before then.
+
 What ``--verify`` doesn't check
   ``--verify`` checks the delegation, each nameserver that answers, the
   zone's keys, and the signatures over its DNSKEY and SOA records. It
