@@ -3,7 +3,7 @@
 #
 
 from .base import Zone
-from .validator import ValidationReason, ZoneValidator
+from .validator import ValidationReason, ZoneValidator, target_exists
 
 
 class SrvTargetNotCnameZoneValidator(ZoneValidator):
@@ -55,7 +55,7 @@ class SrvTargetResolvableInZoneZoneValidator(ZoneValidator):
                     target = value.target
                     if zone.owns('A', target):
                         hostname = zone.hostname_from_fqdn(target)
-                        if not zone.get(hostname):
+                        if not target_exists(zone, hostname, record):
                             reasons.append(
                                 ValidationReason(
                                     f'SRV record "{record.decoded_fqdn}" points to in-zone target "{target}" that does not exist',

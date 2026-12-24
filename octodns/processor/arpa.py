@@ -43,7 +43,8 @@ class AutoArpa(BaseProcessor):
             if record._type in ('A', 'AAAA') and (
                 record.name != '*' or self.wildcard_replacement is not None
             ):
-                ips = record.values
+                # copy, the record's own values must not change
+                ips = list(record.values)
                 if record.geo:
                     for geo in record.geo.values():
                         ips += geo.values
