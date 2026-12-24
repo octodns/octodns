@@ -299,11 +299,13 @@ class _ChunkedValue(str):
     def template(self, params):
         if '{' not in self:
             return self
-        if not self._processed:
+        if not self._processed or escape_chunk_quotes(self) == self:
+            # No literal quotes to protect. Any that are here may pair up with
+            # ones from params, e.g. '"v=DKIM1\; p=" {quoted_key}'
             return self.process([self.format(**params)])[0]
-        # Quotes in the template are literal, but params may add quoted chunks.
-        # Mask the literal ones so that processing only sees the latter. The mask
-        # is a private use character since values have to be ASCII.
+        # The template has literal quotes, but params may add quoted chunks.
+        # Mask the literal ones so that processing only sees the latter. This
+        # assumes the mask, a private use character, isn't in the value.
         mask = '\ue000'
         value = self.replace('"', mask).format(**params)
         wrapping = ''

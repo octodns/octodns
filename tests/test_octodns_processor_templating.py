@@ -77,6 +77,10 @@ class TemplatingTest(TestCase):
             # both
             ('""{chunks}""', '"abcdef"'),
             ('""p={chunks}""', '"p="abcdef""'),
+            # quoted chunks split between the template and a param
+            ('"v=DKIM1\\; p=" {chunks}', 'v=DKIM1\\; p=abcdef'),
+            ('"head" {chunks} "tail"', 'headabcdeftail'),
+            ('{chunks} "tail"', 'abcdeftail'),
             # literal chunk separators in the template are kept
             ('""{record_name}"" " "tail""', '"txt" "tail"'),
             ('""{chunks}"" " "tail""', '""abcdef"" "tail"'),
