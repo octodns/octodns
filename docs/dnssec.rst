@@ -1066,6 +1066,12 @@ The checks, by their ``id`` in the JSON output:
   Whether every signed nameserver serves the same keys. ``warning`` when they
   differ, normal for a short while after a key change.
 
+``dnskey-unusable``
+  Only made when a nameserver serves a DNSKEY record that can't be used,
+  such as one with an empty public key or a protocol other than 3.
+  ``warning``: resolvers ignore it and so do the other checks, but it's a
+  sign of a fault at the signer.
+
 ``dnskey-provider``
   The served keys against the keys the provider reports. ``warning`` when the
   provider reports a key, other than a ``retired`` or ``unpublished`` one, that isn't

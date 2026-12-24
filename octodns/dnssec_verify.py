@@ -30,6 +30,7 @@ from .dnssec import (
 from .dnssec import parent_ds as parent_ds_lookup
 from .idna import idna_decode
 from .record.dnskey import DnskeyValue, parse_ds
+from .record.rr import RdataParseError
 
 log = getLogger('DnssecVerify')
 
@@ -533,12 +534,19 @@ def _validate(dnssec, rrset, rrsig, dnskeys, now):
 def _dnskey(rdata):
     '''
     A served DNSKEY as a :class:`DnskeyValue`, None when it isn't a valid
-    one, e.g. a protocol other than 3, which resolvers ignore.
+    one, e.g. a protocol other than 3, which resolvers ignore, or an empty
+    public key.
     '''
     try:
         return DnskeyValue(DnskeyValue.from_rdata_text(rdata.to_text()))
-    except ValueError:
+    except (ValueError, RdataParseError):
         return None
+
+
+def _unusable_reason(rdata):
+    if rdata.protocol != 3:
+        return f'protocol {rdata.protocol}, not 3'
+    return 'an empty public key' if not rdata.key else 'it can\'t be parsed'
 
 
 def _key_tag(rdata):
@@ -587,14 +595,23 @@ class _Zone(object):
                 self.signed.append(server)
             elif evidence == 'unsigned':
                 self.unsigned.append(server)
-        # each signed server's keys, rdata text to the key
+        # each signed server's keys, rdata text to the key, and the served
+        # keys that can't be used, they're left out of what's derived from
+        # the keys but stay in the RRset for checking its signatures
         self.served = {}
+        self.unusable = []
         for server in self.signed:
             served = {}
             for rdata in server['dnskey']:
                 value = _dnskey(rdata)
                 if value is not None:
                     served[value.to_rdata_text()] = value
+                else:
+                    self.unusable.append(
+                        f'{_label(server)}: '
+                        f'{_untrusted(rdata.to_text().strip())} '
+                        f'({_unusable_reason(rdata)})'
+                    )
             self.served[id(server)] = served
         self.has_ds = bool(parent_ds)
         # the parent's DS records of a digest type that can be checked
@@ -1316,6 +1333,21 @@ def _check_dnskey_consistent(zone):
         'nameservers catch up. If it lasts, some nameservers aren\'t getting '
         'the provider\'s updates or another signer serves them, and '
         'resolvers get different answers depending on which one they ask.',
+    )
+
+
+def _check_dnskey_unusable(zone):
+    if not zone.unusable:
+        return None
+    return _check(
+        'dnskey-unusable',
+        'warning',
+        'Some nameservers serve [[dnskey]] that can\'t be used',
+        f'{"; ".join(zone.unusable)}. Resolvers ignore a key like this, the '
+        'other checks leave it out too. It doesn\'t break anything by itself, '
+        'but it\'s a sign of a fault at the signer: if it was meant to be the '
+        'zone\'s key, the zone fails once nothing else signs it. Contact the '
+        'provider.',
     )
 
 
@@ -2106,6 +2138,7 @@ def evaluate(
         _check_chain(zone),
         *_check_signatures(zone, dnssec, now),
         _check_dnskey_consistent(zone),
+        _check_dnskey_unusable(zone),
         _check_dnskey_provider(zone),
     ]
     # the checks against the provider's keys only find problems when the

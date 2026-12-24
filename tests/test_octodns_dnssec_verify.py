@@ -10,6 +10,9 @@ from unittest.mock import patch
 import dns.exception
 import dns.name
 import dns.rcode
+import dns.rdataclass
+import dns.rdatatype
+import dns.rdtypes.ANY.DNSKEY
 import dns.resolver
 from helpers import (
     DNSKEY_RRSIG_KSK,
@@ -1227,6 +1230,58 @@ class TestEvaluateChain(TestCase):
             check = checks['chain']
             self.assertEqual('problem', check['status'])
             self.assertIn(why, check['detail'])
+
+
+class TestEvaluateUnusableKeys(TestCase):
+    def test_empty_public_key(self):
+        # a served DNSKEY with an empty public key field, wire 01 01 03 0d,
+        # dnspython accepts it but it isn't a usable key
+        empty = dns.rdtypes.ANY.DNSKEY.DNSKEY(
+            dns.rdataclass.IN, dns.rdatatype.DNSKEY, 257, 3, 13, b''
+        )
+        self.assertEqual(b'\x01\x01\x03\x0d', empty.to_wire())
+        bad = server()
+        bad['dnskey'].add(empty)
+        with patch('octodns.dnssec_verify._load_dnssec', return_value=None):
+            checks, verdict, _ = run(
+                observed(bad, ns2()), parent_ds=[KSK_DS], keys=keys()
+            )
+        check = checks['dnskey-unusable']
+        self.assertEqual('warning', check['status'])
+        self.assertIn(
+            'ns1.signed.tests. (10.3.0.1): 257 3 13 (an empty public key)',
+            check['detail'],
+        )
+        # the usable keys still count
+        self.assertEqual('ok', checks['chain']['status'])
+        self.assertEqual('ok', checks['dnskey-provider']['status'])
+        self.assertEqual('ok', checks['dnskey-consistent']['status'])
+
+    @needs_cryptography
+    def test_empty_public_key_validated(self):
+        # the RRset with it is still what's validated, the signatures don't
+        # cover the added key, so they fail on that server, without a crash
+        empty = dns.rdtypes.ANY.DNSKEY.DNSKEY(
+            dns.rdataclass.IN, dns.rdatatype.DNSKEY, 257, 3, 13, b''
+        )
+        bad = server()
+        bad['dnskey'].add(empty)
+        checks, verdict, _ = run(observed(bad, ns2()), parent_ds=[KSK_DS])
+        self.assertEqual('problem', checks['dnskey-signature']['status'])
+        self.assertIn('ns1.signed.tests.', checks['dnskey-signature']['detail'])
+        self.assertEqual('warning', checks['dnskey-unusable']['status'])
+
+    def test_other_protocol(self):
+        # a key with a protocol other than 3, resolvers ignore it
+        other = KSK_TEXT.replace('257 3 13', '257 2 13')
+        with patch('octodns.dnssec_verify._load_dnssec', return_value=None):
+            checks, _, _ = run(
+                observed(server(dnskeys=(KSK_TEXT, ZSK_TEXT, other)), ns2()),
+                parent_ds=[KSK_DS],
+            )
+        check = checks['dnskey-unusable']
+        self.assertEqual('warning', check['status'])
+        self.assertIn('(protocol 2, not 3)', check['detail'])
 
 
 class TestEvaluateSignatures(TestCase):
