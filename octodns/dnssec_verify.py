@@ -522,8 +522,11 @@ class _Zone(object):
         signing,
         enabled=None,
         in_progress=None,
+        configured=False,
     ):
         self.zone_name = zone_name
+        # the provider's state comes from octoDNS's config
+        self.configured = configured
         self.observed = observed
         self.keys = keys
         self.parent_ds = parent_ds
@@ -633,11 +636,18 @@ def _check_parent_ds(zone, parent_ds_error, method):
             'is being turned off',
             _stopping(zone),
         )
+    # don't call it signed when nothing serves signatures
+    no_ds = (
+        'The zone is signed but has no [[ds]] at the parent yet'
+        if zone.signed
+        else 'The provider reports it\'s signing the zone, but there\'s no '
+        '[[ds]] at the parent yet'
+    )
     if zone.changing and (zone.signed or zone.signing):
         return _check(
             'parent-ds',
             'info',
-            'The zone is signed but has no [[ds]] at the parent yet',
+            no_ds,
             'Until the parent publishes a DS record for one of the zone\'s '
             f'keys, resolvers treat the zone as [[insecure]]. {_IN_PROGRESS} '
             'Don\'t publish a DS record before then.',
@@ -661,7 +671,7 @@ def _check_parent_ds(zone, parent_ds_error, method):
         return _check(
             'parent-ds',
             'info',
-            'The zone is signed but has no [[ds]] at the parent yet',
+            no_ds,
             'Until the parent publishes a DS record for one of the zone\'s '
             'keys, resolvers treat the zone as [[insecure]]. Next step: once '
             f'there are no problems or warnings here, publish {source} at the '
@@ -1816,6 +1826,15 @@ def _check_config(zone, enabled):
             'Next step: run octodns-sync to turn signing on at the provider, '
             'then run --verify again. Some providers take a while.',
         )
+    if enabled is True and not zone.signed:
+        return _check(
+            'config',
+            'info',
+            'dnssec.enabled is true and the provider reports it\'s signing the '
+            'zone, but no nameserver serves it signed yet',
+            'See the nameservers-signed check, signing may still be starting '
+            'up at the provider.',
+        )
     return _check(
         'config',
         'ok',
@@ -1824,7 +1843,56 @@ def _check_config(zone, enabled):
     )
 
 
+# The skipped checks that leave it unknown whether publishing a DS record
+# would break the zone. A skipped comparison with the provider's keys
+# doesn't, some providers don't expose their keys.
+_BLOCKING_SKIPS = {
+    'parent-ds',
+    'delegation',
+    'nameservers-answer',
+    'chain',
+    'dnskey-signature',
+    'soa-signature',
+}
+
+
+def _ds_blockers(zone, checks):
+    '''
+    The summaries of what stands in the way of publishing a DS record, most
+    severe first.
+    '''
+    blockers = sorted(
+        (
+            check
+            for check in checks
+            if check['status'] in ('problem', 'warning')
+            or (check['status'] == 'skipped' and check['id'] in _BLOCKING_SKIPS)
+        ),
+        key=lambda check: STATUSES.index(check['status']),
+    )
+    blockers = [check['summary'] for check in blockers]
+    if zone.configured and zone.signing is None:
+        blockers.append('the provider\'s signing state isn\'t known')
+    return blockers
+
+
 def _verdict(zone, checks):
+    '''
+    The verdict's status, its summary and whether it says publishing a DS
+    record is safe now, None when there's one at the parent.
+    '''
+    status, summary = _verdict_summary(zone, checks)
+    if zone.has_ds:
+        publish_ds = None
+    else:
+        publish_ds = summary.endswith(_PUBLISH)
+    return status, summary, publish_ds
+
+
+_PUBLISH = 'Next step: publish the DS record at the parent.'
+
+
+def _verdict_summary(zone, checks):
     by_id = {check['id']: check for check in checks}
     if zone.observed['not_delegated']:
         summary = (
@@ -1860,8 +1928,9 @@ def _verdict(zone, checks):
                 )
         return (
             'secure',
-            'Secure: the zone is signed and the [[chain]] from the parent '
-            'checks out, so [[validating]] will accept its answers.',
+            'Secure: the zone is signed and the [[chain]] from the parent to '
+            'its keys checks out on every nameserver that answered, so '
+            '[[validating]] should accept its answers.',
         )
     if zone.signed and zone.stopping:
         return (
@@ -1878,11 +1947,22 @@ def _verdict(zone, checks):
             + ' Don\'t publish a DS record.',
         )
     if zone.signed:
-        next_step = (
-            f'{_IN_PROGRESS} Don\'t publish the DS record before then.'
-            if zone.changing
-            else 'Next step: publish the DS record at the parent.'
-        )
+        blockers = _ds_blockers(zone, checks)
+        if zone.changing:
+            next_step = (
+                f'{_IN_PROGRESS} Don\'t publish the DS record before then.'
+            )
+        elif blockers:
+            return (
+                'pending',
+                'Signed, but not ready for a [[ds]] yet: there\'s none at the '
+                'parent, so resolvers treat the zone as [[insecure]], and '
+                'publishing one now could break it. Fix what\'s listed first, '
+                f'starting with: {blockers[0]}. Don\'t publish the DS record '
+                'yet.',
+            )
+        else:
+            next_step = _PUBLISH
         return (
             'pending',
             'Signed, but not validated yet: there\'s no [[ds]] at the '
@@ -1893,6 +1973,14 @@ def _verdict(zone, checks):
             'insecure',
             'Not signed and no [[ds]] at the parent: the zone is [[insecure]] '
             f'for now. {_IN_PROGRESS}',
+        )
+    if zone.signing is True and not zone.stopping:
+        return (
+            'insecure',
+            'Not signed yet and no [[ds]] at the parent: the zone is '
+            '[[insecure]]. The provider reports it\'s signing the zone, but '
+            'no nameserver serves signatures yet, see the nameservers-signed '
+            'check.',
         )
     if zone.enabled is True:
         return (
@@ -1941,6 +2029,7 @@ def evaluate(
         signing,
         enabled=enabled if configured else None,
         in_progress=in_progress,
+        configured=configured,
     )
     dnssec = _load_dnssec() if zone.signed else None
 
@@ -1969,13 +2058,17 @@ def evaluate(
     if configured:
         checks.append(_check_config(zone, enabled))
     checks = [check for check in checks if check is not None]
-    status, summary = _verdict(zone, checks)
+    status, summary, publish_ds = _verdict(zone, checks)
 
     # non-ok checks first, most severe first, then the ones that passed,
     # with each term explained the first time it shows, verdict first
     checks.sort(key=lambda check: STATUSES.index(check['status']))
     seen = set()
-    verdict = {'status': status, 'summary': _gloss(summary, seen)}
+    verdict = {
+        'status': status,
+        'summary': _gloss(summary, seen),
+        'publish_ds': publish_ds,
+    }
     for check in checks:
         check['summary'] = _gloss(check['summary'], seen)
         check['detail'] = _gloss(check['detail'], seen)

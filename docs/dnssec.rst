@@ -746,9 +746,10 @@ Here's the start of the report for a zone whose chain of trust checks out:
    Zone signed.tests.
      Verdict: Secure: the zone is signed and the chain of trust (the DS record at
          the parent vouches for one of the zone's keys, and that key signs the
-         zone's other keys) from the parent checks out, so validating resolvers
-         (DNS resolvers that check DNSSEC, used by a large share of internet users)
-         will accept its answers.
+         zone's other keys) from the parent to its keys checks out on every
+         nameserver that answered, so validating resolvers (DNS resolvers that
+         check DNSSEC, used by a large share of internet users) should accept its
+         answers.
      Checks: 14 passed
        Passed:
          The parent has 1 DS record (the record in the parent zone that tells
@@ -899,21 +900,37 @@ zone's checks it's explained in brackets.
 
 Verdicts
   ``Secure``
-    The zone is signed and the chain of trust from the parent checks out,
-    validating resolvers accept its answers. There may still be warnings.
+    The zone is signed and the chain of trust from the parent to its keys
+    checks out on every nameserver that answered, so validating resolvers
+    should accept its answers. There may still be warnings. See What
+    ``--verify`` doesn't check below.
 
   ``Signed, but not validated yet``
     The nameservers serve the zone signed but there's no DS record at the
     parent, so resolvers treat it as insecure. The next step is publishing
-    the DS, see `Enabling DNSSEC on a zone`_. While the provider reports a
-    DNSSEC change in progress, it says to run ``--verify`` again once it's
-    done instead, don't publish the DS before then.
+    the DS, see `Enabling DNSSEC on a zone`_. It only says so when nothing
+    stands in the way: no check is a ``problem`` or ``warning``, the
+    nameservers all answered, the signatures were checked, and, from
+    octoDNS's config, the provider's signing state is known. A skipped
+    comparison with the provider's keys doesn't stand in the way. While the
+    provider reports a DNSSEC change in progress, it says to run
+    ``--verify`` again once it's done instead, don't publish the DS before
+    then.
+
+  ``Signed, but not ready for a DS record yet``
+    The zone is served signed with no DS at the parent, but something listed
+    in the checks means publishing a DS now could break it, the verdict
+    names the first. Fix that and run ``--verify`` again, don't publish the
+    DS yet. ``--output-format records`` holds the DS records back then.
+    Its JSON status is ``pending``.
 
   ``Not signed and no DS record at the parent``
     The zone is insecure, as every unsigned zone is. That's fine if you don't
     want DNSSEC. With ``dnssec.enabled: true`` it reads ``Not signed yet``
-    and points at the ``config`` check, and while the provider is applying a
-    change it says to run ``--verify`` again once it's done.
+    and points at the ``config`` check, or at ``nameservers-signed`` when the
+    provider reports it's signing but no nameserver serves signatures yet,
+    and while the provider is applying a change it says to run ``--verify``
+    again once it's done.
 
   ``Signed but no DS record at the parent``
     With ``dnssec.enabled: false``: the zone is insecure and on its way to
@@ -1098,13 +1115,24 @@ The checks, by their ``id`` in the JSON output:
   it's ``false`` and the parent still has a DS, remove the DS first. ``info``
   when it's ``true`` but the zone isn't signed yet, sync next, or, while the
   provider reports a DNSSEC change in progress, run ``--verify`` again once
-  it's done. ``info`` when it's ``false`` and the zone is still signed with
-  no DS at the parent, the expected step on the way to unsigned.
+  it's done. ``info`` when it's ``true`` and the provider reports it's
+  signing but no nameserver serves the zone signed, see
+  ``nameservers-signed``. ``info`` when it's ``false`` and the zone is still
+  signed with no DS at the parent, the expected step on the way to unsigned.
 
 While a provider reports a DNSSEC change in progress, ``in_progress`` in its
 state, the checks don't advise syncing or publishing a DS record, and
 mismatches the change explains are ``info``. Problems with a DS at the
 parent, such as a broken chain or bad signatures, stay problems.
+
+What ``--verify`` doesn't check
+  ``--verify`` checks the delegation, each nameserver that answers, the
+  zone's keys, and the signatures over its DNSKEY and SOA records. It
+  doesn't check how the zone proves a name doesn't exist (NSEC or NSEC3
+  records), the signatures on its other records, whether the parent zone is
+  signed itself or the signature on the parent's DS records, or nameservers
+  it couldn't reach from where it ran. A ``Secure`` verdict means what it
+  checked is right, which covers the usual mistakes.
 
 How the checks are made
   The delegation and the nameservers' addresses are found as
@@ -1140,8 +1168,10 @@ With ``--output-format json`` each zone has ``checks``, a list of objects with
 ``id``, ``status``, ``summary`` and ``detail``, which is ``null`` for most
 checks that passed, and ``verdict``, an object with ``status``, one of
 ``secure``, ``pending``, ``insecure``, ``broken``, ``unverified`` or
-``undelegated``, and
-``summary``. Both are ``null`` without ``--verify``. With ``--output-format
+``undelegated``, ``summary``, and ``publish_ds``: ``true`` when the verdict
+says to publish a DS record now, ``false`` when there's none at the parent
+and it says not to, ``null`` when there's one already. Both are ``null``
+without ``--verify``. With ``--output-format
 records`` the verdict and the summaries of any problems and warnings are
 comments at the top of the zone's block:
 

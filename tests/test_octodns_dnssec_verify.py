@@ -254,9 +254,10 @@ class TestEvaluateSecure(TestCase):
         self.assertEqual(
             'Secure: the zone is signed and the chain of trust (the DS record '
             'at the parent vouches for one of the zone\'s keys, and that key '
-            'signs the zone\'s other keys) from the parent checks out, so '
-            'validating resolvers (DNS resolvers that check DNSSEC, used by a '
-            'large share of internet users) will accept its answers.',
+            'signs the zone\'s other keys) from the parent to its keys checks '
+            'out on every nameserver that answered, so validating resolvers '
+            '(DNS resolvers that check DNSSEC, used by a large share of '
+            'internet users) should accept its answers.',
             verdict['summary'],
         )
         # the first check to use a term explains it
@@ -1558,15 +1559,39 @@ class TestEvaluateConfig(TestCase):
             check = checks['config']
             self.assertEqual('info', check['status'])
             self.assertIn('run octodns-sync', check['detail'])
-        # the provider says it is, the nameservers-signed warning covers it
-        checks, _, _ = run(
+        # the provider says it is but nothing's served signed, the config,
+        # parent-ds and the verdict agree with the nameservers-signed warning
+        checks, verdict, _ = run(
             unsigned_zone,
             parent_ds=[],
             configured=True,
             enabled=True,
             signing=True,
         )
-        self.assertEqual('ok', checks['config']['status'])
+        check = checks['config']
+        self.assertEqual('info', check['status'])
+        self.assertEqual(
+            'dnssec.enabled is true and the provider reports it\'s signing the '
+            'zone, but no nameserver serves it signed yet',
+            check['summary'],
+        )
+        self.assertIn('nameservers-signed', check['detail'])
+        self.assertEqual('warning', checks['nameservers-signed']['status'])
+        self.assertTrue(
+            checks['parent-ds']['summary'].startswith(
+                'The provider reports it\'s signing the zone, but there\'s no '
+                'DS record'
+            )
+        )
+        self.assertEqual('insecure', verdict['status'])
+        self.assertTrue(
+            verdict['summary'].endswith(
+                'The provider reports it\'s signing the zone, but no '
+                'nameserver serves signatures yet, see the nameservers-signed '
+                'check.'
+            )
+        )
+        self.assertFalse(verdict['publish_ds'])
 
         # nothing answered, nothing to compare with
         checks, _, _ = run(
@@ -2190,6 +2215,7 @@ class TestEvaluateInProgress(TestCase):
         )
         self.assertEqual('warning', checks['nameservers-signed']['status'])
 
+    @needs_cryptography
     def test_enabling_served_without_keys(self):
         # served signed, the provider hasn't got to reporting its keys
         checks, verdict, _ = self.configured(
@@ -2216,7 +2242,9 @@ class TestEvaluateInProgress(TestCase):
 
         # not signing, nor in progress, no keys yet: octodns-dnssec shows the
         # DS once there are keys
-        checks, verdict, _ = self.configured(keys=[], enabled=True)
+        checks, verdict, _ = self.configured(
+            keys=[], enabled=True, signing=False
+        )
         self.assertIn(
             'publish the DS records that octodns-dnssec --output-format '
             'records shows once the provider reports its keys, at the parent',
@@ -2364,3 +2392,118 @@ class TestEvaluateInProgress(TestCase):
         )
         self.assertEqual('info', checks['parent-ds']['status'])
         self.assertEqual('pending', verdict['status'])
+
+
+class TestEvaluatePublishReady(TestCase):
+    NOT_READY = (
+        'Signed, but not ready for a DS record (the record in the parent zone '
+        'that tells validating resolvers which of the zone\'s keys to trust) '
+        'yet: there\'s none at the parent, so resolvers treat the zone as '
+        'insecure (resolvers accept its answers without checking signatures), '
+        'and publishing one now could break it. Fix what\'s listed first, '
+        'starting with: '
+    )
+
+    def verify(self, obs=None, **kwargs):
+        kwargs.setdefault('keys', keys())
+        kwargs.setdefault('signing', True)
+        kwargs.setdefault('configured', True)
+        kwargs.setdefault('enabled', True)
+        return run(obs, parent_ds=[], **kwargs)
+
+    def assertNotReady(self, verdict, first):
+        self.assertEqual('pending', verdict['status'])
+        self.assertEqual(
+            f'{self.NOT_READY}{first}. Don\'t publish the DS record yet.',
+            verdict['summary'],
+        )
+        self.assertIs(False, verdict['publish_ds'])
+
+    @needs_cryptography
+    def test_ready(self):
+        # nothing stands in the way
+        checks, verdict, _ = self.verify()
+        self.assertEqual('pending', verdict['status'])
+        self.assertTrue(
+            verdict['summary'].endswith(
+                'Next step: publish the DS record at the parent.'
+            )
+        )
+        self.assertIs(True, verdict['publish_ds'])
+        # a provider that doesn't expose its keys doesn't stand in the way
+        checks, verdict, _ = self.verify(keys=[])
+        self.assertEqual('skipped', checks['dnskey-provider']['status'])
+        self.assertIs(True, verdict['publish_ds'])
+        # nor do addresses that can't be reached from here
+        checks, verdict, _ = self.verify(
+            observed(
+                server(),
+                server(address='fd00::3:1', status='unreachable', error='x'),
+                ns2(),
+            )
+        )
+        self.assertEqual('info', checks['nameservers-answer']['status'])
+        self.assertIs(True, verdict['publish_ds'])
+
+    def test_not_ready(self):
+        # a nameserver serves it unsigned
+        _, verdict, _ = self.verify(
+            observed(server(), unsigned(name=NS[1], address='10.3.0.2'))
+        )
+        self.assertNotReady(verdict, 'Some nameservers serve the zone unsigned')
+
+        # its signatures have expired
+        _, verdict, _ = self.verify(now=EXPIRATION + 1)
+        self.assertNotReady(
+            verdict,
+            'Some of the zone\'s signatures (RRSIG records, which let '
+            'resolvers check that an answer came from the key holder '
+            'unchanged) are expired or not valid yet',
+        )
+
+        # a nameserver doesn't answer properly
+        _, verdict, _ = self.verify(
+            observed(server(), ns2(status='lame', error='REFUSED'))
+        )
+        self.assertNotReady(
+            verdict,
+            'Some of the zone\'s nameservers didn\'t answer for it properly',
+        )
+
+        # the signatures weren't checked
+        with patch('octodns.dnssec_verify._load_dnssec', return_value=None):
+            _, verdict, _ = self.verify()
+        self.assertNotReady(
+            verdict,
+            'The signatures (RRSIG records, which let resolvers check that an '
+            'answer came from the key holder unchanged) weren\'t checked, the '
+            'optional cryptography package isn\'t installed',
+        )
+
+    @needs_cryptography
+    def test_not_ready_signatures(self):
+        # a bad SOA signature
+        _, verdict, _ = self.verify(
+            observed(server(soa_rrsigs=(SOA_RRSIG_BAD,)))
+        )
+        self.assertNotReady(
+            verdict,
+            'The SOA record isn\'t validly signed by one of the zone\'s keys',
+        )
+        # the provider's state isn't known
+        _, verdict, _ = self.verify(signing=None)
+        self.assertNotReady(
+            verdict, 'the provider\'s signing state isn\'t known'
+        )
+        # directly, without octoDNS's config, there's no state to know
+        _, verdict, _ = run(parent_ds=[])
+        self.assertIs(True, verdict['publish_ds'])
+
+    def test_publish_ds(self):
+        # only said when there's no DS at the parent
+        with patch('octodns.dnssec_verify._load_dnssec', return_value=None):
+            _, verdict, _ = run(parent_ds=[KSK_DS])
+        self.assertIsNone(verdict['publish_ds'])
+        # not signed, nothing to publish
+        _, verdict, _ = run(unsigned_observed(), parent_ds=[])
+        self.assertIs(False, verdict['publish_ds'])

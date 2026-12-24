@@ -1216,9 +1216,10 @@ VERIFY_NS = ('ns1.signed.tests.', 'ns2.signed.tests.')
 VERIFY_SECURE = '''Zone signed.tests.
   Verdict: Secure: the zone is signed and the chain of trust (the DS record at
       the parent vouches for one of the zone's keys, and that key signs the
-      zone's other keys) from the parent checks out, so validating resolvers
-      (DNS resolvers that check DNSSEC, used by a large share of internet users)
-      will accept its answers.
+      zone's other keys) from the parent to its keys checks out on every
+      nameserver that answered, so validating resolvers (DNS resolvers that
+      check DNSSEC, used by a large share of internet users) should accept its
+      answers.
   Checks: 14 passed
     Passed:
       The parent has 1 DS record (the record in the parent zone that tells
@@ -1526,6 +1527,32 @@ class TestCmdDnssecVerify(TestCase):
         self.assertEqual(
             safe_load(to_records(details, True)), safe_load(records)
         )
+
+    @needs_cryptography
+    def test_to_records_not_ready(self):
+        # signed without a DS yet, but a nameserver serves it unsigned, the
+        # DS is held back
+        details = self._details([], unsigned_ns2=True)
+        verdict = details['signed.tests.']['verdict']
+        self.assertEqual('pending', verdict['status'])
+        self.assertIs(False, verdict['publish_ds'])
+        records = to_records(details, True, True)
+        self.assertIn(
+            '# Verdict: Signed, but not ready for a DS record', records
+        )
+        self.assertIn('# Nothing to publish.\n', records)
+        self.assertIn(
+            f'# not included: {VERIFY_DS.to_rdata_text()} --verify says not to '
+            'publish a DS record yet, see the verdict above\n',
+            records,
+        )
+        self.assertEqual({}, safe_load(records) or {})
+        # without --verify it's there as before
+        self.assertIn('signed', safe_load(to_records(details, True)) or {})
+        # and once ready it's there with --verify too
+        details = self._details([])
+        self.assertIs(True, details['signed.tests.']['verdict']['publish_ds'])
+        self.assertIn('signed', safe_load(to_records(details, True, True)))
 
     def test_undelegated_nxdomain(self):
         # the parent says the name doesn't exist, the authoritative DS lookup

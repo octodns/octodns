@@ -354,6 +354,15 @@ def _zone_records(zone_name, zone, check_parent, verify=False):
         for key in target['keys']:
             for ds in key['ds']:
                 blocker = publish_blocker(target['state'], key, ds)
+                if (
+                    not blocker
+                    and verify
+                    and zone['verdict']['publish_ds'] is False
+                ):
+                    blocker = (
+                        '--verify says not to publish a DS record yet, see '
+                        'the verdict above'
+                    )
                 if blocker:
                     # a DS record isn't split over lines
                     held.append(
