@@ -1,0 +1,28 @@
+---
+providers:
+  in:
+    class: octodns.provider.yaml.YamlProvider
+    directory: tests/config/alias-processors
+  dump:
+    class: octodns.provider.yaml.YamlProvider
+    directory: env/YAML_TMP_DIR
+    supports_root_ns: False
+processors:
+  ownership:
+    class: octodns.processor.ownership.OwnershipProcessor
+zones:
+  alias.tests.:
+    alias: src.tests.
+  other.tests.:
+    sources:
+      - in
+    targets:
+      - dump
+  # the aliased zone is the last one planned
+  src.tests.:
+    processors:
+      - ownership
+    sources:
+      - in
+    targets:
+      - dump

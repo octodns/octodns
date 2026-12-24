@@ -707,6 +707,7 @@ class Manager(object):
         targets,
         desired=None,
         lenient=False,
+        snapshot=False,
     ):
         zone = self.get_zone(zone_name)
         self.log.debug(
@@ -717,7 +718,8 @@ class Manager(object):
 
         if desired:
             # This is an alias zone, rather than populate it we'll copy the
-            # records over from `desired`.
+            # records over from `desired`, the source zone's records as
+            # populated, before its processors ran.
             for _, records in desired._records.items():
                 for record in records:
                     zone.add_record(record.copy(zone=zone), lenient=lenient)
@@ -737,6 +739,14 @@ class Manager(object):
                         source.__class__.__name__,
                     )
                     source.populate(zone)
+
+        populated = None
+        if snapshot:
+            # this zone has aliases, which need its records from before any
+            # processors run. An unhydrated copy reads through to `zone` and
+            # would see the processors' changes, so hydrate it now
+            populated = zone.copy()
+            populated.hydrate()
 
         for processor in processors:
             try:
@@ -824,8 +834,9 @@ class Manager(object):
             if plan:
                 plans.append((target, plan))
 
-        # Return the zone as it's the desired state
-        return plans, zone
+        # Return the zone as it's the desired state, or the pre-processor
+        # snapshot when one was requested for use by alias zones
+        return plans, zone if populated is None else populated
 
     def _get_sources(self, decoded_zone_name, config, eligible_sources):
         try:
@@ -1013,6 +1024,12 @@ class Manager(object):
         delayed_arpa = []
         futures = []
 
+        # the zones that are aliased by a zone in this run, unknown zones have a
+        # config of None and are rejected below
+        alias_sources = {
+            c['alias'] for c in zones.values() if c and 'alias' in c
+        }
+
         for zone_name, config in zones.items():
             if config is None:
                 raise ManagerException(
@@ -1094,6 +1111,7 @@ class Manager(object):
                 'sources': sources,
                 'targets': targets,
                 'lenient': lenient,
+                'snapshot': zone_name in alias_sources,
             }
 
             if self.auto_arpa and zone_name.endswith('arpa.'):
@@ -1104,7 +1122,8 @@ class Manager(object):
                 )
 
         # Wait on all results and unpack/flatten the plans and store the
-        # desired states in case we need them below
+        # desired states, pre-processor snapshots for aliased zones, in case we
+        # need them below
         plans = []
         desired = {}
         for future in futures:
