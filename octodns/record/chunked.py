@@ -139,6 +139,19 @@ class _ChunkedValuesMixin(ValuesMixin):
             values.append(self.chunked_value(v))
         return values
 
+    def _data(self):
+        ret = super()._data()
+        # ValuesMixin leaves out empty values, but unlike most other types an
+        # empty string is valid here
+        if not all(self.values):
+            ret.pop('value', None)
+            ret.pop('values', None)
+            if len(self.values) == 1:
+                ret['value'] = self.values[0]
+            else:
+                ret['values'] = list(self.values)
+        return ret
+
     @property
     def rr_values(self):
         '''Return presentation-form values for the deprecated ``rrs`` API.'''
