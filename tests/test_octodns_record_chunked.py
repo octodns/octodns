@@ -126,6 +126,17 @@ class TestRecordChunked(TestCase):
             self.assertEqual(expected, record.copy().values)
             self.assertEqual(expected, record.copy(values=record.values).values)
 
+    def test_chunked_value_template_unprocessed(self):
+        # not from process, so its quotes haven't been removed yet
+        got = TxtValue('"{a}" "{b}"').template({'a': 'foo', 'b': 'bar'})
+        self.assertEqual('foobar', got)
+
+    def test_chunked_value_process_other_str_subclass(self):
+        class Other(str):
+            _processed = True
+
+        self.assertEqual(['foo'], _ChunkedValue.process([Other('"foo"')]))
+
     def test_escape_chunk_quotes(self):
         for value, expected in (
             ('', ''),

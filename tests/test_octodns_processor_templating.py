@@ -67,6 +67,7 @@ class TemplatingTest(TestCase):
     def test_txt_quotes(self):
         templ = Templating('test', context={'chunks': '"abc" "def"'})
 
+        quotes = '"' * 1100
         for value, expected in (
             # literal quotes in the template are kept
             ('""{record_name}""', '"txt"'),
@@ -76,6 +77,11 @@ class TemplatingTest(TestCase):
             # both
             ('""{chunks}""', '"abcdef"'),
             ('""p={chunks}""', '"p="abcdef""'),
+            # literal chunk separators in the template are kept
+            ('""{record_name}"" " "tail""', '"txt" "tail"'),
+            ('""{chunks}"" " "tail""', '""abcdef"" "tail"'),
+            # any number of literal quotes
+            ('"' * 1101 + '{record_name}' + '"' * 1101, f'{quotes}txt{quotes}'),
         ):
             zone = Zone('unit.tests.', [])
             zone.add_record(

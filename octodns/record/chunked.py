@@ -259,7 +259,7 @@ class _ChunkedValue(str):
         ret = []
         for v in values:
             # any quotes left in an already processed value are part of it
-            if not getattr(v, '_processed', False):
+            if not (isinstance(v, _ChunkedValue) and v._processed):
                 # only strip quotes that wrap the whole value
                 if _is_quoted(v):
                     v = v[1:-1]
@@ -299,10 +299,16 @@ class _ChunkedValue(str):
     def template(self, params):
         if '{' not in self:
             return self
-        if self._processed and _is_quoted(self):
-            # these quotes are literal, keep them and template what's inside
-            inner = self.process([escape_chunk_quotes(self[1:-1])])[0]
-            value = f'"{inner.template(params)}"'
-            return self.process([escape_chunk_quotes(value)])[0]
-        # params may have added quoted chunks
-        return self.process([self.format(**params)])[0]
+        if not self._processed:
+            return self.process([self.format(**params)])[0]
+        # Quotes in the template are literal, but params may add quoted chunks.
+        # Mask the literal ones so that processing only sees the latter.
+        mask = '\0'
+        value = self.replace('"', mask).format(**params)
+        wrapping = ''
+        while len(value) >= 2 and value[0] == value[-1] == mask:
+            value = value[1:-1]
+            wrapping += '"'
+        value = self.process([value])[0].replace(mask, '"')
+        value = f'{wrapping}{value}{wrapping}'
+        return self.process([escape_chunk_quotes(value)])[0]
