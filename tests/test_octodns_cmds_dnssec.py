@@ -10,6 +10,7 @@ from os.path import dirname, join
 from unittest import TestCase
 from unittest.mock import patch
 
+import dns.rcode
 import dns.resolver
 from dns.rdata import from_text as Rdata_from_text
 from helpers import (
@@ -1525,6 +1526,65 @@ class TestCmdDnssecVerify(TestCase):
         self.assertEqual(
             safe_load(to_records(details, True)), safe_load(records)
         )
+
+    def test_undelegated_nxdomain(self):
+        # the parent says the name doesn't exist, the authoritative DS lookup
+        # fails on that, the resolver one finds no DS, the verdict's the
+        # same and neither is an error
+        rcode = {'aa': True, 'rcode': dns.rcode.NXDOMAIN}
+        replies = {
+            (VERIFY_TLD, 'signed.tests.', 'NS'): rcode,
+            (VERIFY_TLD, 'signed.tests.', 'DS'): rcode,
+        }
+        for rdtype in ('NS', 'DS'):
+            replies[('10.0.0.1', 'signed.tests.', rdtype)] = dns_referral(
+                'tests.', ['ns.tests.'], {'ns.tests.': [VERIFY_TLD]}
+            )
+        resolve = fake_resolve(
+            {
+                ('tests.', 'NS'): ['ns.tests.'],
+                ('ns.tests.', 'A'): [VERIFY_TLD],
+                ('signed.tests.', 'DS'): dns.resolver.NXDOMAIN(),
+            }
+        )
+        original = Manager._config_dnssec
+        for method in ('authoritative', 'resolver'):
+
+            def config_dnssec(self, manager_config):
+                strict, _ = original(self, manager_config)
+                return strict, method
+
+            out = StringIO()
+            with (
+                patch(
+                    'sys.argv',
+                    [
+                        'octodns-dnssec',
+                        '--config-file',
+                        CONFIG,
+                        '--verify',
+                        'signed.tests.',
+                    ],
+                ),
+                patch('octodns.cmds.dnssec.stdout', out),
+                patch('dns.resolver.resolve', side_effect=resolve),
+                patch(
+                    'octodns.dnssec.ROOT_SERVERS',
+                    (('a.root.', '10.0.0.1', None),),
+                ),
+                patch.object(Manager, '_config_dnssec', config_dnssec),
+                FakeAuthoritativeServers(replies).patch(),
+            ):
+                code = 0
+                try:
+                    main()
+                except SystemExit as e:
+                    code = e.code
+            out = out.getvalue()
+            self.assertEqual(0, code, method)
+            self.assertIn('  Verdict: Not delegated: ', out)
+            # the lookup failed on the NXDOMAIN, which the verdict explains
+            self.assertIn('  Parent DS lookup failed: ', out)
 
     def test_undelegated(self):
         # a DS at the parent but no delegation, the sample in docs/dnssec.rst

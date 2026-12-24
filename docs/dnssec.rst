@@ -1155,8 +1155,11 @@ Exit status
 ``octodns-dnssec`` exits with ``0`` when it prints the report. With
 ``--check-parent`` or ``--verify``, it prints the report and then exits with
 ``1`` if any zone's parent DS lookup failed, including one with a DS it can't
-parse. With ``--verify``, it also exits with ``1`` if any zone has a check
-with a ``problem``, warnings don't change the exit status. With or without
+parse. Under ``--verify`` a zone whose verdict is ``Not delegated`` is the
+exception: a parent that says the name doesn't exist fails the DS lookup, and
+the verdict already explains it. With ``--verify``, it also exits with ``1``
+if any zone has a check with a ``problem``, warnings don't change the exit
+status. With or without
 either, it prints the report and then exits with ``1`` if getting any
 target's state or keys failed. A config error stops the command with a
 non-zero status. Without ``--verify``, DS records that don't match, or aren't

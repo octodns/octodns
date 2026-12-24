@@ -13,12 +13,19 @@ import dns.exception
 import dns.flags
 import dns.message
 import dns.name
+import dns.query
 import dns.rcode
 import dns.rdataclass
 import dns.rdatatype
 import dns.resolver
 
-from .dnssec import EDNS_PAYLOAD, METHODS, NotDelegatedError, _IterativeLookup
+from .dnssec import (
+    EDNS_PAYLOAD,
+    METHODS,
+    QUERY_TIMEOUT,
+    NotDelegatedError,
+    _IterativeLookup,
+)
 from .dnssec import parent_ds as parent_ds_lookup
 from .idna import idna_decode
 from .record.dnskey import DnskeyValue, parse_ds
@@ -229,12 +236,24 @@ def _resolver_parent_servers(name):
     return parent, addresses
 
 
-def _ask(lookup, name, rdtype, address):
+def _ask(name, rdtype, address):
     query = dns.message.make_query(
         name, rdtype, use_edns=0, payload=EDNS_PAYLOAD, want_dnssec=True
     )
     query.flags &= ~dns.flags.RD
-    response = lookup._send(query, address)
+    try:
+        response = dns.query.udp(
+            query, address, timeout=QUERY_TIMEOUT, raise_on_truncation=True
+        )
+    except dns.message.Truncated:
+        try:
+            response = dns.query.tcp(query, address, timeout=QUERY_TIMEOUT)
+        except OSError as e:
+            # it answered over UDP, so it's reachable, it's failing
+            raise dns.exception.DNSException(
+                f'its UDP answer was truncated and retrying over TCP failed: '
+                f'{e}'
+            )
     rrset = response.get_rrset(response.answer, name, dns.rdataclass.IN, rdtype)
     rrsig = response.get_rrset(
         response.answer,
@@ -264,7 +283,6 @@ def _probe(decoded_zone_name, name, ns_name, address, in_parent):
         'dnskey_rrsig': None,
         'ns': None,
     }
-    lookup = _IterativeLookup(decoded_zone_name, context='verify')
     rdtypes = (
         (dns.rdatatype.SOA, 'soa'),
         (dns.rdatatype.DNSKEY, 'dnskey'),
@@ -273,7 +291,7 @@ def _probe(decoded_zone_name, name, ns_name, address, in_parent):
     for rdtype, field in rdtypes:
         type_text = dns.rdatatype.to_text(rdtype)
         try:
-            response, rrset, rrsig = _ask(lookup, name, rdtype, address)
+            response, rrset, rrsig = _ask(name, rdtype, address)
         except OSError as e:
             server['status'] = 'unreachable'
             server['error'] = f'can\'t be reached from here: {e}'

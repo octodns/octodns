@@ -29,6 +29,7 @@ from helpers import (
 from octodns.dnssec_verify import (
     _gloss,
     _load_dnssec,
+    _probe,
     _resolver_parent_servers,
     evaluate,
     observe,
@@ -1457,6 +1458,32 @@ class TestObserve(TestCase):
             with self.assertLogs('DnssecVerify', level='INFO') as logs:
                 obs = observe(ZONE, method)
         return obs, servers, resolve_mock, logs.output
+
+    def test_truncated_then_tcp_fails(self):
+        # it answered over UDP, so it's reachable, a failing TCP retry makes
+        # it a failing server, not one that can't be reached from here
+        servers = FakeAuthoritativeServers(
+            signed_server(
+                NS1,
+                tc=True,
+                tcp_error=ConnectionRefusedError(111, 'Connection refused'),
+            )
+        )
+        with servers.patch():
+            with self.assertLogs('DnssecVerify', level='INFO'):
+                server = _probe(
+                    ZONE,
+                    dns.name.from_text(ZONE),
+                    dns.name.from_text(NS[0]),
+                    NS1,
+                    True,
+                )
+        self.assertEqual('no-answer', server['status'])
+        self.assertEqual(
+            'SOA query: its UDP answer was truncated and retrying over TCP '
+            'failed: [Errno 111] Connection refused',
+            server['error'],
+        )
 
     @needs_cryptography
     def test_authoritative(self):

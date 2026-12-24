@@ -144,8 +144,9 @@ class FakeAuthoritativeServers(object):
     ``replies`` maps ``(address, qname, rdtype)`` to the reply: an exception
     to raise, or a dict of the response's parts, any of ``rcode`` (default
     NOERROR), ``aa`` (default False), ``tc`` (default False, True only
-    truncates the UDP response, TCP gets it all), ``answer``, ``authority``
-    and ``additional``, lists of rrsets. A query without a reply times out.
+    truncates the UDP response, TCP gets it all), ``tcp_error`` (an
+    exception the TCP retry raises), ``answer``, ``authority`` and
+    ``additional``, lists of rrsets. A query without a reply times out.
     Each query is recorded in ``asked`` as ``(protocol, address, qname,
     rdtype)`` and the messages themselves in ``queries``.
     '''
@@ -171,6 +172,8 @@ class FakeAuthoritativeServers(object):
             raise reply
         if protocol == 'udp' and reply.get('tc'):
             raise dns.message.Truncated()
+        if protocol == 'tcp' and reply.get('tcp_error'):
+            raise reply['tcp_error']
         response = dns.message.make_response(query)
         response.set_rcode(reply.get('rcode', dns.rcode.NOERROR))
         if reply.get('aa'):

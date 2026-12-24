@@ -547,8 +547,13 @@ def main():
     else:
         stdout.write(to_text(details, check_parent, args.verify))
 
+    # a zone the parent says isn't delegated has no DS lookup to fail, with
+    # authoritative lookups its DS lookup fails on the NXDOMAIN, the verdict
+    # already says what that means
     if check_parent and any(
-        zone['parent_ds_error'] for zone in details.values()
+        zone['parent_ds_error']
+        and not (zone['verdict'] and zone['verdict']['status'] == 'undelegated')
+        for zone in details.values()
     ):
         exit(1)
     if args.verify and any(
