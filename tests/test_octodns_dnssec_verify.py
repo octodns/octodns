@@ -5001,3 +5001,14 @@ class TestEvaluateNarrowAdvice(TestCase):
             enabled=False,
         )
         self.assertIn('Remove it at the parent', checks['config']['detail'])
+
+    def test_no_change_while_bogus(self):
+        # the SOA's signature has expired, so the zone's bogus whatever the
+        # DS records: removing the stale one changes nothing, it isn't given
+        a, b, z = self.a, self.b, self.z
+        checks, verdict, listed = run(
+            self.both((a, z), (a,), (z,), expired=(z,)),
+            parent_ds=[ds_for(a), ds_for(b)],
+        )
+        self.assertEqual('broken', verdict['status'])
+        self.assertEqual([], _changes_advised(listed))
