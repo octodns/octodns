@@ -981,6 +981,12 @@ class Manager(object):
             checksum,
         )
 
+        if checksum and not self.enable_checksum:
+            # without a computed checksum there's nothing to compare against
+            raise ManagerException(
+                'checksum provided, but manager.enable_checksum is not enabled'
+            )
+
         zones = self.config['zones']
 
         zones = self._preprocess_zones(zones, eligible_sources)

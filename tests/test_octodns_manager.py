@@ -851,6 +851,23 @@ class TestManager(TestCase):
             tc = manager.sync(checksum=checksum)
             self.assertEqual(28, tc)
 
+    def test_checksum_not_enabled(self):
+        with TemporaryDirectory() as tmpdir:
+            environ['YAML_TMP_DIR'] = tmpdir.dirname
+            environ['YAML_TMP_DIR2'] = tmpdir.dirname
+            manager = Manager(get_config_filename('simple.yaml'))
+
+            # a checksum can't be verified when it's not enabled, nothing is
+            # applied with or without dry_run
+            for dry_run in (True, False):
+                with self.assertRaises(ManagerException) as ctx:
+                    manager.sync(dry_run=dry_run, checksum='xyz')
+                self.assertEqual(
+                    'checksum provided, but manager.enable_checksum is not enabled',
+                    str(ctx.exception),
+                )
+            self.assertFalse(isfile(join(tmpdir.dirname, 'unit.tests.yaml')))
+
     def test_checksum_covers_zone_and_target(self):
         with TemporaryDirectory() as tmpdir:
             # two zones with identical content, each with two targets
