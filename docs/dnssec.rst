@@ -903,7 +903,9 @@ Verdicts
     The zone is signed and the chain of trust from the parent to its keys
     checks out on every nameserver that answered, so validating resolvers
     should accept its answers. There may still be warnings. See What
-    ``--verify`` doesn't check below.
+    ``--verify`` doesn't check below. When the zone relies on a SHA-1
+    signing algorithm it reads ``Secure for resolvers that still accept
+    SHA-1 signing algorithms``, see ``signature-algorithm``.
 
   ``Signed, but not validated yet``
     The nameservers serve the zone signed but there's no DS record at the
@@ -1069,6 +1071,18 @@ The checks, by their ``id`` in the JSON output:
   while in the last quarter of its validity period is a ``warning``, re-signing
   may have stopped. Signers that sign answers as they're asked for use
   periods of a couple of days, so this doesn't flag them.
+
+``signature-algorithm``
+  Only made when the chain on some nameserver depends on signatures using
+  RSASHA1 (algorithm 5) or RSASHA1-NSEC3-SHA1 (7). RFC 9905 deprecates these
+  SHA-1 signing algorithms and tells resolver operators to treat them as
+  unsupported. Many resolvers still validate them, some already treat such
+  zones as insecure, so it's a ``warning`` and the verdict reads ``Secure
+  for resolvers that still accept SHA-1 signing algorithms``. Move the zone
+  to algorithm 13, or 8, at the provider. Older algorithms dnspython
+  refuses or can't check, such as RSAMD5 (1), DSA (3, 6) and GOST (12),
+  leave the signature checks ``skipped`` and the zone ``Couldn't be
+  verified``.
 
 ``dnskey-consistent``
   Whether every signed nameserver serves the same keys. ``warning`` when they

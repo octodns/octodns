@@ -1364,6 +1364,50 @@ class TestEvaluateAnchors(TestCase):
         self.assertEqual('broken', verdict['status'])
 
 
+@needs_cryptography
+class TestEvaluateAlgorithms(TestCase):
+    def test_sha1_algorithms(self):
+        # RSASHA1 and RSASHA1-NSEC3-SHA1 still validate for many resolvers,
+        # but they're deprecated and some treat such zones as insecure, it's
+        # no clean pass
+        for algorithm, name in ((5, 'RSASHA1'), (7, 'RSASHA1-NSEC3-SHA1')):
+            ksk = make_key(algorithm)
+            zsk = make_key(algorithm, flags=256)
+            kwargs = signed_by((ksk, zsk), (ksk,), (zsk,))
+            obs = observed(server(**kwargs), ns2(**kwargs))
+            checks, verdict, _ = run(obs, parent_ds=[ds_for(ksk)])
+            self.assertEqual('ok', checks['dnskey-signature']['status'])
+            check = checks['signature-algorithm']
+            self.assertEqual('warning', check['status'])
+            self.assertIn(f'{name} (algorithm {algorithm})', check['detail'])
+            self.assertIn('algorithm 13', check['detail'])
+            self.assertEqual('secure', verdict['status'])
+            self.assertTrue(
+                verdict['summary'].startswith(
+                    'Secure for resolvers that still accept SHA-1 signing '
+                    'algorithms:'
+                ),
+                verdict['summary'],
+            )
+            # without a DS, it's not ready for one
+            checks, verdict, _ = run(obs, parent_ds=[])
+            self.assertEqual('warning', checks['signature-algorithm']['status'])
+            self.assertIs(False, verdict['publish_ds'])
+
+        # signed with algorithm 13 as well, and the DS points at that key,
+        # there's a path that doesn't rely on SHA-1
+        ksk5 = make_key(5)
+        ksk13 = make_key()
+        kwargs = signed_by((ksk5, ksk13), (ksk5, ksk13), (ksk5, ksk13))
+        obs = observed(server(**kwargs), ns2(**kwargs))
+        checks, verdict, _ = run(obs, parent_ds=[ds_for(ksk13)])
+        self.assertNotIn('signature-algorithm', checks)
+        self.assertTrue(verdict['summary'].startswith('Secure: '))
+        # the DS points at the RSASHA1 key, the DNSKEY records' path does
+        checks, _, _ = run(obs, parent_ds=[ds_for(ksk5)])
+        self.assertEqual('warning', checks['signature-algorithm']['status'])
+
+
 class TestEvaluateUnusableKeys(TestCase):
     def test_empty_public_key(self):
         # a served DNSKEY with an empty public key field, wire 01 01 03 0d,

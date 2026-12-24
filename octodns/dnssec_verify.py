@@ -1630,7 +1630,55 @@ def _check_signatures(zone, dnssec, now):
     assessed, checked = _assess(zone, dnssec, now)
     checks = _check_signed(zone, assessed) if checked else _signatures_skipped()
     checks.append(_check_validity(zone, assessed, now))
+    checks.append(_check_algorithm(zone, assessed))
     return checks
+
+
+# Signing algorithms that use SHA-1, RFC 9905 deprecates them: zones mustn't
+# be signed with them and validating resolver operators are to treat them as
+# unsupported. Many resolvers still validate them today.
+_SHA1_ALGORITHMS = {5: 'RSASHA1', 7: 'RSASHA1-NSEC3-SHA1'}
+
+
+def _check_algorithm(zone, assessed):
+    '''
+    A warning when on some server the DNSKEY or SOA records' only
+    signatures that count, and aren't known to be invalid, use a SHA-1
+    signing algorithm, None otherwise. It doesn't need cryptography, a
+    signature's algorithm is in the clear.
+    '''
+    found = set()
+    servers = []
+    for server, anchors, results in assessed:
+        for field, rows in results.items():
+            algorithms = {
+                rrsig.algorithm
+                for rrsig, result in _relevant(field, rows, anchors)
+                if result != 'invalid'
+            }
+            if algorithms and algorithms <= set(_SHA1_ALGORITHMS):
+                found.update(algorithms)
+                if _label(server) not in servers:
+                    servers.append(_label(server))
+    if not found:
+        return None
+    names = _list(
+        f'{_SHA1_ALGORITHMS[algorithm]} (algorithm {algorithm})'
+        for algorithm in sorted(found)
+    )
+    return _check(
+        'signature-algorithm',
+        'warning',
+        'The zone relies on a SHA-1 signing algorithm, which current guidance '
+        'deprecates',
+        f'On {_list(servers)} the [[chain]] depends on signatures using '
+        f'{names}. RFC 9905 deprecates these: zones mustn\'t be signed with '
+        'them, and resolver operators are told to treat them as unsupported. '
+        'Many resolvers still validate them, some already treat such a zone '
+        'as [[insecure]]. Next step: move the zone to algorithm 13 (ECDSA '
+        'P-256), or 8 (RSA/SHA-256), at the provider'
+        + ('.' if zone.has_ds else ', before publishing a DS record.'),
+    )
 
 
 def _signatures_skipped():
@@ -2079,6 +2127,16 @@ def _verdict_summary(zone, checks):
                     + by_id[id]['summary'][1:]
                     + '.',
                 )
+        if 'signature-algorithm' in by_id:
+            return (
+                'secure',
+                'Secure for resolvers that still accept SHA-1 signing '
+                'algorithms: the zone is signed and the [[chain]] from the '
+                'parent to its keys checks out on every nameserver that '
+                'answered, but it relies on an algorithm current guidance '
+                'deprecates, and some resolvers treat such zones as '
+                '[[insecure]], see the signature-algorithm check.',
+            )
         return (
             'secure',
             'Secure: the zone is signed and the [[chain]] from the parent to '
