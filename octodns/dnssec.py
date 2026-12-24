@@ -15,6 +15,7 @@ import dns.rdatatype
 import dns.resolver
 
 from .idna import idna_decode
+from .record.dnskey import DnskeyValue
 
 log = getLogger('Dnssec')
 
@@ -591,6 +592,35 @@ METHODS = {
     'authoritative': authoritative_parent_ds,
     'resolver': resolver_parent_ds,
 }
+
+
+def key_ds_blocker(key, ds):
+    '''
+    The first reason, from the key's state and then the DS's digest type,
+    not to publish one of a key's DS records at the parent, None when
+    there's none. Only SHA-256 and SHA-384 are suitable, SHA-1 must not be
+    used for a DS, see RFC 8624 section 3.3. The target's state comes
+    first, see :func:`octodns.cmds.dnssec.publish_blocker`.
+
+    :param key: The key's entry, see
+                :meth:`octodns.provider.base.BaseProvider.dnssec_keys`.
+    :param ds: The DS record, one of the key's ``ds``.
+    :rtype: str or None
+    '''
+    if key['state'] == 'retired':
+        return 'don\'t publish, the key is retired'
+    if key['state'] == 'unpublished':
+        return 'don\'t publish, the key isn\'t in the zone\'s DNSKEY set'
+    if ds.digest_type == 1:
+        return 'don\'t publish, SHA-1 must not be used for a DS'
+    if ds.digest_type not in DnskeyValue.DS_DIGEST_TYPES:
+        return (
+            f'don\'t publish, digest type {ds.digest_type} isn\'t suitable '
+            'for a DS'
+        )
+    if key['state'] == 'published':
+        return 'the key isn\'t active, only publish to pre-publish a rollover'
+    return None
 
 
 def ds_matches_key(zone_name, key, ds):

@@ -788,7 +788,7 @@ For a zone that's signed but has no DS record at the parent yet:
          to trust) at the parent, so resolvers treat the zone as insecure
          (resolvers accept its answers without checking signatures). Next step:
          publish the DS record at the parent.
-     Checks: 1 info, 9 passed
+     Checks: 1 info, 10 passed
        Info: The zone is signed but has no DS record at the parent yet
          Until the parent publishes a DS record for one of the zone's keys,
          resolvers treat the zone as insecure. Next step: once there are no
@@ -810,6 +810,8 @@ For a zone that's signed but has no DS record at the parent yet:
            expires 2026-01-31 00:00 UTC
          All nameservers serve the same DNSKEY records, key tags 56390, 64661
          The served DNSKEY records match the keys the provider reports
+         The DS record to publish points at a key that signs the zone's keys on
+           every nameserver, key tag 64661
          dnssec.enabled (true) is consistent with what the nameservers serve
 
 And for a zone where one of its two nameservers serves it unsigned while the
@@ -917,7 +919,9 @@ Verdicts
     comparison with the provider's keys doesn't stand in the way. While the
     provider reports a DNSSEC change in progress, it says to run
     ``--verify`` again once it's done instead, don't publish the DS before
-    then.
+    then. When the provider's state holds the DS back, for example a DS
+    withdrawal was requested, it says not to publish and why, as
+    ``--output-format records`` does.
 
   ``Signed, but not ready for a DS record yet``
     The zone is served signed with no DS at the parent, but something listed
@@ -989,8 +993,21 @@ The checks, by their ``id`` in the JSON output:
   ``--output-format records`` shows it, or, when the provider is signing but
   reports no keys, its console does. While the provider reports a DNSSEC
   change in progress it says to run ``--verify`` again once it's done
-  instead. ``skipped`` when the lookup failed, and then nothing that depends
-  on the parent's DS records is checked.
+  instead, and when the provider's state holds the DS back, such as a
+  requested DS withdrawal, it says not to publish it and why. ``skipped``
+  when the lookup failed, and then nothing that depends on the parent's DS
+  records is checked.
+
+``proposed-ds``
+  Only made for a signed zone with no DS at the parent. Before saying to
+  publish a DS record it checks the key each one would point at: the DS
+  records the provider reports for keys nothing holds back or, when it
+  shows no keys, the served key signing keys. A key passes when every signed
+  nameserver serves it and it validly signs the DNSKEY records there.
+  ``ok`` when they pass, ``info`` when some of the provider's don't, those
+  are left out of ``--output-format records``, and ``warning`` when none
+  does, or the provider reports no DS record to publish: publishing one
+  would make the zone bogus.
 
 ``delegation``
   The nameservers the parent delegates to against the zone's own NS records,
@@ -1208,8 +1225,10 @@ checks that passed, and ``verdict``, an object with ``status``, one of
 ``secure``, ``pending``, ``insecure``, ``broken``, ``unverified`` or
 ``undelegated``, ``summary``, and ``publish_ds``: ``true`` when the verdict
 says to publish a DS record now, ``false`` when there's none at the parent
-and it says not to, ``null`` when there's one already. Both are ``null``
-without ``--verify``. With ``--output-format
+and it says not to, ``null`` when there's one already, and
+``publishable_ds``, the provider's DS records that passed ``proposed-ds``,
+``null`` when that check wasn't made or the provider shows no keys. Both
+are ``null`` without ``--verify``. With ``--output-format
 records`` the verdict and the summaries of any problems and warnings are
 comments at the top of the zone's block:
 

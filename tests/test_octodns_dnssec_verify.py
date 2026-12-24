@@ -1408,6 +1408,143 @@ class TestEvaluateAlgorithms(TestCase):
         self.assertEqual('warning', checks['signature-algorithm']['status'])
 
 
+@needs_cryptography
+class TestEvaluateProposedDs(TestCase):
+    def verify(self, obs=None, **kwargs):
+        kwargs.setdefault('keys', keys())
+        kwargs.setdefault('signing', True)
+        kwargs.setdefault('configured', True)
+        kwargs.setdefault('enabled', True)
+        return run(obs, parent_ds=[], **kwargs)
+
+    def zsk_signed(self):
+        # the DNSKEY records are only signed by the ZSK
+        return observed(
+            server(dnskey_rrsigs=(DNSKEY_RRSIG_ZSK,)),
+            ns2(dnskey_rrsigs=(DNSKEY_RRSIG_ZSK,)),
+        )
+
+    def test_ready(self):
+        checks, verdict, _ = self.verify()
+        check = checks['proposed-ds']
+        self.assertEqual('ok', check['status'])
+        self.assertIn('key tag 64661', check['summary'])
+        self.assertEqual([KSK_DS.to_rdata_text()], verdict['publishable_ds'])
+        self.assertIs(True, verdict['publish_ds'])
+        # SHA-256 and SHA-384 DS records for the same key, both fine
+        sha384 = KSK.ds(ZONE, 4)
+        checks, verdict, _ = self.verify(
+            keys=[key(KSK, 'ksk', ds=[KSK_DS, sha384]), key(ZSK, 'zsk')]
+        )
+        self.assertTrue(
+            checks['proposed-ds']['summary'].endswith(', key tag 64661')
+        )
+        self.assertEqual(
+            [KSK_DS.to_rdata_text(), sha384.to_rdata_text()],
+            verdict['publishable_ds'],
+        )
+
+    def test_key_doesnt_sign(self):
+        # the DS the provider reports points at the KSK, which doesn't sign
+        # the DNSKEY records: publishing it would break the zone
+        checks, verdict, _ = self.verify(self.zsk_signed())
+        check = checks['proposed-ds']
+        self.assertEqual('warning', check['status'])
+        self.assertTrue(
+            check['summary'].endswith(
+                'would point at doesn\'t sign the zone\'s keys'
+            ),
+            check['summary'],
+        )
+        self.assertIn(
+            f'{KSK_DS.to_rdata_text()}: key tag 64661 doesn\'t sign the '
+            'DNSKEY records on ns1.signed.tests. (10.3.0.1), '
+            'ns2.signed.tests. (10.3.0.2)',
+            check['detail'],
+        )
+        self.assertEqual([], verdict['publishable_ds'])
+        self.assertIs(False, verdict['publish_ds'])
+        self.assertIn('not ready for a DS record', verdict['summary'])
+
+    def test_hidden_keys(self):
+        # the provider shows no keys, the served key signing keys are the
+        # candidates
+        checks, verdict, _ = self.verify(keys=[])
+        self.assertEqual('ok', checks['proposed-ds']['status'])
+        self.assertIn('key tag 64661', checks['proposed-ds']['summary'])
+        self.assertIsNone(verdict['publishable_ds'])
+        self.assertIs(True, verdict['publish_ds'])
+        checks, verdict, _ = self.verify(self.zsk_signed(), keys=[])
+        check = checks['proposed-ds']
+        self.assertEqual('warning', check['status'])
+        self.assertIn('key tag 64661 doesn\'t sign', check['detail'])
+        self.assertIs(False, verdict['publish_ds'])
+        # no key signing key at all, any zone key will do
+        obs = observed(
+            server(dnskeys=(ZSK_TEXT,), dnskey_rrsigs=(DNSKEY_RRSIG_ZSK,))
+        )
+        checks, _, _ = self.verify(obs, keys=[])
+        # the ZSK's signature covered the set with the KSK too, it's no
+        # longer valid, but the ZSK is what's checked
+        self.assertIn('key tag 56390', checks['proposed-ds']['detail'])
+
+    def test_unserved_key(self):
+        # the provider reports another key signing key the nameservers don't
+        # serve, its DS is left out, the KSK's is fine
+        other = make_key()
+        value = DnskeyValue(DnskeyValue.from_rdata_text(other[1].to_text()))
+        checks, verdict, _ = self.verify(keys=[*keys(), key(value, 'ksk')])
+        check = checks['proposed-ds']
+        self.assertEqual('info', check['status'])
+        self.assertIn(
+            f'{value.ds(ZONE).to_rdata_text()}: key tag {value.key_tag} isn\'t '
+            'served by ns1.signed.tests. (10.3.0.1), ns2.signed.tests. '
+            '(10.3.0.2)',
+            check['detail'],
+        )
+        self.assertEqual([KSK_DS.to_rdata_text()], verdict['publishable_ds'])
+        # the provider reporting a key that isn't served is a warning of its
+        # own, which holds publishing back too
+        self.assertEqual('warning', checks['dnskey-provider']['status'])
+        self.assertIs(False, verdict['publish_ds'])
+
+    def test_nothing_to_publish(self):
+        # the provider's only key signing key is retired, it reports nothing
+        # to publish
+        checks, verdict, _ = self.verify(keys=keys(ksk_state='retired'))
+        check = checks['proposed-ds']
+        self.assertEqual('warning', check['status'])
+        self.assertIn('no DS record to publish', check['summary'])
+        self.assertIs(False, verdict['publish_ds'])
+
+    def test_not_made(self):
+        # a DS at the parent, the chain check covers it
+        checks, _, _ = run(parent_ds=[KSK_DS], keys=keys())
+        self.assertNotIn('proposed-ds', checks)
+        # while the provider is changing things, publishing isn't advised
+        checks, _, _ = self.verify(in_progress=True)
+        self.assertNotIn('proposed-ds', checks)
+        # without cryptography the signature checks are skipped already
+        with patch('octodns.dnssec_verify._load_dnssec', return_value=None):
+            checks, verdict, _ = self.verify()
+        self.assertNotIn('proposed-ds', checks)
+        self.assertIsNone(verdict['publishable_ds'])
+
+    def test_ds_blocker(self):
+        # the provider's state stands in the way, e.g. a DS withdrawal it
+        # was asked for, the parent-ds check and the verdict agree
+        checks, verdict, _ = self.verify(ds_blocker='DS withdrawal requested')
+        self.assertIs(False, verdict['publish_ds'])
+        self.assertIn(
+            'Don\'t publish a DS record, the provider\'s state says: DS '
+            'withdrawal requested.',
+            verdict['summary'],
+        )
+        detail = checks['parent-ds']['detail']
+        self.assertIn('DS withdrawal requested', detail)
+        self.assertNotIn('Next step: once', detail)
+
+
 class TestEvaluateUnusableKeys(TestCase):
     def test_empty_public_key(self):
         # a served DNSKEY with an empty public key field, wire 01 01 03 0d,

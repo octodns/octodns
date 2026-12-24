@@ -4686,6 +4686,7 @@ zones:
             enabled=True,
             configured=True,
             in_progress=False,
+            ds_blocker=None,
         )
 
         def verified(zone_name, **state):
@@ -4705,6 +4706,14 @@ zones:
         self.assertIs(True, kwargs['in_progress'])
         kwargs = verified('signed.tests.', signing=True, in_progress=None)
         self.assertIsNone(kwargs['in_progress'])
+        # the provider's reason not to publish a DS goes too, as the records
+        # output holds the DS back for it
+        kwargs = verified(
+            'signed.tests.', signing=True, ds_withdrawal_requested=True
+        )
+        self.assertEqual('DS withdrawal requested', kwargs['ds_blocker'])
+        kwargs = verified('signed.tests.', signing=False)
+        self.assertEqual('the target isn\'t signing', kwargs['ds_blocker'])
 
         # a failed lookup and a target that failed
         resolve_mock.side_effect = dns.resolver.NoNameservers()

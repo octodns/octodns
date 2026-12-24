@@ -12,10 +12,10 @@ from textwrap import wrap
 from natsort import natsort_keygen
 
 from octodns.cmds.args import ArgumentParser
+from octodns.dnssec import key_ds_blocker
 from octodns.idna import idna_decode
 from octodns.manager import Manager
-from octodns.provider.base import BaseProvider, DnssecKeyState
-from octodns.record.dnskey import DnskeyValue
+from octodns.provider.base import BaseProvider
 from octodns.yaml import safe_dump
 
 # the order octodns.yaml loads and dumps a zone file's records in
@@ -75,17 +75,7 @@ def publish_blocker(state, key, ds):
     blocker = BaseProvider.dnssec_ds_blocker(state)
     if blocker:
         return f'don\'t publish, {blocker}'
-    if key['state'] == DnssecKeyState.RETIRED:
-        return 'don\'t publish, the key is retired'
-    if key['state'] == DnssecKeyState.UNPUBLISHED:
-        return 'don\'t publish, the key isn\'t in the zone\'s DNSKEY set'
-    if ds.digest_type == 1:
-        return 'don\'t publish, SHA-1 must not be used for a DS'
-    if ds.digest_type not in DnskeyValue.DS_DIGEST_TYPES:
-        return f'don\'t publish, digest type {ds.digest_type} isn\'t suitable for a DS'
-    if key['state'] == DnssecKeyState.PUBLISHED:
-        return 'the key isn\'t active, only publish to pre-publish a rollover'
-    return None
+    return key_ds_blocker(key, ds)
 
 
 def _printable(line):
@@ -365,6 +355,18 @@ def _zone_records(zone_name, zone, check_parent, verify=False):
         for key in target['keys']:
             for ds in key['ds']:
                 blocker = publish_blocker(target['state'], key, ds)
+                publishable = (
+                    zone['verdict']['publishable_ds'] if verify else None
+                )
+                if (
+                    not blocker
+                    and publishable is not None
+                    and ds.to_rdata_text() not in publishable
+                ):
+                    blocker = (
+                        '--verify found the key it points at doesn\'t sign the '
+                        'zone\'s DNSKEY records on every nameserver'
+                    )
                 if (
                     not blocker
                     and verify

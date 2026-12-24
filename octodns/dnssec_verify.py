@@ -26,6 +26,7 @@ from .dnssec import (
     NotDelegatedError,
     _IterativeLookup,
     ds_matches_key,
+    key_ds_blocker,
 )
 from .dnssec import parent_ds as parent_ds_lookup
 from .idna import idna_decode
@@ -569,8 +570,11 @@ class _Zone(object):
         enabled=None,
         in_progress=None,
         configured=False,
+        ds_blocker=None,
     ):
         self.zone_name = zone_name
+        # why the provider's state says not to publish a DS record
+        self.ds_blocker = ds_blocker
         # the provider's state comes from octoDNS's config
         self.configured = configured
         self.observed = observed
@@ -759,6 +763,16 @@ def _check_parent_ds(zone, parent_ds_error, method):
             'Until the parent publishes a DS record for one of the zone\'s '
             f'keys, resolvers treat the zone as [[insecure]]. {_IN_PROGRESS} '
             'Don\'t publish a DS record before then.',
+        )
+    if (zone.signed or zone.signing) and zone.ds_blocker:
+        return _check(
+            'parent-ds',
+            'info',
+            no_ds,
+            'Until the parent publishes a DS record for one of the zone\'s '
+            'keys, resolvers treat the zone as [[insecure]]. Don\'t publish a '
+            'DS record, the provider\'s state says: '
+            f'{zone.ds_blocker}.',
         )
     if zone.signed or zone.signing:
         if zone.keys_hidden:
@@ -1681,6 +1695,175 @@ def _check_algorithm(zone, assessed):
     )
 
 
+def _proposed(zone):
+    '''
+    The DS records the checks would say to publish: those the provider
+    reports for its keys that nothing about the key holds back, as (what to
+    call it, the DS, a test for a served key it points at). When the
+    provider shows no keys, the served key signing keys, or any served zone
+    key without one, stand in for them, with no DS.
+    '''
+    if zone.keys:
+        candidates = []
+        for key in zone.keys:
+            for ds in key['ds']:
+                if key_ds_blocker(key, ds) is None and ds not in [
+                    c[1] for c in candidates
+                ]:
+                    candidates.append(
+                        (
+                            f'{ds.to_rdata_text()}: key tag {key["key_tag"]}',
+                            ds,
+                            lambda value, ds=ds: value.matches_ds(
+                                zone.zone_name, ds
+                            ),
+                        )
+                    )
+        return candidates
+    usable = [
+        value
+        for value in zone.all_served().values()
+        if value.flags & DnskeyValue.ZONE_KEY_FLAG
+        and not value.flags & DnskeyValue.REVOKE_FLAG
+    ]
+    usable = [value for value in usable if value.sep] or usable
+    return [
+        (
+            f'key tag {value.key_tag}',
+            None,
+            lambda served, text=value.to_rdata_text(): served.to_rdata_text()
+            == text,
+        )
+        for value in usable
+    ]
+
+
+def _signs_dnskeys(zone, dnssec, server, value, now):
+    # whether a served key validly signs the server's DNSKEY records, in a
+    # signature's validity period
+    for rrsig in server['dnskey_rrsig']:
+        if (
+            (rrsig.key_tag, rrsig.algorithm) == (value.key_tag, value.algorithm)
+            and not _outside(rrsig, now)
+            and _validate(
+                dnssec,
+                server['dnskey'],
+                rrsig,
+                [zone.rdata(server, value)],
+                now,
+            )
+            == 'valid'
+        ):
+            return True
+    return False
+
+
+def _check_proposed_ds(zone, dnssec, now):
+    '''
+    Before the checks say to publish a DS record: whether each one they'd
+    say to publish points at a key every signed nameserver serves and signs
+    its DNSKEY records with, else publishing it would break the zone.
+
+    :return: The check, None when it isn't made, and the DS records that
+             pass, RDATA text, None unless they're the provider's.
+    '''
+    if (
+        zone.parent_ds != []
+        or not zone.signed
+        or zone.stopping
+        or zone.changing
+        or zone.observed['not_delegated']
+        or dnssec is None
+    ):
+        return None, None
+    candidates = _proposed(zone)
+    if not candidates:
+        return (
+            _check(
+                'proposed-ds',
+                'warning',
+                'The provider reports no DS record to publish',
+                'None of the provider\'s keys has a DS record that can be '
+                'published, its key signing keys are retired, not published or '
+                'only have DS records of unsuitable digest types. Check the '
+                'zone\'s keys at the provider before publishing a DS record.',
+            ),
+            [],
+        )
+    passed = []
+    tags = []
+    failed = []
+    try:
+        for name, ds, match in candidates:
+            missing = []
+            unsigned = []
+            for server in zone.signed:
+                values = [
+                    value
+                    for value in zone.served_keys(server).values()
+                    if match(value)
+                ]
+                if not values:
+                    missing.append(_label(server))
+                elif not any(
+                    _signs_dnskeys(zone, dnssec, server, value, now)
+                    for value in values
+                ):
+                    unsigned.append(_label(server))
+            tag = name.split('key tag ')[-1]
+            if missing:
+                failed.append(f'{name} isn\'t served by {_list(missing)}')
+            elif unsigned:
+                failed.append(
+                    f'{name} doesn\'t sign the DNSKEY records on '
+                    f'{_list(unsigned)}'
+                )
+            else:
+                passed.append(ds)
+                if tag not in tags:
+                    tags.append(tag)
+    except ImportError:
+        return None, None
+    publishable = [ds.to_rdata_text() for ds in passed] if zone.keys else None
+    label = 'key tag' if len(tags) == 1 else 'key tags'
+    if not passed:
+        return (
+            _check(
+                'proposed-ds',
+                'warning',
+                'The key a [[ds]] would point at doesn\'t sign the zone\'s '
+                'keys',
+                f'{"; ".join(failed)}. A DS record only works for a key that '
+                'signs the zone\'s [[dnskey]] on every nameserver, publishing '
+                'one for these keys would make the zone [[bogus]]. Check the '
+                'zone\'s keys at the provider, it may still be setting up its '
+                'key signing key, and run --verify again before publishing.',
+            ),
+            publishable,
+        )
+    if failed:
+        return (
+            _check(
+                'proposed-ds',
+                'info',
+                'The DS records to publish point at keys that sign the zone\'s '
+                f'keys, {label} {_list(tags)}, some of the provider\'s don\'t',
+                f'{"; ".join(failed)}. Those are left out of what --verify says '
+                'to publish.',
+            ),
+            publishable,
+        )
+    return (
+        _check(
+            'proposed-ds',
+            'ok',
+            'The [[ds]] to publish points at a key that signs the zone\'s keys '
+            f'on every nameserver, {label} {_list(tags)}',
+        ),
+        publishable,
+    )
+
+
 def _signatures_skipped():
     return [
         _check(
@@ -2163,6 +2346,11 @@ def _verdict_summary(zone, checks):
             next_step = (
                 f'{_IN_PROGRESS} Don\'t publish the DS record before then.'
             )
+        elif zone.ds_blocker:
+            next_step = (
+                'Don\'t publish a DS record, the provider\'s state says: '
+                f'{zone.ds_blocker}.'
+            )
         elif blockers:
             return (
                 'pending',
@@ -2218,6 +2406,7 @@ def evaluate(
     configured=False,
     now=None,
     in_progress=None,
+    ds_blocker=None,
 ):
     '''
     Run the checks on what :func:`observe` saw, see :func:`verify_zone`
@@ -2241,6 +2430,7 @@ def evaluate(
         enabled=enabled if configured else None,
         in_progress=in_progress,
         configured=configured,
+        ds_blocker=ds_blocker,
     )
     dnssec = _load_dnssec() if zone.signed else None
 
@@ -2255,6 +2445,8 @@ def evaluate(
         _check_dnskey_unusable(zone),
         _check_dnskey_provider(zone),
     ]
+    proposed, publishable = _check_proposed_ds(zone, dnssec, now)
+    checks.append(proposed)
     # the checks against the provider's keys only find problems when the
     # served zone doesn't show they're harmless
     statuses = {check['id']: check['status'] for check in checks if check}
@@ -2280,6 +2472,7 @@ def evaluate(
         'status': status,
         'summary': _gloss(summary, seen),
         'publish_ds': publish_ds,
+        'publishable_ds': publishable,
     }
     for check in checks:
         check['summary'] = _gloss(check['summary'], seen)
@@ -2298,6 +2491,7 @@ def verify_zone(
     configured=False,
     now=None,
     in_progress=None,
+    ds_blocker=None,
 ):
     '''
     Check a zone's DNSSEC setup with live DNS queries, see :func:`observe`,
@@ -2338,6 +2532,11 @@ def verify_zone(
                         being applied, None if unknown. While one is, the
                         checks don't advise syncing or publishing a DS.
     :type in_progress: bool or None
+    :param ds_blocker: Why the provider's state says not to publish a DS
+                       record, see
+                       :meth:`octodns.provider.base.BaseProvider.dnssec_ds_blocker`,
+                       None when it doesn't.
+    :type ds_blocker: str or None
 
     :return: The checks and the verdict. Each check is a dict with **id**,
              a stable identifier, **status**, one of ``problem``,
@@ -2346,7 +2545,13 @@ def verify_zone(
              most that passed. Checks are ordered most severe first. The
              verdict is a dict with **status**, one of ``broken``,
              ``unverified``, ``undelegated``, ``secure``, ``pending`` or
-             ``insecure``, and **summary**. See the DNSSEC docs for every check.
+             ``insecure``, **summary**, **publish_ds**, True when it says to
+             publish a DS record now, False when there's none at the parent
+             and it says not to, None when there's one, and
+             **publishable_ds**, the provider's DS records, RDATA text, that
+             point at a key that signs the zone's DNSKEY records on every
+             nameserver, None when that wasn't checked or the provider
+             shows no keys. See the DNSSEC docs for every check.
     :rtype: tuple(list[dict], dict)
 
     :raises ValueError: When ``method`` isn't a known lookup method.
@@ -2381,4 +2586,5 @@ def verify_zone(
         configured=configured,
         now=now,
         in_progress=in_progress,
+        ds_blocker=ds_blocker,
     )

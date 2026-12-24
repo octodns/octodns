@@ -1283,7 +1283,7 @@ VERIFY_PENDING = '''Zone signed.tests.
       to trust) at the parent, so resolvers treat the zone as insecure
       (resolvers accept its answers without checking signatures). Next step:
       publish the DS record at the parent.
-  Checks: 1 info, 9 passed
+  Checks: 1 info, 10 passed
     Info: The zone is signed but has no DS record at the parent yet
       Until the parent publishes a DS record for one of the zone's keys,
       resolvers treat the zone as insecure. Next step: once there are no
@@ -1305,6 +1305,8 @@ VERIFY_PENDING = '''Zone signed.tests.
         expires 2026-01-31 00:00 UTC
       All nameservers serve the same DNSKEY records, key tags 56390, 64661
       The served DNSKEY records match the keys the provider reports
+      The DS record to publish points at a key that signs the zone's keys on
+        every nameserver, key tag 64661
       dnssec.enabled (true) is consistent with what the nameservers serve
   dnssec.enabled: true
   Parent DS lookup found 0 DS record(s), one resolver's view, it may be cached
@@ -1377,7 +1379,12 @@ Publish a DS record at the parent only when its target is signing the zone, its 
 '''
 
 
-def _verify_servers(parent, unsigned_ns2=False, undelegated=False):
+def _verify_servers(
+    parent,
+    unsigned_ns2=False,
+    undelegated=False,
+    dnskey_rrsigs=(DNSKEY_RRSIG_KSK, DNSKEY_RRSIG_ZSK),
+):
     # the tests. TLD delegates signed.tests. to its two nameservers, which
     # serve it signed, unless unsigned_ns2, or with undelegated answers for
     # it itself without NS records, it's a name inside tests.
@@ -1402,9 +1409,7 @@ def _verify_servers(parent, unsigned_ns2=False, undelegated=False):
                 soa=SIGNED_SOA,
                 soa_rrsigs=(SOA_RRSIG_ZSK,) if signed else (),
                 dnskeys=(KSK_TEXT, ZSK_TEXT) if signed else (),
-                dnskey_rrsigs=(
-                    (DNSKEY_RRSIG_KSK, DNSKEY_RRSIG_ZSK) if signed else ()
-                ),
+                dnskey_rrsigs=dnskey_rrsigs if signed else (),
             )
         )
     answers = {
@@ -1474,11 +1479,21 @@ Publish a DS record at the parent only when its target is signing the zone, its 
 
 class TestCmdDnssecVerify(TestCase):
     def _details(
-        self, parent, unsigned_ns2=False, keys=VERIFY_KEYS, undelegated=False
+        self,
+        parent,
+        unsigned_ns2=False,
+        keys=VERIFY_KEYS,
+        undelegated=False,
+        dnskey_rrsigs=(DNSKEY_RRSIG_KSK, DNSKEY_RRSIG_ZSK),
+        state=None,
     ):
         manager = Manager(CONFIG)
         manager.providers['signer'].dnssec_keys_data['signed.tests.'] = keys
-        servers, resolve = _verify_servers(parent, unsigned_ns2, undelegated)
+        if state is not None:
+            manager.providers['signer'].dnssec_state['signed.tests.'] = state
+        servers, resolve = _verify_servers(
+            parent, unsigned_ns2, undelegated, dnskey_rrsigs
+        )
         with (
             servers.patch(),
             patch('dns.resolver.resolve', side_effect=resolve),
@@ -1566,6 +1581,44 @@ class TestCmdDnssecVerify(TestCase):
         details = self._details([])
         self.assertIs(True, details['signed.tests.']['verdict']['publish_ds'])
         self.assertIn('signed', safe_load(to_records(details, True, True)))
+
+    @needs_cryptography
+    def test_to_records_key_doesnt_sign(self):
+        # the KSK the DS points at doesn't sign the DNSKEY records, the DS is
+        # held back with why
+        details = self._details([], dnskey_rrsigs=(DNSKEY_RRSIG_ZSK,))
+        verdict = details['signed.tests.']['verdict']
+        self.assertIs(False, verdict['publish_ds'])
+        self.assertEqual([], verdict['publishable_ds'])
+        records = to_records(details, True, True)
+        self.assertIn(
+            f'# not included: {VERIFY_DS.to_rdata_text()} --verify found the '
+            'key it points at doesn\'t sign the zone\'s DNSKEY records on '
+            'every nameserver\n',
+            records,
+        )
+        self.assertEqual({}, safe_load(records) or {})
+
+    @needs_cryptography
+    def test_ds_withdrawal_requested(self):
+        # the provider was asked to withdraw the DS: the verdict, the
+        # parent-ds check and the records all say not to publish
+        details = self._details(
+            [],
+            state={
+                'signing': True,
+                'in_progress': False,
+                'ds_withdrawal_requested': True,
+            },
+        )
+        zone = details['signed.tests.']
+        self.assertIs(False, zone['verdict']['publish_ds'])
+        self.assertIn('DS withdrawal requested', zone['verdict']['summary'])
+        parent_ds = next(c for c in zone['checks'] if c['id'] == 'parent-ds')
+        self.assertIn('DS withdrawal requested', parent_ds['detail'])
+        records = to_records(details, True, True)
+        self.assertIn('# Nothing to publish.\n', records)
+        self.assertIn('don\'t publish, DS withdrawal requested', records)
 
     def test_undelegated_nxdomain(self):
         # the parent says the name doesn't exist, the authoritative DS lookup

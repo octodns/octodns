@@ -2155,10 +2155,24 @@ class Manager(object):
         keys = None
         signing = None
         in_progress = None
+        ds_blocker = None
         if targets and not any(target['error'] for target in targets):
             keys = [key for target in targets for key in target['keys']]
             signing = self._dnssec_any(targets, 'signing')
             in_progress = self._dnssec_any(targets, 'in_progress')
+            # what holds the DS records back in the records output, so the
+            # checks agree with it
+            ds_blocker = next(
+                (
+                    blocker
+                    for blocker in (
+                        BaseProvider.dnssec_ds_blocker(target['state'])
+                        for target in targets
+                    )
+                    if blocker
+                ),
+                None,
+            )
         details['checks'], details['verdict'] = verify_zone(
             zone_name,
             method=self.dnssec_ds_lookup,
@@ -2169,6 +2183,7 @@ class Manager(object):
             enabled=details['enabled'],
             configured=True,
             in_progress=in_progress,
+            ds_blocker=ds_blocker,
         )
 
     @staticmethod
