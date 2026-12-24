@@ -176,6 +176,9 @@ def _untrusted(text):
     output.
     '''
 
+    if text is None:
+        return None
+
     def escape(c):
         return f'\\{ord(c):03d}' if ord(c) < 256 else f'\\u{ord(c):04x}'
 
@@ -739,6 +742,11 @@ def _unsigned_reason(server):
 
 def _check_parent_ds(zone, parent_ds_error, method):
     if zone.parent_ds is None:
+        lookup_error = (
+            _untrusted(parent_ds_error)
+            or 'it wasn\'t made, no parent DS records or lookup result were '
+            'given'
+        )
         if method == 'authoritative':
             hint = (
                 'Make sure this host can reach nameservers on port 53, UDP '
@@ -753,7 +761,7 @@ def _check_parent_ds(zone, parent_ds_error, method):
             'parent-ds',
             'skipped',
             'Couldn\'t look up the zone\'s [[dss]] at the parent',
-            f'The lookup failed: {_untrusted(parent_ds_error)}. Without it '
+            f'The lookup failed: {lookup_error}. Without it '
             'there\'s no '
             'telling whether [[validating]] expect the zone to be signed, so '
             f'the [[chain]] wasn\'t checked. {hint}',
@@ -2577,8 +2585,7 @@ def _escaped(observed):
     again changes nothing, this covers what came from elsewhere.
     '''
 
-    def text(value):
-        return None if value is None else _untrusted(value)
+    text = _untrusted
 
     ret = dict(observed)
     delegation = observed['delegation']

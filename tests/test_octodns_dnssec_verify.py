@@ -2410,6 +2410,28 @@ class TestObserve(TestCase):
         self.assertNotIn('a[[', text)
         self.assertNotIn('signatures (RRSIG', text.split('a\\091')[0][-5:])
 
+    def test_documented_defaults(self):
+        # evaluate with only the zone and what was seen, every other argument
+        # at its default: no parent DS given, the parent check is skipped
+        for obs in (
+            observed(),
+            observed(error='nope'),
+            {
+                **observed(error='nd'),
+                'not_delegated': {'parent': 'tests.', 'exists': True},
+            },
+            observed(unsigned(), ns2(status='lame', error='x')),
+        ):
+            checks, verdict = evaluate(ZONE, obs)
+            by_id = {c['id']: c for c in checks}
+            self.assertEqual('skipped', by_id['parent-ds']['status'])
+            self.assertIn(
+                'no parent DS records or lookup result were given',
+                by_id['parent-ds']['detail'],
+            )
+            self.assertIn(verdict['status'], ('unverified', 'undelegated'))
+        self.assertIsNone(_untrusted(None))
+
     def test_gloss_unknown_term(self):
         # a marker that isn't a term is left alone
         self.assertEqual('[[foo]] DS record', _gloss('[[foo]] [[ds]]', {'ds'}))
