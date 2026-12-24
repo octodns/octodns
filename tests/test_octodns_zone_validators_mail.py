@@ -1284,6 +1284,43 @@ class TestMxTargetResolvableInZoneZoneValidator(TestCase):
         records_found = {r for reason in reasons for r in reason.records}
         self.assertEqual({mx}, records_found)
 
+    def test_mx_target_covered_by_wildcard(self):
+        v = MxTargetResolvableInZoneZoneValidator('test')
+        zone = _make_zone('unit.tests.')
+        mx = _add_record(
+            zone,
+            '',
+            {
+                'type': 'MX',
+                'value': {'preference': 10, 'exchange': 'mail.unit.tests.'},
+            },
+        )
+        zone.add_record(mx)
+        self.assertEqual(1, len(v.validate(zone)))
+
+        a = _add_record(zone, '*', {'type': 'A', 'value': '1.2.3.4'})
+        zone.add_record(a)
+        self.assertEqual([], v.validate(zone))
+
+    def test_mx_at_wildcard_does_not_cover_its_own_target(self):
+        v = MxTargetResolvableInZoneZoneValidator('test')
+        zone = _make_zone('unit.tests.')
+        mx = _add_record(
+            zone,
+            '*',
+            {
+                'type': 'MX',
+                'value': {'preference': 10, 'exchange': 'mail.unit.tests.'},
+            },
+        )
+        zone.add_record(mx)
+        self.assertEqual(1, len(v.validate(zone)))
+
+        # another record at the wildcard does cover it
+        a = _add_record(zone, '*', {'type': 'A', 'value': '1.2.3.4'})
+        zone.add_record(a)
+        self.assertEqual([], v.validate(zone))
+
 
 class TestRequiresCompleteZoneMailZoneValidator(TestCase):
     def test_requires_complete_zone(self):
