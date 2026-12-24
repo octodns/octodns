@@ -96,22 +96,91 @@ def _ds_advice(zone, advice, remove=False, emergency=False, alternative=None):
     :param alternative: The part of the advice that doesn't change DS
                         records, said before the wait in its place.
     '''
+    way_out = (
+        ' If the zone has to resolve before then, removing the DS at the '
+        'parent is the way out.'
+    )
     if zone.changing:
-        hold = _WAIT_DS
-    elif zone.ds_blocker and not (remove and zone.ds_blocker in _REMOVAL_OK):
+        hold = _WAIT_DS + (way_out if emergency else '')
+    elif zone.ds_blocker in _REMOVAL_OK:
+        if remove:
+            return advice
+        # the provider's state itself calls for removing the DS, only
+        # publishing one waits
+        hold = (
+            f'The provider\'s state says {zone.ds_blocker}, so don\'t publish '
+            'a DS record at the parent now.'
+        )
+        if emergency:
+            hold += ' Removing the DS at the parent is what resolves it.'
+    elif zone.ds_blocker:
         hold = (
             f'The provider\'s state says {zone.ds_blocker}: don\'t change DS '
             'records at the parent until that\'s resolved, then run --verify '
             'again.'
-        )
+        ) + (way_out if emergency else '')
     else:
         return advice
-    if emergency:
-        hold += (
-            ' If the zone has to resolve before then, removing the DS at the '
-            'parent is the way out.'
-        )
     return f'{alternative} {hold}' if alternative else hold
+
+
+def _change_text(change):
+    '''
+    The advice for a change to the parent's DS RRset, (add, remove), see
+    :meth:`_Zone.fix`.
+    '''
+    add, remove = change
+    parts = []
+    if add:
+        parts.append(
+            'publish '
+            + _list(
+                f'{ds.to_rdata_text()} (key tag {ds.key_tag})' for ds in add
+            )
+            + ' at the parent'
+        )
+    if remove:
+        removed = _list(ds.to_rdata_text() for ds in remove)
+        parts.append(
+            f'then remove {removed} once the new one is there'
+            if add
+            else f'remove {removed} at the parent'
+        )
+    text = ', '.join(parts) + '.'
+    return text[0].upper() + text[1:]
+
+
+def _unproven(zone):
+    # said instead of advice to change the DS records when no change can be
+    # shown to keep the zone validating
+    if not zone.checked:
+        return (
+            'Without the optional cryptography package --verify can\'t tell '
+            'which keys sign the zone, so it can\'t show that changing the DS '
+            'records at the parent is safe. Install it and run --verify again '
+            'before changing them.'
+        )
+    if zone.uncertain:
+        return (
+            'Some of the zone\'s signatures use an algorithm this dnspython '
+            'can\'t check, so --verify can\'t show that changing the DS '
+            'records at the parent is safe. Don\'t change them based on this.'
+        )
+    return (
+        'No change to the parent\'s DS records could be shown to keep the zone '
+        'validating on every nameserver, so don\'t change them until the '
+        'provider\'s keys and what the nameservers serve agree, then run '
+        '--verify again.'
+    )
+
+
+def _fix_advice(zone, prefix=''):
+    # the advice for the change :meth:`_Zone.fix` finds, else _unproven
+    change = zone.fix()
+    if change is None:
+        return _unproven(zone)
+    text = _change_text(change)
+    return prefix + text[0].lower() + text[1:] if prefix else text
 
 
 def _stopping(zone):
@@ -190,6 +259,9 @@ def _gloss(text, seen):
         if match.group(1) not in _TERMS:
             return match.group(0)
         words, key = _TERMS[match.group(1)]
+        # a term that starts a sentence starts with a capital
+        if match.start() == 0 or text[: match.start()].endswith('. '):
+            words = words[0].upper() + words[1:]
         if key in seen:
             return words
         seen.add(key)
@@ -680,39 +752,30 @@ class _Zone(object):
             for ds in parent_ds or []
             if ds.digest_type in DnskeyValue.MATCH_DS_DIGEST_TYPES
         ]
-        # validators skip a DS whose key algorithm they don't support, and
-        # ignore SHA-1 DS records when there's a SHA-256 or stronger one
-        # (RFC 4509 section 3), the chain's judged on the rest
-        supported = [
+        # the DS records validators that accept any digest type use, see
+        # _eligible_ds, and the SHA-1 ones they ignore next to stronger ones
+        self.anchor_ds = _eligible_ds(parent_ds or [], _ANY)
+        self.ignored_ds = [
             ds
             for ds in self.checkable_ds
-            if ds.algorithm in _SUPPORTED_KEY_ALGORITHMS
-        ]
-        stronger = any(ds.digest_type != 1 for ds in supported)
-        self.ignored_ds = [
-            ds for ds in self.checkable_ds if ds.digest_type == 1 and stronger
-        ]
-        self.anchor_ds = [
-            ds for ds in self.checkable_ds if ds not in self.ignored_ds
-        ]
-        # some validators only use the strongest digest type present, of the
-        # DS records for key algorithms they support
-        self.strongest = max(
-            (
-                _DIGEST_STRENGTH[ds.digest_type]
-                for ds in supported
-                if ds not in self.ignored_ds
-            ),
-            default=None,
-        )
-        self.strict_ds = [
-            ds
-            for ds in supported
-            if _DIGEST_STRENGTH[ds.digest_type] == self.strongest
+            if ds.digest_type == 1
+            and ds.algorithm in _SUPPORTED_KEY_ALGORITHMS
+            and ds not in self.anchor_ds
         ]
         # set by the chain check when only validators that use the strongest
         # digest type fail the zone
         self.strict_broken = False
+        # set by prepare
+        self.checked = False
+        # some signature that may lead to a DS couldn't be checked
+        self.uncertain = False
+        self.signers = {}
+        self.soa_ok = {}
+        self.current = {}
+        self.assessed = []
+        # the DS records that passed proposed-ds, None when they couldn't
+        # be checked
+        self.proposed = None
 
     def served_keys(self, server):
         return self.served[id(server)]
@@ -727,8 +790,232 @@ class _Zone(object):
             ret.update(self.served_keys(server))
         return ret
 
+    def prepare(self, dnssec, now):
+        '''
+        Work out what simulating validation needs: each signed server's
+        signatures checked, see :func:`_assess`, the served keys that can
+        take part in validation and sign its DNSKEY records with a valid
+        signature in its validity period, and for each validator policy
+        whether its SOA record has such a signature by a key of an algorithm
+        the policy accepts. Then how validators see the zone with the
+        parent's DS records, see :meth:`validators`.
+
+        Without cryptography, :attr:`checked` is False and a signature in
+        its validity period stands for a valid one: the checks can still say
+        what's likely, but no change to the DS records counts as proven.
+        '''
+        self.assessed, self.checked = _assess(self, dnssec, now)
+        for server, _, results in self.assessed:
+            signers = {}
+            for text, value in self.served_keys(server).items():
+                if not _eligible_key(value):
+                    continue
+                signs = _signs_dnskeys(
+                    self, dnssec if self.checked else None, server, value, now
+                )
+                if signs:
+                    signers[text] = value
+                if signs == 'unsupported':
+                    # it can't be told whether it signs, it may
+                    self.uncertain = True
+            self.signers[id(server)] = signers
+            for policy in _POLICIES:
+                algorithms = _policy_algorithms(policy)
+                self.soa_ok.setdefault(policy, {})[id(server)] = any(
+                    result == ('valid' if self.checked else None)
+                    and not _outside(rrsig, now)
+                    and rrsig.algorithm in algorithms
+                    for rrsig, result in results['soa']
+                )
+        self.current = self.validators(self.parent_ds or [])
+
+    def validators(self, ds_set):
+        '''
+        How validators of each policy in :data:`_POLICIES` see each signed
+        server's DNSKEY records with a DS RRset at the parent: ``secure``
+        when a DS they use matches a served key that can take part in
+        validation and signs them, ``insecure`` when they use none of the
+        DS records, ``unmatched`` when none they use matches such a key,
+        ``unsigned`` when none of the keys matched signs them.
+
+        :return: policy to server id to the result.
+        '''
+        ret = {}
+        for policy in _POLICIES:
+            usable = _eligible_ds(ds_set, policy)
+            ret[policy] = {
+                id(server): self._anchor(server, usable)
+                for server in self.signed
+            }
+        return ret
+
+    def _anchor(self, server, usable):
+        if not usable:
+            return 'insecure'
+        matched = [
+            text
+            for text, value in self.served_keys(server).items()
+            if _eligible_key(value)
+            and any(value.matches_ds(self.zone_name, ds) for ds in usable)
+        ]
+        if not matched:
+            return 'unmatched'
+        signers = self.signers[id(server)]
+        if not any(text in signers for text in matched):
+            return 'unsigned'
+        return 'secure'
+
+    def anchoring(self, ds):
+        '''
+        The signed servers on which a DS matches a served key that signs
+        their DNSKEY records, and those on which it matches a served key
+        that doesn't.
+        '''
+        signs = []
+        serves = []
+        for server in self.signed:
+            matched = [
+                text
+                for text, value in self.served_keys(server).items()
+                if _eligible_key(value) and value.matches_ds(self.zone_name, ds)
+            ]
+            if any(text in self.signers[id(server)] for text in matched):
+                signs.append(server)
+            elif matched:
+                serves.append(server)
+        return signs, serves
+
+    def in_use(self, ds):
+        # the keys the provider still has in use a DS points at
+        return [
+            key
+            for key in self.keys or []
+            if key['state'] not in ('retired', 'unpublished')
+            and ds_matches_key(self.zone_name, key, ds)
+        ]
+
+    def proven(self, add=(), remove=()):
+        '''
+        Whether changing the parent's DS RRset, adding and removing these,
+        is shown to keep the zone validating: for every validator policy, on
+        every signed server, ``secure`` afterwards, or ``insecure`` for
+        validators that treat the SHA-1 signing algorithms as unsupported
+        where it wasn't ``secure`` for them before. Never when the
+        signatures couldn't be checked, or a DS to remove points at a key
+        the provider still has in use and no other DS left does. What's
+        added never includes a DS for a SHA-1 signing algorithm, see
+        :meth:`additions` and :func:`octodns.dnssec.key_ds_blocker`.
+        '''
+        if not self.checked or self.uncertain:
+            return False
+        removed = {_ds_key(ds) for ds in remove}
+        after = [
+            ds for ds in self.parent_ds if _ds_key(ds) not in removed
+        ] + list(add)
+        for ds in remove:
+            for key in self.in_use(ds):
+                if not any(
+                    ds_matches_key(self.zone_name, key, other)
+                    for other in after
+                ):
+                    return False
+        for policy, servers in self.validators(after).items():
+            for sid, result in servers.items():
+                if result == 'secure' or (
+                    result == 'insecure'
+                    and not policy[1]
+                    and self.current[policy][sid] != 'secure'
+                ):
+                    continue
+                return False
+        return True
+
+    def additions(self):
+        '''
+        The DS records that could be added at the parent: SHA-256 and
+        SHA-384 ones for each served key that can take part in validation,
+        isn't for a SHA-1 signing algorithm and signs the DNSKEY records on
+        some signed server, those that aren't there already.
+        '''
+        present = {_ds_key(ds) for ds in self.parent_ds or []}
+        ret = []
+        for server in self.signed:
+            for value in self.signers[id(server)].values():
+                if value.algorithm in _SHA1_ALGORITHMS:
+                    continue
+                for digest_type in DnskeyValue.DS_DIGEST_TYPES:
+                    ds = value.ds(self.zone_name, digest_type)
+                    if _ds_key(ds) not in present:
+                        present.add(_ds_key(ds))
+                        ret.append(ds)
+        return ret
+
+    def fix(self):
+        '''
+        A change to the parent's DS RRset that's :meth:`proven`, as (add,
+        remove), additions tried first, alone, then two together, then
+        removing the DS records that lead to no key that signs, then that
+        with one addition. Once additions are found, the DS records that
+        lead to no key that signs are removed too when that's proven as
+        well. None when there's none.
+        '''
+        pool = self.additions()
+        dead = [ds for ds in self.anchor_ds if not self.anchoring(ds)[0]]
+        options = [((ds,), ()) for ds in pool]
+        options += [
+            (pair, ())
+            for i, first in enumerate(pool)
+            for pair in ((first, second) for second in pool[i + 1 :])
+        ]
+        if dead:
+            options.append(((), dead))
+            options += [((ds,), dead) for ds in pool]
+        for add, remove in options:
+            if self.proven(add, remove):
+                if dead and not remove and self.proven(add, dead):
+                    remove = dead
+                return add, remove
+        return None
+
+    def observed_anchors(self):
+        '''
+        What each of the parent's DS records that validators can use leads
+        to on the signed servers, in words.
+        '''
+        parts = []
+        for ds in self.anchor_ds:
+            signs, serves = self.anchoring(ds)
+            text = f'{ds.to_rdata_text()} points at key tag {ds.key_tag}'
+            if signs:
+                parts.append(
+                    f'{text}, which signs the [[dnskey]] on '
+                    f'{_list(_label(s) for s in signs)}'
+                )
+            if serves:
+                parts.append(
+                    f'{text}, which {_list(_label(s) for s in serves)} '
+                    'serve but don\'t sign the [[dnskey]] with'
+                )
+            if not signs and not serves:
+                parts.append(
+                    f'{ds.to_rdata_text()} matches no key the nameservers '
+                    'serve'
+                )
+        return '; '.join(parts)
+
 
 _QUERIES = ('soa', 'dnskey', 'ns')
+
+# The validator policies the checks simulate, as (only uses the strongest
+# DS digest type present, still accepts the SHA-1 signing algorithms):
+# validators that use any digest type the parent has, or only the strongest
+# one present, and that still accept RSASHA1 and RSASHA1-NSEC3-SHA1, or
+# treat them as unsupported as RFC 9905 has their operators do.
+_ANY = (False, True)
+_STRONGEST = (True, True)
+_CURRENT_ANY = (False, False)
+_CURRENT_STRONGEST = (True, False)
+_POLICIES = (_ANY, _STRONGEST, _CURRENT_ANY, _CURRENT_STRONGEST)
 
 # How strong each DS digest type that can be checked is, SHA-1, SHA-256
 # and SHA-384.
@@ -748,6 +1035,56 @@ _SHA1_ALGORITHMS = DnskeyValue.NO_DS_ALGORITHMS
 # records still count when choosing the strongest digest type, some
 # validators still use them, the verdict accounts for current guidance.
 _SUPPORTED_KEY_ALGORITHMS = {8, 10, 13, 14, 15, 16} | set(_SHA1_ALGORITHMS)
+
+
+def _policy_algorithms(policy):
+    # the key algorithms validators of a policy support
+    if policy[1]:
+        return _SUPPORTED_KEY_ALGORITHMS
+    return _SUPPORTED_KEY_ALGORITHMS - set(_SHA1_ALGORITHMS)
+
+
+def _eligible_key(value):
+    '''
+    Whether a served key can take part in validation: a zone key, not
+    revoked, protocol 3 and an algorithm validators support. The one test
+    every check uses, others are only reported.
+    '''
+    return bool(
+        value.flags & DnskeyValue.ZONE_KEY_FLAG
+        and not value.flags & DnskeyValue.REVOKE_FLAG
+        and value.protocol == DnskeyValue.PROTOCOL
+        and value.algorithm in _SUPPORTED_KEY_ALGORITHMS
+    )
+
+
+def _eligible_ds(ds_set, policy):
+    '''
+    The DS records validators of a policy use, the one filter every check
+    uses, others are only reported: of a digest type that can be checked,
+    for a key algorithm they support (RFC 6840 section 5.2), the SHA-1 ones
+    ignored when there's a stronger one (RFC 4509 section 3) and, for those
+    that only use the strongest digest type present, only those.
+    '''
+    algorithms = _policy_algorithms(policy)
+    usable = [
+        ds
+        for ds in ds_set
+        if ds.digest_type in _DIGEST_STRENGTH and ds.algorithm in algorithms
+    ]
+    if any(ds.digest_type != 1 for ds in usable):
+        usable = [ds for ds in usable if ds.digest_type != 1]
+    if policy[0] and usable:
+        top = max(_DIGEST_STRENGTH[ds.digest_type] for ds in usable)
+        usable = [
+            ds for ds in usable if _DIGEST_STRENGTH[ds.digest_type] == top
+        ]
+    return usable
+
+
+def _ds_key(ds):
+    # what makes two DS records the same, ignoring the digest's case
+    return (ds.key_tag, ds.algorithm, ds.digest_type, ds.digest.lower())
 
 
 def _evidence(server):
@@ -863,7 +1200,15 @@ def _check_parent_ds(zone, parent_ds_error, method):
             f'{zone.ds_blocker}.',
         )
     if zone.signed or zone.signing:
-        if zone.keys_hidden:
+        if zone.keys_hidden and zone.proposed:
+            tags = sorted({int(text.split()[0]) for text in zone.proposed})
+            source = (
+                f'a DS record for {"key tag" if len(tags) == 1 else "key tags"} '
+                f'{_list(str(tag) for tag in tags)}, from the provider\'s '
+                'console as the provider reports no keys, computed from the '
+                f'served key it\'s {_list(zone.proposed)},'
+            )
+        elif zone.keys_hidden:
             source = (
                 'a DS record for the zone\'s key signing key, from the '
                 'provider\'s console as the provider reports no keys,'
@@ -920,12 +1265,43 @@ def _check_parent_ds_digest(zone):
         'and GOST (3) must not be used for DS records any more (RFC 8624), '
         'some validating resolvers ignore them, and a zone whose only DS '
         'records are ignored is treated as insecure. '
-        + _ds_advice(
-            zone,
-            f'Publish a SHA-256 DS for the same key, {_ds_from(zone)}, and '
-            'then remove this one at the parent.',
-        ),
+        + _ds_advice(zone, _digest_advice(zone, bad)),
     )
+
+
+def _digest_advice(zone, bad):
+    '''
+    What to do about DS records of unsuitable digest types: replace them
+    with SHA-256 ones for the same keys when that's proven, see
+    :meth:`_Zone.proven`. Never a new DS for a key of a SHA-1 signing
+    algorithm, RFC 9905 says not to create those.
+    '''
+    legacy = [ds for ds in bad if ds.algorithm in _SHA1_ALGORITHMS]
+    if legacy:
+        return (
+            f'{_list(ds.to_rdata_text() for ds in legacy)} '
+            + ('is' if len(legacy) == 1 else 'are')
+            + ' for a key using RSASHA1 or RSASHA1-NSEC3-SHA1, and RFC 9905 '
+            'says not to create DS records for those algorithms, of any '
+            'digest type. Next step: move the zone to algorithm 13 (ECDSA '
+            'P-256), or 8 (RSA/SHA-256), at the provider first, then run '
+            '--verify again, it says which DS to use in its place.'
+        )
+    add = []
+    for ds in bad:
+        for value in zone.all_served().values():
+            if (
+                _eligible_key(value)
+                and (value.key_tag, value.algorithm)
+                == (ds.key_tag, ds.algorithm)
+                and value.matches_ds(zone.zone_name, ds) is not False
+            ):
+                add.append(value.ds(zone.zone_name, 2))
+                break
+    # the same keys stay anchored, the old ones go
+    if add and zone.proven(add=add, remove=bad):
+        return _change_text((add, bad))
+    return _unproven(zone)
 
 
 def _no_keys(zone, id, summary):
@@ -955,18 +1331,6 @@ def _no_keys(zone, id, summary):
     else:
         return None
     return _check(id, 'skipped', summary, detail)
-
-
-def _ds_from(zone):
-    # where to get the DS record to publish
-    if zone.keys_hidden:
-        return (
-            'the provider reports no keys, so take it from the provider\'s '
-            'console'
-        )
-    if zone.keys == []:
-        return 'octodns-dnssec shows it once the provider reports its keys'
-    return 'octodns-dnssec shows it'
 
 
 # Said when the provider's key list and the served zone disagree but
@@ -1031,29 +1395,24 @@ def _check_parent_ds_keys(zone, validates=False):
                 'likely for an old key or another provider\'s key. If the '
                 'zone\'s nameservers don\'t serve a key they match either, '
                 'see the chain check, the zone is [[bogus]]. '
-                + _ds_advice(
-                    zone,
-                    'Publish the DS that octodns-dnssec shows for the '
-                    'provider\'s active key, then remove these at the parent.',
-                ),
+                + _ds_advice(zone, _provider_advice(zone, unmatched)),
             )
         )
-    elif unmatched and _outranks(unmatched, matched, zone.parent_ds):
+    elif unmatched and zone.proven(remove=unmatched):
         checks.append(
             _check(
                 'parent-ds-keys',
                 'warning',
                 f'{len(unmatched)} of the parent\'s [[dss]] match no key the '
                 'provider reports',
-                f'{_list(ds.to_rdata_text() for ds in unmatched)}. It has a '
-                'stronger digest type than the DS records that match, and '
-                'validators that only use the strongest digest type, or that '
-                'ignore SHA-1 next to SHA-256, use it instead of those, see '
-                'the chain check. '
+                f'{_list(ds.to_rdata_text() for ds in unmatched)}. The zone '
+                'validates without it, so it\'s likely left over from an old '
+                'key or another provider. '
                 + _ds_advice(
                     zone,
-                    'Remove it, or replace it with one for the provider\'s '
-                    'active key, at the parent.',
+                    f'Remove {_list(ds.to_rdata_text() for ds in unmatched)} '
+                    'at the parent once you\'re sure nothing else uses it.',
+                    remove=True,
                 ),
             )
         )
@@ -1064,16 +1423,12 @@ def _check_parent_ds_keys(zone, validates=False):
                 'warning',
                 f'{len(unmatched)} of the parent\'s [[dss]] match no key the '
                 'provider reports',
-                f'{_list(ds.to_rdata_text() for ds in unmatched)}. Resolvers '
-                'only need one DS that matches, so this isn\'t breaking '
-                'anything by itself, but it\'s likely left over from an old '
-                'key or another provider. '
-                + _ds_advice(
-                    zone,
-                    'Remove it at the parent once you\'re sure nothing uses '
-                    'it.',
-                    remove=True,
-                ),
+                f'{_list(ds.to_rdata_text() for ds in unmatched)}. --verify '
+                'can\'t show the zone validates without it, see the chain '
+                'check: the provider\'s key list and what\'s served may '
+                'disagree, its API may lag behind, or the configured signing '
+                'target isn\'t the provider the zone is delegated to. '
+                + _ds_advice(zone, _unproven(zone)),
             )
         )
     elif unverified:
@@ -1086,12 +1441,7 @@ def _check_parent_ds_keys(zone, validates=False):
                 f'{_list(ds.to_rdata_text() for ds in unverified)}. Their '
                 'digest type isn\'t one octoDNS can check, SHA-1, SHA-256 or '
                 'SHA-384, or the provider only reports the key by DS records '
-                'of other digest types. '
-                + _ds_advice(
-                    zone,
-                    'A digest type that isn\'t one of those is best replaced '
-                    'with a SHA-256 DS record.',
-                ),
+                'of other digest types, see the parent-ds-digest check.',
             )
         )
     else:
@@ -1108,23 +1458,32 @@ def _check_parent_ds_keys(zone, validates=False):
     return checks
 
 
-def _outranks(unmatched, matched, parent_ds):
-    '''
-    Whether a DS that matches no key has a stronger digest type, for a key
-    algorithm validators support, than every DS that matches one, then
-    some or all validators use it instead.
-    '''
-    strengths = [
-        _DIGEST_STRENGTH.get(ds.digest_type, 0)
-        for ds in parent_ds
-        if ds.to_rdata_text() in matched
+def _provider_ds(zone):
+    # the DS records the provider reports that nothing holds back
+    return [
+        ds
+        for key in zone.keys or []
+        for ds in key['ds']
+        if key_ds_blocker(key, ds) is None
     ]
-    best = max(strengths, default=0)
-    return any(
-        ds.algorithm in _SUPPORTED_KEY_ALGORITHMS
-        and _DIGEST_STRENGTH.get(ds.digest_type, 0) > best
-        for ds in unmatched
-    )
+
+
+def _provider_advice(zone, old):
+    '''
+    Advice to publish the provider's DS records in place of old ones: with
+    the old ones removed when that's proven, else alongside them, see
+    :meth:`_Zone.proven`, else not to change them.
+    '''
+    add = [
+        ds
+        for ds in _provider_ds(zone)
+        if _ds_key(ds) not in {_ds_key(d) for d in zone.parent_ds}
+    ]
+    if add and zone.proven(add=add, remove=old):
+        return _change_text((add, old))
+    if add and zone.proven(add=add):
+        return _change_text((add, ()))
+    return _unproven(zone)
 
 
 def _check_parent_ds_key_state(zone, matched, validates=False):
@@ -1154,17 +1513,28 @@ def _check_parent_ds_key_state(zone, matched, validates=False):
             f'{_list(unpublished)}'
         )
     detail = f'The parent has DS records {"; ".join(parts)}. '
+    old = [
+        ds
+        for ds in zone.parent_ds
+        if ds.to_rdata_text() in retired + unpublished
+    ]
     if good:
         return _check(
             'parent-ds-key-state',
             'warning',
             'The parent has a [[ds]] for a key the provider is retiring or '
             'doesn\'t publish',
-            detail + 'Another DS points at a key in use, so the zone '
-            'validates. '
+            detail
+            + 'Another DS points at a key in use. '
             + _ds_advice(
                 zone,
-                'Once the key rollover is done, remove these at the parent.',
+                (
+                    'The zone validates without them, once the key rollover '
+                    f'is done, remove {_list(ds.to_rdata_text() for ds in old)} '
+                    'at the parent.'
+                    if zone.proven(remove=old)
+                    else _unproven(zone)
+                ),
                 remove=True,
             ),
         )
@@ -1185,13 +1555,7 @@ def _check_parent_ds_key_state(zone, matched, validates=False):
         'The parent\'s [[dss]] only point at keys the provider is retiring or '
         'doesn\'t publish',
         detail + 'When the provider stops publishing the key the zone '
-        'becomes [[bogus]]. '
-        + _ds_advice(
-            zone,
-            'Publish the DS for the provider\'s active key now, '
-            'octodns-dnssec shows it, and remove these once the new one is '
-            'live.',
-        ),
+        'becomes [[bogus]]. ' + _ds_advice(zone, _provider_advice(zone, old)),
     )
 
 
@@ -1723,28 +2087,11 @@ def _check_chain(zone):
             'parent-ds-digest check, a SHA-256 DS record for the zone\'s key '
             'can be checked.',
         )
-    broken = []
-    strict = []
-    used = set()
     notes = []
-    strict_texts = {ds.to_rdata_text() for ds in zone.strict_ds}
     for server in zone.signed:
-        matched, server_notes = _ds_matches(zone, server)
-        for note in server_notes:
+        for note in _ds_matches(zone, server)[1]:
             if note not in notes:
                 notes.append(note)
-        if not matched:
-            broken.append(_label(server))
-        elif not strict_texts & set(matched):
-            strict.append(_label(server))
-        used.update(matched)
-    # a DS is only stale when no nameserver serves a key it matches, during
-    # a rollover different nameservers may need different ones
-    stale = {
-        ds.to_rdata_text()
-        for ds in zone.anchor_ds
-        if ds.to_rdata_text() not in used
-    }
     unverifiable = [
         ds.to_rdata_text()
         for ds in zone.parent_ds
@@ -1754,6 +2101,17 @@ def _check_chain(zone):
         notes.append(
             f'{_list(unverifiable)} can\'t be checked, its digest type '
             'isn\'t SHA-1, SHA-256 or SHA-384'
+        )
+    unsupported = [
+        ds
+        for ds in zone.checkable_ds
+        if ds.algorithm not in _SUPPORTED_KEY_ALGORITHMS
+    ]
+    if unsupported and zone.anchor_ds:
+        notes.append(
+            f'{_list(ds.to_rdata_text() for ds in unsupported)} is for a key '
+            'algorithm validators don\'t support, they disregard it (RFC 6840 '
+            'section 5.2)'
         )
     ignored = ''
     if zone.ignored_ds:
@@ -1765,74 +2123,123 @@ def _check_chain(zone):
         )
     extra = f' Notes: {"; ".join(notes)}.' if notes else ''
     extra += ignored
+    if not zone.anchor_ds:
+        return _check(
+            'chain',
+            'warning',
+            'No [[ds]] at the parent is for a key algorithm validators '
+            'support',
+            f'{_list(f"{ds.to_rdata_text()} (algorithm {ds.algorithm})" for ds in zone.checkable_ds)}. '
+            'Validators disregard a DS for a key algorithm they don\'t '
+            'support, and treat a zone with no other as [[insecure]] (RFC 6840 '
+            'section 5.2), so the zone isn\'t validated. Next step: move the '
+            'zone to algorithm 13 (ECDSA P-256), or 8 (RSA/SHA-256), at the '
+            'provider, then run --verify again, it says which DS to use.'
+            + extra,
+        )
+    seen = zone.current[_ANY]
+    observed = zone.observed_anchors()
+    broken = [s for s in zone.signed if seen[id(s)] != 'secure']
+    unmatched = all(seen[id(s)] == 'unmatched' for s in broken)
     if broken and len(broken) == len(zone.signed):
+        advice = _fix_advice(zone)
+        if zone.fix() is None and not zone.changing and not zone.ds_blocker:
+            advice += (
+                ' If the zone has to resolve before then, removing the DS at '
+                'the parent is the way out.'
+            )
         return _check(
             'chain',
             'problem',
-            'None of the parent\'s [[dss]] match a key the nameservers serve',
-            'None of the parent\'s DS records match a key the nameservers '
-            'serve, so [[validating]] can\'t follow the [[chain]] and treat '
-            'the zone as [[bogus]]. The DS is usually for an old key or '
-            'another provider\'s key. '
-            + _ds_advice(
-                zone,
-                f'Publish the DS for the current key, {_ds_from(zone)}, and '
-                'remove the old one at the parent.',
+            (
+                'None of the parent\'s [[dss]] match a key the nameservers serve'
+                if unmatched
+                else 'None of the parent\'s [[dss]] point at a key that signs the '
+                'zone\'s keys'
+            ),
+            f'{observed}. [[validating]] can\'t follow the [[chain]] from the '
+            'parent and treat the zone as [[bogus]]. '
+            + (
+                'The DS is usually for an old key or another provider\'s key. '
+                if unmatched
+                else 'If the zone\'s keys just changed, the provider may still '
+                'be re-signing. '
             )
+            + _ds_advice(zone, advice, emergency=True)
             + extra,
         )
     if broken:
         return _check(
             'chain',
             'problem',
-            'Some nameservers don\'t serve a key the parent\'s [[dss]] match',
-            'None of the parent\'s DS records match a key these nameservers '
-            f'serve: {_list(broken)}, so [[validating]] that ask them can\'t '
-            'follow the [[chain]] and treat the zone as [[bogus]]. The other '
-            'nameservers serve a key a DS matches, so this is usually a key '
-            'change that hasn\'t reached every nameserver, or another signer '
-            'serving these. Don\'t remove the DS records the other '
-            'nameservers need. '
-            + _ds_advice(
-                zone,
-                'If it lasts, publish a DS for the key these serve too, '
-                f'{_ds_from(zone)}, or contact the provider.',
-            )
+            (
+                'Some nameservers don\'t serve a key the parent\'s [[dss]] match'
+                if unmatched
+                else 'Some nameservers don\'t sign the zone\'s keys with a key the '
+                'parent\'s [[dss]] point at'
+            ),
+            f'{observed}. [[validating]] that ask '
+            f'{_list(_label(s) for s in broken)} can\'t follow the [[chain]] '
+            'and treat the zone as [[bogus]]. The other nameservers lead to a '
+            'key a DS points at, so this is usually a key change that hasn\'t '
+            'reached every nameserver, or another signer serving these. Don\'t '
+            'remove the DS records the other nameservers need. '
+            + _ds_advice(zone, _fix_advice(zone))
             + extra,
         )
+    strict = [
+        s
+        for s in zone.signed
+        if any(
+            zone.current[(True, sha1)][id(s)] != 'secure'
+            and zone.current[(False, sha1)][id(s)] == 'secure'
+            for sha1 in (True, False)
+        )
+    ]
     if strict:
         zone.strict_broken = True
-        name = _DIGEST_NAMES[zone.strict_ds[0].digest_type]
-        unmatched = sorted(strict_texts - used) or sorted(strict_texts)
         return _check(
             'chain',
             'warning',
             'The zone fails for validators that only use the parent\'s '
             'strongest DS digest type',
-            f'On {_list(strict)} none of the parent\'s {name} DS records, its '
-            'strongest digest type, match a served key, a DS of a weaker '
-            'type does. Validators that use any digest type the parent has '
+            f'On {_list(_label(s) for s in strict)} none of the parent\'s DS '
+            'records of its strongest digest type, '
+            f'{_DIGEST_NAMES[_eligible_ds(zone.parent_ds, _STRONGEST)[0].digest_type]}, '
+            'leads to a key that signs the zone\'s keys, a DS of a weaker type '
+            'does: '
+            f'{observed}. Validators that use any digest type the parent has '
             'accept the zone, but some only use the strongest type present '
-            f'and treat it as [[bogus]]: {_list(unmatched)}. '
-            + _ds_advice(
-                zone,
-                'Next step: remove these at the parent, or replace them with '
-                f'{name} DS records for the current key, {_ds_from(zone)}.',
-            )
+            'and treat it as [[bogus]]. '
+            + _ds_advice(zone, _fix_advice(zone, 'Next step: '))
             + extra,
         )
+    stale = [ds for ds in zone.anchor_ds if not zone.anchoring(ds)[0]]
     if stale:
         return _check(
             'chain',
             'warning',
-            f'{len(stale)} of the parent\'s [[dss]] match no key the '
-            'nameservers serve',
-            f'{_list(sorted(stale))}. Another DS matches, so the zone '
-            'validates, but this one is likely left over from an old key. '
+            (
+                f'{len(stale)} of the parent\'s [[dss]] match no key the '
+                'nameservers serve'
+                if not any(zone.anchoring(ds)[1] for ds in stale)
+                else f'{len(stale)} of the parent\'s [[dss]] point at a key that '
+                'doesn\'t sign the zone\'s keys'
+            ),
+            f'{observed}. Another DS leads to a key that signs them, so the '
+            'zone validates, but '
+            + ('this one is' if len(stale) == 1 else 'these are')
+            + ' likely left over from an old key. '
             + _ds_advice(
                 zone,
-                'Remove it at the parent unless a key rollover that needs it '
-                'is under way.',
+                (
+                    f'Remove {_list(ds.to_rdata_text() for ds in stale)} at '
+                    'the parent unless a key rollover that needs '
+                    + ('it' if len(stale) == 1 else 'them')
+                    + ' is under way.'
+                    if zone.proven(remove=stale)
+                    else _unproven(zone)
+                ),
                 remove=True,
             )
             + extra,
@@ -1860,8 +2267,10 @@ def _check_signatures(zone, dnssec, now):
     '''
     if not zone.signed:
         return []
-    assessed, checked = _assess(zone, dnssec, now)
-    checks = _check_signed(zone, assessed) if checked else _signatures_skipped()
+    assessed = zone.assessed
+    checks = (
+        _check_signed(zone, assessed) if zone.checked else _signatures_skipped()
+    )
     checks.append(_check_validity(zone, assessed, now))
     checks.append(_check_algorithm(zone, assessed, now))
     return checks
@@ -1869,11 +2278,19 @@ def _check_signatures(zone, dnssec, now):
 
 def _check_algorithm(zone, assessed, now):
     '''
-    A warning when on some server the DNSKEY or SOA records' only usable
-    signatures use a SHA-1 signing algorithm, None otherwise. Usable means
-    of those that count, checked valid and in their validity period now;
-    without cryptography, in their validity period and not checked at all.
+    With a DS at the parent, from how validators see the zone, see
+    :meth:`_Zone.validators`: a warning when only the DS records for SHA-1
+    signing algorithms can be used, validators that treat those as
+    unsupported treat the zone as insecure, and a problem when there's one
+    for another algorithm but on some server only the SHA-1 ones lead to
+    valid signatures, those validators treat it as bogus. Without one, a
+    warning when on some server the DNSKEY or SOA records' only usable
+    signatures use a SHA-1 signing algorithm: of those that count, checked
+    valid and in their validity period now; without cryptography, in their
+    validity period and not checked at all. None otherwise.
     '''
+    if zone.has_ds:
+        return _check_algorithm_ds(zone)
     found = set()
     servers = []
     for server, anchors, results in assessed:
@@ -1915,13 +2332,65 @@ def _check_algorithm(zone, assessed, now):
     )
 
 
+def _check_algorithm_ds(zone):
+    if not zone.anchor_ds:
+        # no DS validators support at all, see the chain check
+        return None
+    names = _list(
+        f'{name} (algorithm {algorithm})'
+        for algorithm, name in _SHA1_ALGORITHMS.items()
+    )
+    if not _eligible_ds(zone.parent_ds, _CURRENT_ANY):
+        return _check(
+            'signature-algorithm',
+            'warning',
+            'The zone is only signed with a SHA-1 signing algorithm, which '
+            'current guidance has validators treat as unsupported',
+            'The parent\'s only DS records validators can use are for keys '
+            f'using {names}. RFC 9905 deprecates these: operators of '
+            'validating resolvers are to treat them as unsupported, so '
+            'up-to-date validators treat the zone as [[insecure]], while '
+            'resolver software keeps validating them and some deployed '
+            'resolvers still do. Next step: move the zone to algorithm 13 '
+            '(ECDSA P-256), or 8 (RSA/SHA-256), at the provider.',
+        )
+    failing = []
+    for server in zone.signed:
+        sid = id(server)
+        if not (zone.current[_ANY][sid] == 'secure' and zone.soa_ok[_ANY][sid]):
+            # it fails for every validator, the other checks say why
+            continue
+        if zone.current[_CURRENT_ANY][sid] != 'secure':
+            failing.append(f'the [[dnskey]] on {_label(server)}')
+        elif not zone.soa_ok[_CURRENT_ANY][sid]:
+            failing.append(f'the SOA record on {_label(server)}')
+    if not failing:
+        return None
+    return _check(
+        'signature-algorithm',
+        'problem',
+        'The zone is [[bogus]] for validators that treat SHA-1 signing '
+        'algorithms as unsupported',
+        f'For {_list(failing)} the only valid signatures in their validity '
+        f'period that lead to the parent\'s DS records use {names}. The '
+        'parent also has a DS for a key of another algorithm, so validators '
+        'whose operators follow RFC 9905 and treat the SHA-1 algorithms as '
+        'unsupported expect valid signatures by that algorithm, find none, '
+        'and treat the zone as [[bogus]]; validators that still accept them '
+        'validate it. Next step: have the provider sign the zone with '
+        'algorithm 13 (ECDSA P-256), or 8 (RSA/SHA-256), throughout, or move '
+        'it to that algorithm entirely.',
+    )
+
+
 def _proposed(zone):
     '''
-    The DS records the checks would say to publish: those the provider
-    reports for its keys that nothing about the key holds back, as (what to
-    call it, the DS, a test for a served key it points at). When the
-    provider shows no keys, the served key signing keys, or any served zone
-    key without one, stand in for them, with no DS.
+    The DS records the checks would say to publish, as (what to call it,
+    the DS): those the provider reports for its keys that nothing about the
+    key holds back, see :func:`octodns.dnssec.key_ds_blocker`. When the
+    provider shows no keys, SHA-256 ones computed from the served key
+    signing keys, or any served zone key without one, of those that can
+    take part in validation and aren't for a SHA-1 signing algorithm.
     '''
     if zone.keys:
         candidates = []
@@ -1931,70 +2400,96 @@ def _proposed(zone):
                     c[1] for c in candidates
                 ]:
                     candidates.append(
-                        (
-                            f'{ds.to_rdata_text()}: key tag {key["key_tag"]}',
-                            ds,
-                            lambda value, ds=ds: value.matches_ds(
-                                zone.zone_name, ds
-                            ),
-                        )
+                        (f'{ds.to_rdata_text()}: key tag {key["key_tag"]}', ds)
                     )
         return candidates
     usable = [
         value
         for value in zone.all_served().values()
-        if value.flags & DnskeyValue.ZONE_KEY_FLAG
-        and not value.flags & DnskeyValue.REVOKE_FLAG
+        if _eligible_key(value) and value.algorithm not in _SHA1_ALGORITHMS
     ]
     usable = [value for value in usable if value.sep] or usable
-    # DS records mustn't be created for the SHA-1 signing algorithms
-    usable = [
-        value for value in usable if value.algorithm not in _SHA1_ALGORITHMS
-    ]
     return [
-        (
-            f'key tag {value.key_tag}',
-            None,
-            lambda served, text=value.to_rdata_text(): served.to_rdata_text()
-            == text,
-        )
+        (f'key tag {value.key_tag}', value.ds(zone.zone_name, 2))
         for value in usable
     ]
 
 
 def _signs_dnskeys(zone, dnssec, server, value, now):
-    # whether a served key validly signs the server's DNSKEY records, in a
-    # signature's validity period
+    # whether a served key signs the server's DNSKEY records with a
+    # signature in its validity period: ``valid`` when it checks out,
+    # ``unsupported`` when it couldn't be checked for its algorithm,
+    # ``unchecked`` without cryptography, False when it doesn't
     for rrsig in server['dnskey_rrsig']:
-        if (
-            (rrsig.key_tag, rrsig.algorithm) == (value.key_tag, value.algorithm)
-            and not _outside(rrsig, now)
-            and _validate(
-                dnssec,
-                server['dnskey'],
-                rrsig,
-                [zone.rdata(server, value)],
-                now,
-            )
-            == 'valid'
-        ):
-            return True
+        if (rrsig.key_tag, rrsig.algorithm) != (
+            value.key_tag,
+            value.algorithm,
+        ) or _outside(rrsig, now):
+            continue
+        if dnssec is None:
+            return 'unchecked'
+        result = _validate(
+            dnssec, server['dnskey'], rrsig, [zone.rdata(server, value)], now
+        )
+        if result != 'invalid':
+            return result
     return False
 
 
-def _check_proposed_ds(zone, dnssec, now):
+def _alone(zone, ds):
+    '''
+    Why a DS wouldn't validate the zone if it were the parent's only one, on
+    each signed server, for any validator policy: the DNSKEY records have
+    to be signed by the key it points at, and the SOA record by a key of an
+    algorithm the policy accepts. Empty when it would.
+    '''
+    results = zone.validators([ds])
+    missing = []
+    unsigned = []
+    soa = []
+    for server in zone.signed:
+        sid = id(server)
+        result = results[_ANY][sid]
+        if result != 'secure':
+            (missing if result == 'unmatched' else unsigned).append(
+                _label(server)
+            )
+        elif not all(zone.soa_ok[policy][sid] for policy in _POLICIES):
+            soa.append(_label(server))
+    reasons = []
+    if missing:
+        reasons.append(f'isn\'t served as a usable key by {_list(missing)}')
+    if unsigned:
+        reasons.append(f'doesn\'t sign the DNSKEY records on {_list(unsigned)}')
+    if soa:
+        reasons.append(
+            'would leave the SOA record without a valid signature every '
+            f'validator accepts on {_list(soa)}'
+        )
+    return reasons
+
+
+def _check_proposed_ds(zone):
     '''
     Before the checks or the records output present a DS record to publish:
-    whether each one points at a key every signed nameserver serves and
-    signs its DNSKEY records with, else publishing it would break the zone.
-    With DS records at the parent it's the provider's DS records that would
-    replace them or be added, the check is only made when one of them isn't
-    at the parent already.
+    whether the zone would validate on every signed nameserver, for every
+    validator policy, with it as the parent's only DS, see :func:`_alone`,
+    else publishing it could break the zone. With DS records at the parent
+    it's the provider's DS records that would replace them or be added, the
+    check is only reported when one of them isn't at the parent already.
 
-    :return: The check, None when it isn't made, and the provider's DS
-             records that pass, RDATA text, None when there are no provider
-             keys or it isn't known.
+    :return: The check, None when it isn't made, the DS records that pass,
+             RDATA text, and whether they were checked. When they couldn't
+             be, it's the provider's DS records already at the parent,
+             publishing those changes nothing.
     '''
+    present = {_ds_key(ds) for ds in zone.parent_ds or []}
+    at_parent = [
+        ds.to_rdata_text()
+        for key in zone.keys or []
+        for ds in key['ds']
+        if _ds_key(ds) in present
+    ]
     if (
         zone.parent_ds is None
         or (zone.has_ds and not zone.keys)
@@ -2002,12 +2497,12 @@ def _check_proposed_ds(zone, dnssec, now):
         or zone.stopping
         or zone.changing
         or zone.observed['not_delegated']
-        or dnssec is None
+        or not zone.checked
     ):
-        return None, None
+        return None, at_parent, False
     candidates = _proposed(zone)
     if not candidates and zone.has_ds:
-        return None, []
+        return None, [], True
     if not candidates:
         return (
             _check(
@@ -2026,54 +2521,34 @@ def _check_proposed_ds(zone, dnssec, now):
                     'records for them) or only have DS records of unsuitable '
                     'digest types.'
                     if zone.keys
-                    else 'The served keys all use a SHA-1 signing algorithm, '
-                    'RSASHA1 or RSASHA1-NSEC3-SHA1, and RFC 9905 says not to '
-                    'create DS records for them.'
+                    else 'The served keys that can take part in validation all '
+                    'use a SHA-1 signing algorithm, RSASHA1 or '
+                    'RSASHA1-NSEC3-SHA1, and RFC 9905 says not to create DS '
+                    'records for them.'
                 )
                 + ' Check the zone\'s keys at the provider before publishing '
                 'a DS record.',
             ),
-            [] if zone.keys else None,
+            [],
+            True,
         )
     passed = []
     tags = []
     failed = []
-    try:
-        for name, ds, match in candidates:
-            missing = []
-            unsigned = []
-            for server in zone.signed:
-                values = [
-                    value
-                    for value in zone.served_keys(server).values()
-                    if match(value)
-                ]
-                if not values:
-                    missing.append(_label(server))
-                elif not any(
-                    _signs_dnskeys(zone, dnssec, server, value, now)
-                    for value in values
-                ):
-                    unsigned.append(_label(server))
+    for name, ds in candidates:
+        reasons = _alone(zone, ds)
+        if reasons:
+            failed.append(f'{name} {" and ".join(reasons)}')
+        else:
+            passed.append(ds)
             tag = name.split('key tag ')[-1]
-            if missing:
-                failed.append(f'{name} isn\'t served by {_list(missing)}')
-            elif unsigned:
-                failed.append(
-                    f'{name} doesn\'t sign the DNSKEY records on '
-                    f'{_list(unsigned)}'
-                )
-            else:
-                passed.append(ds)
-                if tag not in tags:
-                    tags.append(tag)
-    except ImportError:
-        return None, None
-    publishable = [ds.to_rdata_text() for ds in passed] if zone.keys else None
-    if all(ds in zone.parent_ds for _, ds, _ in candidates):
+            if tag not in tags:
+                tags.append(tag)
+    publishable = [ds.to_rdata_text() for ds in passed]
+    if all(_ds_key(ds) in present for _, ds in candidates):
         # nothing that isn't at the parent already, the other checks cover
         # those
-        return None, publishable
+        return None, publishable, True
     label = 'key tag' if len(tags) == 1 else 'key tags'
     if not passed:
         # different nameservers serving different key signing keys look like
@@ -2117,6 +2592,7 @@ def _check_proposed_ds(zone, dnssec, now):
                 f'one for these keys would make the zone [[bogus]]. {advice}',
             ),
             publishable,
+            True,
         )
     if failed:
         return (
@@ -2134,6 +2610,7 @@ def _check_proposed_ds(zone, dnssec, now):
                 'to publish.',
             ),
             publishable,
+            True,
         )
     return (
         _check(
@@ -2143,6 +2620,7 @@ def _check_proposed_ds(zone, dnssec, now):
             f'on every nameserver, {label} {_list(tags)}',
         ),
         publishable,
+        True,
     )
 
 
@@ -2270,12 +2748,13 @@ def _check_signed(zone, assessed):
         elif outcome == 'invalid':
             soa_bad.append(_label(server))
 
-    severity = 'problem' if zone.has_ds else 'warning'
+    # validators only expect signatures with a DS they can use
+    severity = 'problem' if zone.anchor_ds else 'warning'
     consequence = (
         'so [[validating]] treat the zone as [[bogus]]'
-        if zone.has_ds
-        else 'which would make the zone [[bogus]] once a DS record is '
-        'published'
+        if zone.anchor_ds
+        else 'which would make the zone [[bogus]] once a DS record '
+        + ('validators can use is published' if zone.has_ds else 'is published')
     )
     checks = []
     signer = (
@@ -2405,7 +2884,7 @@ def _check_validity(zone, assessed, now):
                 )
             if earliest is None or best.expiration < earliest:
                 earliest = best.expiration
-    severity = 'problem' if zone.has_ds else 'warning'
+    severity = 'problem' if zone.anchor_ds else 'warning'
     if bad:
         return _check(
             'signature-validity',
@@ -2416,7 +2895,7 @@ def _check_validity(zone, assessed, now):
             'signatures outside their validity period'
             + (
                 ', so the zone is [[bogus]] for them.'
-                if zone.has_ds
+                if zone.anchor_ds
                 else ', so the zone would be bogus once a DS record is '
                 'published.'
             )
@@ -2623,6 +3102,14 @@ def _verdict_summary(zone, checks):
         check = by_id.get(id)
         if check and check['status'] == 'skipped':
             return 'unverified', f'Couldn\'t be verified: {check["summary"]}.'
+    if zone.has_ds and zone.checkable_ds and not zone.anchor_ds:
+        return (
+            'insecure',
+            'Insecure: the parent\'s [[dss]] are all for key algorithms '
+            'validators don\'t support, so they disregard them and treat the '
+            'zone as [[insecure]], see the chain check. Next step: move the '
+            'zone to algorithm 13 (or 8) at the provider.',
+        )
     if zone.has_ds:
         for id in ('dnskey-signature', 'soa-signature'):
             if by_id[id]['status'] == 'skipped':
@@ -2805,6 +3292,9 @@ def evaluate(
         ds_blocker=ds_blocker,
     )
     dnssec = _load_dnssec() if zone.signed else None
+    zone.prepare(dnssec, now)
+    proposed, publishable, ds_checked = _check_proposed_ds(zone)
+    zone.proposed = publishable if ds_checked else None
 
     checks = [
         _check_parent_ds(zone, parent_ds_error, method),
@@ -2817,13 +3307,13 @@ def evaluate(
         _check_dnskey_unusable(zone),
         _check_dnskey_provider(zone),
     ]
-    proposed, publishable = _check_proposed_ds(zone, dnssec, now)
     checks.append(proposed)
     # the checks against the provider's keys only find problems when the
     # served zone doesn't show they're harmless
     statuses = {check['id']: check['status'] for check in checks if check}
     validates = (
-        statuses.get('chain') in ('ok', 'warning')
+        bool(zone.anchor_ds)
+        and statuses.get('chain') in ('ok', 'warning')
         and statuses.get('dnskey-signature') == 'ok'
         and statuses.get('soa-signature') == 'ok'
         and statuses.get('signature-validity') != 'problem'
@@ -2845,6 +3335,7 @@ def evaluate(
         'summary': _gloss(summary, seen),
         'publish_ds': publish_ds,
         'publishable_ds': publishable,
+        'ds_checked': ds_checked,
     }
     for check in checks:
         check['summary'] = _gloss(check['summary'], seen)
@@ -2920,10 +3411,12 @@ def verify_zone(
              ``insecure``, **summary**, **publish_ds**, True when it says to
              publish a DS record now, False when there's none at the parent
              and it says not to, None when there's one, and
-             **publishable_ds**, the provider's DS records, RDATA text, that
-             point at a key that signs the zone's DNSKEY records on every
-             nameserver, None when that wasn't checked or the provider
-             shows no keys. See the DNSSEC docs for every check.
+             **publishable_ds**, a list of DS records, RDATA text, the
+             zone would validate with alone on every nameserver, the
+             provider's or, when it shows no keys, computed from the served
+             keys, and **ds_checked**, whether that could be checked; when
+             it couldn't, publishable_ds lists the provider's DS records
+             already at the parent. See the DNSSEC docs for every check.
     :rtype: tuple(list[dict], dict)
 
     :raises ValueError: When ``method`` isn't a known lookup method.

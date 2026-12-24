@@ -1614,8 +1614,23 @@ class TestCmdDnssecVerify(TestCase):
         records = to_records(details, True, True)
         self.assertIn(
             f'# not included: {VERIFY_DS.to_rdata_text()} --verify found the '
-            'key it points at doesn\'t sign the zone\'s DNSKEY records on '
-            'every nameserver\n',
+            'zone wouldn\'t validate with it on every nameserver\n',
+            records,
+        )
+        self.assertEqual({}, safe_load(records) or {})
+
+    def test_to_records_unchecked(self):
+        # without cryptography --verify can't check the DS records, the ones
+        # not at the parent already are held back
+        with patch('octodns.dnssec_verify._load_dnssec', return_value=None):
+            details = self._details([])
+        verdict = details['signed.tests.']['verdict']
+        self.assertEqual([], verdict['publishable_ds'])
+        self.assertIs(False, verdict['ds_checked'])
+        records = to_records(details, True, True)
+        self.assertIn(
+            f'# not included: {VERIFY_DS.to_rdata_text()} --verify couldn\'t '
+            'check it\n',
             records,
         )
         self.assertEqual({}, safe_load(records) or {})

@@ -1002,7 +1002,9 @@ The checks, by their ``id`` in the JSON output:
   signed zone with ``dnssec.enabled: false``, signing is being turned off.
   ``info`` when the zone is signed but there's no DS yet: publish it next,
   ``--output-format records`` shows it, or, when the provider is signing but
-  reports no keys, its console does. While the provider reports a DNSSEC
+  reports no keys, its console does, and the check names the key tags whose
+  DS ``proposed-ds`` verified, with the DS computed from the served key,
+  never one for RSASHA1 or RSASHA1-NSEC3-SHA1. While the provider reports a DNSSEC
   change in progress it says to run ``--verify`` again once it's done
   instead, and when the provider's state holds the DS back, such as a
   requested DS withdrawal, it says not to publish it and why. ``skipped``
@@ -1013,21 +1015,27 @@ The checks, by their ``id`` in the JSON output:
   Only made for a signed zone with no DS at the parent, or with DS records
   at the parent when the provider reports one that isn't among them, which
   would replace them or be added. Before saying to publish a DS record it
-  checks the key each one would point at: the DS records the provider
-  reports for keys nothing holds back or, with no DS at the parent and
-  when it
-  shows no keys, the served key signing keys, leaving out those using
-  RSASHA1 (5) or RSASHA1-NSEC3-SHA1 (7), which RFC 9905 says mustn't get a
-  DS. A key passes when every signed
-  nameserver serves it and it validly signs the DNSKEY records there.
-  ``ok`` when they pass, ``info`` when some of the provider's don't, those
-  are left out of ``--output-format records``, and ``warning`` when none
-  does, or there's no DS record to publish: publishing one would make the
-  zone bogus. With DS records at the parent it says to keep them as they
-  are. When different nameservers serve different
-  key signing keys it says the zone looks like it has more than one signer,
-  every signer's DS would have to be published together, and octoDNS
-  doesn't support that yet.
+  checks each one it would: the DS records the provider reports for keys
+  nothing holds back or, with no DS at the parent and when it shows no keys,
+  SHA-256 DS records computed from the served key signing keys that can
+  take part in validation, see :ref:`How validation is simulated <how-validation-is-simulated>`, leaving out
+  those using RSASHA1 (5) or RSASHA1-NSEC3-SHA1 (7), which RFC 9905 says
+  mustn't get a DS. A DS passes when the zone would validate with it as the
+  parent's only DS, on every signed nameserver and for every validator
+  policy: the key it points at is served there, can take part in
+  validation, and signs the DNSKEY records with a valid signature in its
+  validity period, and the SOA record has such a signature by a key of an
+  algorithm the policy accepts. ``ok`` when they pass, ``info`` when some
+  don't, those are left out of ``--output-format records``, and ``warning``
+  when none does, or there's no DS record to publish: publishing one would
+  make the zone bogus. With DS records at the parent it says to keep them
+  as they are. When different nameservers serve different key signing keys
+  it says the zone looks like it has more than one signer, every signer's
+  DS would have to be published together, and octoDNS doesn't support that
+  yet. Not made while the provider reports a DNSSEC change in progress,
+  ``dnssec.enabled`` is ``false``, the zone isn't delegated, the parent
+  lookup failed or cryptography isn't installed, then nothing is checked,
+  see ``ds_checked`` below.
 
 ``delegation``
   The nameservers the parent delegates to against the zone's own NS records,
@@ -1071,34 +1079,41 @@ The checks, by their ``id`` in the JSON output:
   signed.
 
 ``chain``
-  Each DS at the parent against the keys each nameserver serves. A DS counts
-  when it matches a zone key that isn't revoked. ``problem`` when none of the
-  DS records match on some or all nameservers, the zone is bogus there.
-  ``warning`` when some of them match no served key, usually left over from
-  an old key, or when the matching key doesn't have the SEP flag, which
-  resolvers accept but usually means the DS is for the ZSK. Only DS records
-  of a digest type octoDNS can check, SHA-1, SHA-256 or SHA-384, are
-  matched, others are mentioned. ``skipped`` when none of them can be
-  checked, the verdict is then ``Couldn't be verified``. DS records for a
-  key algorithm validators don't support are left out of the following.
-  Every validator ignores SHA-1 DS records when the parent has SHA-256 or
-  stronger ones (RFC 4509), so a right SHA-1 DS doesn't make up for a wrong
-  SHA-256 one, that's a ``problem``, and the ignored ones are mentioned.
-  Some validators go further and only use the strongest digest type
-  present: when a weaker type's DS matches but none of the strongest type's
-  do, it's a ``warning`` that the zone fails for those validators and works
-  for the rest, with the verdict reading ``Secure for validators that use
-  any of the parent's DS digest types``. Remove or fix the stronger DS. A DS is
-  only called left over when no nameserver serves a key it matches, during
-  a key change different nameservers may need different DS records, and
-  when only some nameservers serve no key a DS matches, it says not to
-  remove the DS records the others need.
+  How validators see the zone with the parent's DS records, on each signed
+  nameserver, see :ref:`How validation is simulated <how-validation-is-simulated>`. A DS leads to the zone's
+  keys there when it matches a served key that can take part in validation
+  and that key signs the DNSKEY records with a valid signature in its
+  validity period; a matching key that doesn't sign them isn't enough.
+  ``problem`` when, for validators that use any digest type, no DS does on
+  some or all nameservers, the zone is bogus there. ``warning`` when no DS
+  at the parent is for a key algorithm validators support: they disregard
+  such DS records and treat the zone as insecure (RFC 6840 section 5.2), so
+  the verdict is ``Insecure``. ``warning`` when the zone fails only for
+  validators that use the strongest digest type present, with the verdict
+  reading ``Secure for validators that use any of the parent's DS digest
+  types``. ``warning`` when some DS records lead to no key that signs on any
+  nameserver, usually left over from an old key, or when the matching key
+  doesn't have the SEP flag, which resolvers accept but usually means the
+  DS is for the ZSK. Only DS records of a digest type octoDNS can check,
+  SHA-1, SHA-256 or SHA-384, are used, others are mentioned, as are DS
+  records for algorithms validators don't support and SHA-1 ones ignored
+  next to stronger ones (RFC 4509), so a right SHA-1 DS doesn't make up for
+  a wrong SHA-256 one. ``skipped`` when none of them can be checked, the
+  verdict is then ``Couldn't be verified``. Its detail says what each DS
+  leads to on which nameservers, and the advice follows
+  :ref:`Advice on DS records <advice-on-ds-records>`: with some nameservers failing it never says to
+  remove the DS records the others need, and when no DS works anywhere it
+  ends with removing the DS as the way out if the zone has to resolve
+  before a fix is in place. Without cryptography a signature in its
+  validity period stands for a valid one, the verdict is then ``Not fully
+  verified``.
 
 ``dnskey-signature`` and ``soa-signature``
   The signatures over the DNSKEY records, which must be made by exactly the
-  key the parent's DS points at, not another with the same key tag, and over the SOA record, which must be made by one
-  of the served keys, checked cryptographically on each nameserver. With a
-  DS a bad signature is a ``problem``, without one a ``warning``. One valid
+  key the parent's DS points at, not another with the same key tag, and
+  over the SOA record, which must be made by one of the served keys,
+  checked cryptographically on each nameserver. With a DS validators can
+  use a bad signature is a ``problem``, otherwise a ``warning``. One valid
   signature is enough. ``skipped`` when cryptography isn't installed, see
   below, or the signatures that count use an algorithm this dnspython can't
   check: for the DNSKEY records those by the key the DS points at, otherwise
@@ -1110,7 +1125,7 @@ The checks, by their ``id`` in the JSON output:
   Only a signature that checks out counts, judged on its own validity
   period: one that can't be checked, e.g. for its algorithm, lends it none.
   When no signature that counts is in its validity period, it's a
-  ``problem`` with a DS and a ``warning`` without one. ``skipped`` when no
+  ``problem`` with a DS validators can use and a ``warning`` otherwise. ``skipped`` when no
   signature that counts could be checked anywhere. A record set none of
   whose signatures that count check out isn't judged, the signature checks
   report it, and an ``ok`` then lists those record sets. An expired signature
@@ -1121,20 +1136,33 @@ The checks, by their ``id`` in the JSON output:
   periods of a couple of days, so this doesn't flag them.
 
 ``signature-algorithm``
-  Only made when on some nameserver the DNSKEY or SOA records' only usable
-  signatures use RSASHA1 (algorithm 5) or RSASHA1-NSEC3-SHA1 (7). Usable
-  means checked valid and in its validity period now, so an expired
-  algorithm 13 signature doesn't count. RFC 9905 deprecates these SHA-1
-  signing algorithms: resolver software keeps validating them, but operators
-  of validating resolvers are to treat them as unsupported. It's a
-  ``warning``, and with a DS at the parent the verdict is ``Insecure under
-  current guidance``. A zone that also has a usable signature with another
-  algorithm is plain ``Secure``. Move the zone to algorithm 13, or 8, at the
-  provider. RFC 9905 also says not to create DS records for these
-  algorithms, so octoDNS doesn't offer one, see ``proposed-ds``. Older algorithms dnspython
-  refuses or can't check, such as RSAMD5 (1), DSA (3, 6) and GOST (12),
-  leave the signature checks ``skipped`` and the zone ``Couldn't be
-  verified``.
+  About RSASHA1 (algorithm 5) and RSASHA1-NSEC3-SHA1 (7). RFC 9905
+  deprecates these SHA-1 signing algorithms: resolver software keeps
+  validating them, but operators of validating resolvers are to treat them
+  as unsupported. With a DS at the parent it's judged from how validators
+  of both kinds see the zone, see :ref:`How validation is simulated <how-validation-is-simulated>`:
+
+  - A ``warning`` when the parent's only DS records validators can use are
+    for those algorithms: validators that treat them as unsupported treat
+    the zone as insecure, and the verdict is ``Insecure under current
+    guidance``.
+  - A ``problem`` when the parent also has a DS for another algorithm but on
+    some nameserver only the SHA-1 algorithms lead to valid signatures, for
+    the DNSKEY or the SOA records: validators that treat them as unsupported
+    expect valid signatures by the other algorithm, find none, and treat the
+    zone as bogus, while the others validate it. The verdict is ``Broken``,
+    saying so.
+
+  Without a DS it's a ``warning`` when on some nameserver the DNSKEY or SOA
+  records' only usable signatures use those algorithms, usable meaning
+  checked valid and in its validity period now. A zone with usable
+  signatures by another algorithm throughout is plain ``Secure``. Move the
+  zone to algorithm 13, or 8, at the provider. RFC 9905 also says not to
+  create DS records for these algorithms, so octoDNS never offers or
+  advises one, of any digest type, see ``proposed-ds`` and
+  ``parent-ds-digest``. Older algorithms dnspython refuses or can't check,
+  such as RSAMD5 (1), DSA (3, 6) and GOST (12), leave the signature checks
+  ``skipped`` and the zone ``Couldn't be verified``.
 
 ``dnskey-consistent``
   Whether every signed nameserver serves the same keys. ``warning`` when they
@@ -1162,22 +1190,18 @@ The checks, by their ``id`` in the JSON output:
 
 ``parent-ds-keys``
   The parent's DS records against the provider's keys. ``problem`` when none
-  match, ``warning`` when some don't, saying when one that doesn't has a
-  stronger digest type than those that do, see ``chain``, or can't be
-  checked, for example a DS of
-  a digest type the provider only reports other DS records for. These
+  match, ``warning`` when some don't, or can't be checked, for example a DS
+  of a digest type the provider only reports other DS records for. These
   compare against the provider's API, so when the served zone validates,
   ``chain`` and the signature checks pass, a mismatch is a ``warning``: the
-  provider's list and what's served disagree, work out which is right before
-  changing the DS records. ``skipped`` without
-  the provider's keys, and when the provider reports no keys at all, as some
-  providers don't expose them. Skipped comparisons with the provider's keys
-  don't change the verdict, the checks against what the nameservers serve,
-  such as ``chain`` and the signature checks, decide it.
-
-  When the provider reports no keys, the advice on publishing a DS record
-  here and in the other checks says to take it from the provider's console,
-  since ``octodns-dnssec`` has no DS to show.
+  provider's list and what's served disagree, work out which is right
+  before changing the DS records. A DS that matches no provider key is only
+  said to be removable when the zone is shown to validate without it, see
+  :ref:`Advice on DS records <advice-on-ds-records>`. ``skipped`` without the provider's keys, and when
+  the provider reports no keys at all, as some providers don't expose them.
+  Skipped comparisons with the provider's keys don't change the verdict,
+  the checks against what the nameservers serve, such as ``chain`` and the
+  signature checks, decide it.
 
 ``parent-ds-key-state``
   The provider's state for the keys the parent's DS records point at.
@@ -1189,7 +1213,10 @@ The checks, by their ``id`` in the JSON output:
 
 ``parent-ds-digest``
   ``warning`` for a DS at the parent with a SHA-1 or other unsuitable digest
-  type, replace it with a SHA-256 DS.
+  type. It says to replace it with a SHA-256 DS for the same key when that's
+  shown to keep the zone validating. For a key using RSASHA1 or
+  RSASHA1-NSEC3-SHA1 it says to move the zone to another algorithm first
+  instead, RFC 9905 says not to create DS records for those.
 
 ``config``
   ``dnssec.enabled`` against what's served. ``problem`` when it's ``false`` or
@@ -1218,8 +1245,50 @@ leave the DS records alone instead. Two exceptions:
   DS withdrawal was requested or the provider isn't signing, unless a change
   is in progress.
 - When the zone is bogus because a DS is at the parent but the nameservers,
-  or some of them, serve it unsigned, they say to wait and then that removing
-  the DS is the way out if the zone has to resolve before then.
+  or some of them, serve it unsigned, or no DS leads to a key that signs on
+  any nameserver, they say to wait and then that removing the DS is the way
+  out if the zone has to resolve before then. When the reason is a DS
+  withdrawal requested or the provider not signing, they say removing the
+  DS is what resolves it, only publishing one waits.
+
+.. _advice-on-ds-records:
+
+Advice on DS records
+  An instruction to publish, replace or remove specific DS records names
+  them and is only given when the change is shown to keep the zone
+  validating, see :ref:`How validation is simulated <how-validation-is-simulated>`: with the DS RRset that
+  results, for every validator policy, every signed nameserver has to be
+  secure, or insecure for validators that treat the SHA-1 algorithms as
+  unsupported where it wasn't secure for them before. A DS that points at a
+  key the provider still has in use is only removed when another DS for
+  that key stays. Adding DS records is preferred to removing them: the DS
+  records tried are SHA-256 and SHA-384 ones for each served key that signs
+  the DNSKEY records somewhere and isn't for a SHA-1 algorithm, alone or two
+  together, then removing the DS records that lead nowhere, then both. When
+  no change is shown to work, or cryptography isn't installed and nothing
+  can be shown, the checks say what was seen and not to change the DS
+  records until the provider's keys and what the nameservers serve agree,
+  then to run ``--verify`` again. The exceptions are the ways out above,
+  removing the DS when ``dnssec.enabled`` is ``false``, and removing it when
+  the zone isn't delegated.
+
+.. _how-validation-is-simulated:
+
+How validation is simulated
+  The checks share one model of validation. A served DNSKEY can take part
+  when it's a zone key, isn't revoked, has protocol 3 and an algorithm
+  validators support. A DS is used when its digest type can be checked and
+  its key algorithm is supported, with SHA-1 DS records ignored next to
+  stronger ones (RFC 4509). Four validator policies are modelled: using any
+  digest type present or only the strongest, each either still accepting
+  RSASHA1 and RSASHA1-NSEC3-SHA1 or treating them as unsupported. For a DS
+  RRset and a policy, a nameserver is secure when a DS the policy uses
+  matches a key that can take part and signs its DNSKEY records with a
+  valid signature in its validity period, insecure when the policy uses
+  none of the DS records, and bogus otherwise. ``chain``,
+  ``signature-algorithm``, ``proposed-ds`` and every piece of advice on DS
+  records use it, with the parent's DS records or the set a change would
+  leave.
 
 What ``--verify`` doesn't check
   ``--verify`` checks the delegation, each nameserver that answers, the
@@ -1277,14 +1346,17 @@ checks that passed, and ``verdict``, an object with ``status``, one of
 ``undelegated``, ``summary``, and ``publish_ds``: ``true`` when the verdict
 says to publish a DS record now, ``false`` when there's none at the parent
 and it says not to, ``null`` when there's one already, and
-``publishable_ds``, the provider's DS records that point at a key every
-signed nameserver serves and signs its DNSKEY records with, as
-``proposed-ds`` checks them, whether or not there's a DS at the parent;
-``--output-format records`` holds back the provider's other DS records.
-It's ``null`` when the provider shows no keys or it couldn't be checked,
-for example the zone isn't signed or delegated, the parent lookup failed,
-or a DNSSEC operation is in progress. Both
-are ``null`` without ``--verify``. With ``--output-format
+``publishable_ds``, a list of the DS records ``proposed-ds`` verified,
+the provider's or, when it shows no keys, those computed from the served
+keys, whether or not there's a DS at the parent, and ``ds_checked``,
+whether they could be checked. When they couldn't, for example
+cryptography isn't installed, ``dnssec.enabled`` is ``false``, a DNSSEC
+operation is in progress or the parent lookup failed, ``publishable_ds``
+lists the provider's DS records already at the parent, publishing those
+changes nothing. ``--output-format records`` only emits the provider's DS
+records in that list, the others are held back with ``--verify found the
+zone wouldn't validate with it on every nameserver`` or ``--verify
+couldn't check it``. The verdict is ``null`` without ``--verify``. With ``--output-format
 records`` the verdict and the summaries of any problems and warnings are
 comments at the top of the zone's block:
 

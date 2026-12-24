@@ -363,9 +363,13 @@ def _zone_records(zone_name, zone, check_parent, verify=False):
                     and publishable is not None
                     and ds.to_rdata_text() not in publishable
                 ):
+                    # under --verify only DS records it verified, or that are
+                    # at the parent already, are emitted
                     blocker = (
-                        '--verify found the key it points at doesn\'t sign the '
-                        'zone\'s DNSKEY records on every nameserver'
+                        '--verify found the zone wouldn\'t validate with it on '
+                        'every nameserver'
+                        if zone['verdict']['ds_checked']
+                        else '--verify couldn\'t check it'
                     )
                 if (
                     not blocker
