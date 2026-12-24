@@ -537,14 +537,87 @@ class TestEvaluateParentDs(TestCase):
                 )
             )
 
-    def test_key_state(self):
-        # the only DS is for a retired or unpublished key
-        for state in ('retired', 'unpublished'):
-            checks, _, _ = run(parent_ds=[KSK_DS], keys=keys(ksk_state=state))
-            check = checks['parent-ds-key-state']
+    def test_key_state_unvalidated(self):
+        # the only DS is for a retired or unpublished key, and the served zone
+        # couldn't show it's harmless, signatures weren't checked
+        with patch('octodns.dnssec_verify._load_dnssec', return_value=None):
+            for state in ('retired', 'unpublished'):
+                checks, verdict, _ = run(
+                    parent_ds=[KSK_DS], keys=keys(ksk_state=state)
+                )
+                check = checks['parent-ds-key-state']
+                self.assertEqual('problem', check['status'])
+                self.assertTrue(
+                    check['summary'].endswith(
+                        ' only point at keys the provider is retiring or '
+                        'doesn\'t publish'
+                    )
+                )
+                self.assertIn(KSK_DS.to_rdata_text(), check['detail'])
+                self.assertEqual('broken', verdict['status'])
+            # nor does a DS that matches none of the provider's keys
+            checks, verdict, _ = run(parent_ds=[KSK_DS], keys=[key(ZSK, 'zsk')])
+            check = checks['parent-ds-keys']
             self.assertEqual('problem', check['status'])
-            self.assertIn('only point at keys', check['summary'])
+            self.assertIn('Publish the DS', check['detail'])
+
+    @needs_cryptography
+    def test_key_state(self):
+        # the only DS is for a retired or unpublished key, but the nameservers
+        # serve and sign with it, the provider's list and what's served
+        # disagree, it's not for the DS to change
+        for state in ('retired', 'unpublished'):
+            checks, verdict, _ = run(
+                parent_ds=[KSK_DS], keys=keys(ksk_state=state)
+            )
+            check = checks['parent-ds-key-state']
+            self.assertEqual('warning', check['status'])
+            self.assertTrue(
+                check['summary'].endswith(
+                    ' only point at keys the provider is retiring or doesn\'t '
+                    'publish, though the zone validates'
+                )
+            )
             self.assertIn(KSK_DS.to_rdata_text(), check['detail'])
+            self.assertIn(
+                'The nameservers serve and sign with these keys and the zone '
+                'validates, so the provider\'s key list and what\'s served '
+                'disagree',
+                check['detail'],
+            )
+            self.assertIn('Work out which is right', check['detail'])
+            self.assertNotIn('Publish the DS', check['detail'])
+            self.assertEqual('secure', verdict['status'])
+
+        # a DS that matches none of the provider's keys, the same
+        checks, verdict, _ = run(parent_ds=[KSK_DS], keys=[key(ZSK, 'zsk')])
+        check = checks['parent-ds-keys']
+        self.assertEqual('warning', check['status'])
+        self.assertTrue(
+            check['summary'].endswith(
+                ' match a key the provider reports, though the zone validates'
+            )
+        )
+        self.assertIn(
+            'The nameservers serve a key these match', check['detail']
+        )
+        self.assertEqual('secure', verdict['status'])
+
+        # a key the provider only reports by a SHA-256 DS, the parent has a
+        # SHA-384 one for it, that can't be checked, it's no mismatch
+        ds_only = {**key(KSK, 'ksk'), 'dnskey': None}
+        checks, verdict, _ = run(
+            parent_ds=[KSK.ds(ZONE, 4)], keys=[ds_only, key(ZSK, 'zsk')]
+        )
+        check = checks['parent-ds-keys']
+        self.assertEqual('warning', check['status'])
+        self.assertTrue(
+            check['summary'].endswith(
+                ' can\'t be checked against the provider\'s keys'
+            )
+        )
+        self.assertIn('only reports the key by DS records', check['detail'])
+        self.assertEqual('secure', verdict['status'])
 
         checks, _, _ = run(parent_ds=[KSK_DS], keys=keys(ksk_state='retired'))
         self.assertIn(
@@ -580,7 +653,7 @@ class TestEvaluateParentDs(TestCase):
             ],
         )
         check = checks['parent-ds-key-state']
-        self.assertEqual('problem', check['status'])
+        self.assertEqual('warning', check['status'])
         self.assertIn('for retired keys', check['detail'])
         self.assertIn('; for keys that aren\'t in', check['detail'])
 

@@ -1056,7 +1056,12 @@ The checks, by their ``id`` in the JSON output:
 
 ``parent-ds-keys``
   The parent's DS records against the provider's keys. ``problem`` when none
-  match, ``warning`` when some don't or can't be checked. ``skipped`` without
+  match, ``warning`` when some don't or can't be checked, for example a DS of
+  a digest type the provider only reports other DS records for. These
+  compare against the provider's API, so when the served zone validates,
+  ``chain`` and the signature checks pass, a mismatch is a ``warning``: the
+  provider's list and what's served disagree, work out which is right before
+  changing the DS records. ``skipped`` without
   the provider's keys, and when the provider reports no keys at all, as some
   providers don't expose them. Skipped comparisons with the provider's keys
   don't change the verdict, the checks against what the nameservers serve,
@@ -1069,8 +1074,10 @@ The checks, by their ``id`` in the JSON output:
 ``parent-ds-key-state``
   The provider's state for the keys the parent's DS records point at.
   ``warning`` for a DS for a retired or unpublished key while another points
-  at a key in use, ``problem`` when they all point at such keys. Only made
-  when a DS matches one of the provider's keys.
+  at a key in use, ``problem`` when they all point at such keys, a
+  ``warning`` instead when the served zone validates, as for
+  ``parent-ds-keys``. Only made when a DS matches one of the provider's
+  keys.
 
 ``parent-ds-digest``
   ``warning`` for a DS at the parent with a SHA-1 or other unsuitable digest

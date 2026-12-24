@@ -25,6 +25,7 @@ from .dnssec import (
     QUERY_TIMEOUT,
     NotDelegatedError,
     _IterativeLookup,
+    ds_matches_key,
 )
 from .dnssec import parent_ds as parent_ds_lookup
 from .idna import idna_decode
@@ -738,13 +739,19 @@ def _ds_from(zone):
     return 'octodns-dnssec shows it'
 
 
-def _key_matches(zone_name, key, ds):
-    if key['dnskey'] is not None:
-        return key['dnskey'].matches_ds(zone_name, ds) is True
-    return ds in key['ds']
+# Said when the provider's key list and the served zone disagree but
+# resolvers validate the zone.
+_LIST_DISAGREES = (
+    'The nameservers serve a key these match and the zone validates, so the '
+    'provider\'s key list and what\'s served disagree: its API may lag '
+    'behind, or the configured signing target isn\'t the provider the zone '
+    'is delegated to. Work out which is right before changing the DS '
+    'records at the parent, changing them to match the provider\'s list '
+    'could break a zone that works.'
+)
 
 
-def _check_parent_ds_keys(zone):
+def _check_parent_ds_keys(zone, validates=False):
     if not zone.parent_ds:
         return []
     skipped = _no_keys(
@@ -758,15 +765,32 @@ def _check_parent_ds_keys(zone):
     unmatched = []
     unverified = []
     for ds in zone.parent_ds:
-        keys = [k for k in zone.keys if _key_matches(zone.zone_name, k, ds)]
+        results = [
+            (key, ds_matches_key(zone.zone_name, key, ds)) for key in zone.keys
+        ]
+        keys = [key for key, match in results if match]
         if keys:
             matched[ds.to_rdata_text()] = keys
-        elif ds.digest_type in DnskeyValue.MATCH_DS_DIGEST_TYPES:
-            unmatched.append(ds)
-        else:
+        elif (
+            any(match is None for _, match in results)
+            or ds.digest_type not in DnskeyValue.MATCH_DS_DIGEST_TYPES
+        ):
             unverified.append(ds)
+        else:
+            unmatched.append(ds)
     checks = []
-    if unmatched and not matched:
+    if unmatched and not matched and validates:
+        checks.append(
+            _check(
+                'parent-ds-keys',
+                'warning',
+                'None of the parent\'s [[dss]] match a key the provider '
+                'reports, though the zone validates',
+                f'{_list(ds.to_rdata_text() for ds in unmatched)}. '
+                + _LIST_DISAGREES,
+            )
+        )
+    elif unmatched and not matched:
         checks.append(
             _check(
                 'parent-ds-keys',
@@ -804,7 +828,9 @@ def _check_parent_ds_keys(zone):
                 'provider\'s keys',
                 f'{_list(ds.to_rdata_text() for ds in unverified)}. Their '
                 'digest type isn\'t one octoDNS can check, SHA-1, SHA-256 or '
-                'SHA-384. Replace them with SHA-256 DS records.',
+                'SHA-384, or the provider only reports the key by DS records '
+                'of other digest types. A digest type that isn\'t one of '
+                'those is best replaced with a SHA-256 DS record.',
             )
         )
     else:
@@ -817,11 +843,11 @@ def _check_parent_ds_keys(zone):
             )
         )
     if matched:
-        checks.append(_check_parent_ds_key_state(matched))
+        checks.append(_check_parent_ds_key_state(matched, validates))
     return checks
 
 
-def _check_parent_ds_key_state(matched):
+def _check_parent_ds_key_state(matched, validates=False):
     retired = []
     unpublished = []
     good = False
@@ -857,6 +883,17 @@ def _check_parent_ds_key_state(matched):
             detail + 'Another DS points at a key in use, so the zone '
             'validates. Once the key rollover is done, remove these at the '
             'parent.',
+        )
+    if validates:
+        return _check(
+            'parent-ds-key-state',
+            'warning',
+            'The parent\'s [[dss]] only point at keys the provider is '
+            'retiring or doesn\'t publish, though the zone validates',
+            detail
+            + _LIST_DISAGREES.replace(
+                'serve a key these match', 'serve and sign with these keys'
+            ),
         )
     return _check(
         'parent-ds-key-state',
@@ -1809,9 +1846,19 @@ def evaluate(
         *_check_signatures(zone, dnssec, now),
         _check_dnskey_consistent(zone),
         _check_dnskey_provider(zone),
-        *_check_parent_ds_keys(zone),
-        _check_parent_ds_digest(zone),
     ]
+    # the checks against the provider's keys only find problems when the
+    # served zone doesn't show they're harmless
+    statuses = {check['id']: check['status'] for check in checks if check}
+    validates = (
+        statuses.get('chain') in ('ok', 'warning')
+        and statuses.get('dnskey-signature') == 'ok'
+        and statuses.get('soa-signature') == 'ok'
+        and statuses.get('signature-validity') != 'problem'
+    )
+    checks.extend(
+        (*_check_parent_ds_keys(zone, validates), _check_parent_ds_digest(zone))
+    )
     if configured:
         checks.append(_check_config(zone, enabled))
     checks = [check for check in checks if check is not None]

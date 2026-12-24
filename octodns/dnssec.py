@@ -593,6 +593,37 @@ METHODS = {
 }
 
 
+def ds_matches_key(zone_name, key, ds):
+    '''
+    Whether a DS record refers to one of a provider's keys.
+
+    :param zone_name: The zone's (IDNA encoded) name.
+    :type zone_name: str
+    :param key: A key as :meth:`octodns.provider.base.BaseProvider.dnssec_keys`
+                returns them.
+    :type key: dict
+    :param ds: The DS record.
+    :type ds: octodns.record.ds.DsValue
+
+    :return: True if it does, False if it doesn't, None when that can't be
+             told: the DS's digest type can't be computed, or the key is
+             only known by its DS records, none of the DS's digest type,
+             and the DS has the key's tag and algorithm.
+    :rtype: bool or None
+    '''
+    if key['dnskey'] is not None:
+        return key['dnskey'].matches_ds(zone_name, ds)
+    if ds in key['ds']:
+        return True
+    if (
+        ds.key_tag == key['key_tag']
+        and ds.algorithm == key['algorithm']
+        and ds.digest_type not in {d.digest_type for d in key['ds']}
+    ):
+        return None
+    return False
+
+
 def parent_ds(zone_name, method='resolver'):
     '''
     Look up the DS records for a zone at its parent with a live DNS query.

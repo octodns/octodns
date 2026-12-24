@@ -20,6 +20,7 @@ import dns.exception
 from . import __version__
 from .deprecation import deprecated
 from .dnssec import METHODS as DS_LOOKUP_METHODS
+from .dnssec import ds_matches_key
 from .dnssec import parent_ds as lookup_parent_ds
 from .dnssec_verify import verify_zone
 from .idna import IdnaDict, idna_decode, idna_encode
@@ -2113,23 +2114,10 @@ class Manager(object):
                         and ds.digest_type in DnskeyValue.MATCH_DS_DIGEST_TYPES
                     )
                     for key in keys:
-                        if key['dnskey'] is not None:
-                            match = key['dnskey'].matches_ds(zone_name, ds)
-                        elif ds in key['ds']:
-                            match = True
-                        else:
-                            match = False
-                            # the key's DS records are all there is to go
-                            # on, one for its key of a digest type it has no
-                            # DS for can't be verified
-                            if (
-                                ds.key_tag == key['key_tag']
-                                and ds.algorithm == key['algorithm']
-                                and ds.digest_type
-                                not in {d.digest_type for d in key['ds']}
-                            ):
-                                verifiable = False
-                        if match:
+                        match = ds_matches_key(zone_name, key, ds)
+                        if match is None:
+                            verifiable = False
+                        elif match:
                             key['parent_ds'].append(ds)
                             matched = True
                     if matched:
