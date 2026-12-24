@@ -1111,7 +1111,9 @@ The checks, by their ``id`` in the JSON output:
   period: one that can't be checked, e.g. for its algorithm, lends it none.
   When no signature that counts is in its validity period, it's a
   ``problem`` with a DS and a ``warning`` without one. ``skipped`` when no
-  signature that counts could be checked anywhere. An expired signature
+  signature that counts could be checked anywhere. A record set none of
+  whose signatures that count check out isn't judged, the signature checks
+  report it, and an ``ok`` then lists those record sets. An expired signature
   served alongside a valid one in its period is a ``warning``: resolvers only
   need one, but a signer normally drops old signatures. Expiring within 3 days
   while in the last quarter of its validity period is a ``warning``, re-signing

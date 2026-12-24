@@ -2368,6 +2368,7 @@ def _check_validity(zone, assessed, now):
     bad = set()
     leftover = set()
     soon = set()
+    unjudged = []
     earliest = None
     for server, anchors, results in assessed:
         for field, rows in results.items():
@@ -2383,6 +2384,7 @@ def _check_validity(zone, assessed, now):
                     rrsig for rrsig, result in relevant if result == 'valid'
                 ]
                 if not candidates:
+                    unjudged.append(f'{field.upper()} on {_label(server)}')
                     continue
             good = [rrsig for rrsig in candidates if not _outside(rrsig, now)]
             notes = {_outside(rrsig, now) for rrsig, _ in rows} - {None}
@@ -2451,6 +2453,15 @@ def _check_validity(zone, assessed, now):
             f'{"; ".join(sorted(soon))}. Providers normally re-sign well '
             'before then; if this is still the case tomorrow, re-signing may '
             'have stopped, contact the provider before they expire.',
+        )
+    if unjudged:
+        return _check(
+            'signature-validity',
+            'ok',
+            'The [[rrsig]] that check out are in their validity period, the '
+            f'first expires {_when(earliest)}',
+            f'Not judged, as none of their signatures that count check out, '
+            f'see the signature checks: {_list(unjudged)}.',
         )
     return _check(
         'signature-validity',

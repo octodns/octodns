@@ -1500,8 +1500,21 @@ class TestEvaluateCurrentAndValid(TestCase):
         obs = observed(server(**kwargs), ns2(**kwargs))
         checks, verdict, _ = run(obs, parent_ds=[ds_for(ksk)])
         self.assertEqual('skipped', checks['soa-signature']['status'])
-        # the DNSKEY records' signature is the one judged
-        self.assertEqual('ok', checks['signature-validity']['status'])
+        # the DNSKEY records' signature is the one judged, the SOA's aren't,
+        # it doesn't say they all are in their validity period
+        check = checks['signature-validity']
+        self.assertEqual('ok', check['status'])
+        self.assertTrue(
+            check['summary'].startswith(
+                'The signatures that check out are in their validity period'
+            ),
+            check['summary'],
+        )
+        self.assertIn(
+            'SOA on ns1.signed.tests. (10.3.0.1), SOA on ns2.signed.tests. '
+            '(10.3.0.2)',
+            check['detail'],
+        )
         self.assertEqual('unverified', verdict['status'])
 
         # nothing that counts can be checked anywhere, the validity periods
