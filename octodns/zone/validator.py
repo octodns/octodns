@@ -14,6 +14,36 @@ from .exception import ZoneException
 ValidationReason
 
 
+def target_exists(zone, hostname, record):
+    '''
+    Whether the target of ``record`` has records in ``zone``, either its own or
+    those of the wildcard that covers it. The only wildcard that can cover a
+    name is the one immediately below its closest existing ancestor, and a name
+    with records below it exists, so no wildcard covers it. ``record`` doesn't
+    count when it is at that wildcard, otherwise it would cover its own missing
+    target.
+
+    Reference: https://datatracker.ietf.org/doc/html/rfc4592#section-3.3.1
+
+    :param zone: The Zone to search.
+    :param hostname: Target name relative to the zone (``''`` for the apex).
+    :param record: The record that points to the target.
+    :returns: bool
+    '''
+    if zone.get(hostname):
+        return True
+
+    names = {r.name for r in zone.records}
+    while hostname and not any(
+        n == hostname or n.endswith(f'.{hostname}') for n in names
+    ):
+        hostname = hostname.partition('.')[2]
+        wildcard = f'*.{hostname}' if hostname else '*'
+        if zone.get(wildcard) - {record}:
+            return True
+    return False
+
+
 class ZoneValidatorRegistry:
     log = getLogger('Zone')
 
