@@ -1659,6 +1659,65 @@ class TestEvaluateProposedDs(TestCase):
             ns2(dnskey_rrsigs=(DNSKEY_RRSIG_ZSK,)),
         )
 
+    def test_replacement(self):
+        # a DS at the parent for KSK a, which the provider has as published,
+        # KSK b's active but only a signs the DNSKEY records: the provider's
+        # DS for b would replace a's, and that would break the zone
+        a, b, zsk = make_key(), make_key(), make_key(flags=256)
+
+        def provider_key(key, state):
+            value = DnskeyValue(DnskeyValue.from_rdata_text(key[1].to_text()))
+            return {
+                'key_tag': value.key_tag,
+                'state': state,
+                'dnskey': value,
+                'ds': [value.ds(ZONE)] if value.sep else [],
+            }
+
+        def verify(dnskey_signers, states):
+            kwargs = signed_by((a, b, zsk), dnskey_signers, (zsk,))
+            return run(
+                observed(server(**kwargs), ns2(**kwargs)),
+                parent_ds=[ds_for(a)],
+                keys=[
+                    provider_key(key, state)
+                    for key, state in zip((a, b, zsk), states)
+                ],
+                signing=True,
+                configured=True,
+                enabled=True,
+            )
+
+        checks, verdict, _ = verify((a,), ('published', 'active', 'active'))
+        check = checks['proposed-ds']
+        self.assertEqual('warning', check['status'])
+        self.assertIn(
+            f'key tag {ds_for(b).key_tag} doesn\'t sign the DNSKEY records',
+            check['detail'],
+        )
+        self.assertIn('Keep the DS records at the parent', check['detail'])
+        self.assertEqual('secure', verdict['status'])
+        self.assertIsNone(verdict['publish_ds'])
+        # the records output holds b's DS back
+        self.assertEqual([], verdict['publishable_ds'])
+
+        # b signs them too: its DS can be published
+        checks, verdict, _ = verify((a, b), ('published', 'active', 'active'))
+        self.assertEqual('ok', checks['proposed-ds']['status'])
+        self.assertEqual([ds_for(b).to_rdata_text()], verdict['publishable_ds'])
+
+        # the provider's DS is the one at the parent: nothing new to check,
+        # no proposed-ds check, and it's publishable
+        checks, verdict, _ = verify((a,), ('active', 'published', 'active'))
+        self.assertNotIn('proposed-ds', checks)
+        self.assertEqual([ds_for(a).to_rdata_text()], verdict['publishable_ds'])
+
+        # no DS the provider would publish, a's retiring and b's only
+        # published: nothing to check or present
+        checks, verdict, _ = verify((a,), ('retired', 'published', 'active'))
+        self.assertNotIn('proposed-ds', checks)
+        self.assertEqual([], verdict['publishable_ds'])
+
     def test_ready(self):
         checks, verdict, _ = self.verify()
         check = checks['proposed-ds']

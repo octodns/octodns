@@ -1010,9 +1010,12 @@ The checks, by their ``id`` in the JSON output:
   records is checked.
 
 ``proposed-ds``
-  Only made for a signed zone with no DS at the parent. Before saying to
-  publish a DS record it checks the key each one would point at: the DS
-  records the provider reports for keys nothing holds back or, when it
+  Only made for a signed zone with no DS at the parent, or with DS records
+  at the parent when the provider reports one that isn't among them, which
+  would replace them or be added. Before saying to publish a DS record it
+  checks the key each one would point at: the DS records the provider
+  reports for keys nothing holds back or, with no DS at the parent and
+  when it
   shows no keys, the served key signing keys, leaving out those using
   RSASHA1 (5) or RSASHA1-NSEC3-SHA1 (7), which RFC 9905 says mustn't get a
   DS. A key passes when every signed
@@ -1020,7 +1023,8 @@ The checks, by their ``id`` in the JSON output:
   ``ok`` when they pass, ``info`` when some of the provider's don't, those
   are left out of ``--output-format records``, and ``warning`` when none
   does, or there's no DS record to publish: publishing one would make the
-  zone bogus. When different nameservers serve different
+  zone bogus. With DS records at the parent it says to keep them as they
+  are. When different nameservers serve different
   key signing keys it says the zone looks like it has more than one signer,
   every signer's DS would have to be published together, and octoDNS
   doesn't support that yet.
@@ -1259,8 +1263,13 @@ checks that passed, and ``verdict``, an object with ``status``, one of
 ``undelegated``, ``summary``, and ``publish_ds``: ``true`` when the verdict
 says to publish a DS record now, ``false`` when there's none at the parent
 and it says not to, ``null`` when there's one already, and
-``publishable_ds``, the provider's DS records that passed ``proposed-ds``,
-``null`` when that check wasn't made or the provider shows no keys. Both
+``publishable_ds``, the provider's DS records that point at a key every
+signed nameserver serves and signs its DNSKEY records with, as
+``proposed-ds`` checks them, whether or not there's a DS at the parent;
+``--output-format records`` holds back the provider's other DS records.
+It's ``null`` when the provider shows no keys or it couldn't be checked,
+for example the zone isn't signed or delegated, the parent lookup failed,
+or a DNSSEC operation is in progress. Both
 are ``null`` without ``--verify``. With ``--output-format
 records`` the verdict and the summaries of any problems and warnings are
 comments at the top of the zone's block:

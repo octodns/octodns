@@ -1922,15 +1922,20 @@ def _signs_dnskeys(zone, dnssec, server, value, now):
 
 def _check_proposed_ds(zone, dnssec, now):
     '''
-    Before the checks say to publish a DS record: whether each one they'd
-    say to publish points at a key every signed nameserver serves and signs
-    its DNSKEY records with, else publishing it would break the zone.
+    Before the checks or the records output present a DS record to publish:
+    whether each one points at a key every signed nameserver serves and
+    signs its DNSKEY records with, else publishing it would break the zone.
+    With DS records at the parent it's the provider's DS records that would
+    replace them or be added, the check is only made when one of them isn't
+    at the parent already.
 
-    :return: The check, None when it isn't made, and the DS records that
-             pass, RDATA text, None unless they're the provider's.
+    :return: The check, None when it isn't made, and the provider's DS
+             records that pass, RDATA text, None when there are no provider
+             keys or it isn't known.
     '''
     if (
-        zone.parent_ds != []
+        zone.parent_ds is None
+        or (zone.has_ds and not zone.keys)
         or not zone.signed
         or zone.stopping
         or zone.changing
@@ -1939,6 +1944,8 @@ def _check_proposed_ds(zone, dnssec, now):
     ):
         return None, None
     candidates = _proposed(zone)
+    if not candidates and zone.has_ds:
+        return None, []
     if not candidates:
         return (
             _check(
@@ -2001,6 +2008,10 @@ def _check_proposed_ds(zone, dnssec, now):
     except ImportError:
         return None, None
     publishable = [ds.to_rdata_text() for ds in passed] if zone.keys else None
+    if all(ds in zone.parent_ds for _, ds, _ in candidates):
+        # nothing that isn't at the parent already, the other checks cover
+        # those
+        return None, publishable
     label = 'key tag' if len(tags) == 1 else 'key tags'
     if not passed:
         # different nameservers serving different key signing keys look like
@@ -2013,7 +2024,13 @@ def _check_proposed_ds(zone, dnssec, now):
             )
             for server in zone.signed
         }
-        if len(seps) > 1:
+        if zone.has_ds:
+            advice = (
+                'Keep the DS records at the parent as they are, don\'t '
+                'replace them with these, until the provider signs with the '
+                'key, then run --verify again.'
+            )
+        elif len(seps) > 1:
             advice = (
                 'Different nameservers serve different key signing keys, so '
                 'the zone looks like it has more than one signer. Then every '
