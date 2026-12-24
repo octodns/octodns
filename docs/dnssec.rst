@@ -1008,7 +1008,10 @@ The checks, by their ``id`` in the JSON output:
   ``ok`` when they pass, ``info`` when some of the provider's don't, those
   are left out of ``--output-format records``, and ``warning`` when none
   does, or the provider reports no DS record to publish: publishing one
-  would make the zone bogus.
+  would make the zone bogus. When different nameservers serve different
+  key signing keys it says the zone looks like it has more than one signer,
+  every signer's DS would have to be published together, and octoDNS
+  doesn't support that yet.
 
 ``delegation``
   The nameservers the parent delegates to against the zone's own NS records,

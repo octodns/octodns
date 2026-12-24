@@ -1965,6 +1965,30 @@ def _check_proposed_ds(zone, dnssec, now):
     publishable = [ds.to_rdata_text() for ds in passed] if zone.keys else None
     label = 'key tag' if len(tags) == 1 else 'key tags'
     if not passed:
+        # different nameservers serving different key signing keys look like
+        # more than one signer
+        seps = {
+            frozenset(
+                text
+                for text, value in zone.served_keys(server).items()
+                if value.sep
+            )
+            for server in zone.signed
+        }
+        if len(seps) > 1:
+            advice = (
+                'Different nameservers serve different key signing keys, so '
+                'the zone looks like it has more than one signer. Then every '
+                'signer\'s DS record would have to be published together, and '
+                'octoDNS doesn\'t support that yet. Make sure only one '
+                'provider signs and serves the zone before publishing.'
+            )
+        else:
+            advice = (
+                'Check the zone\'s keys at the provider, it may still be '
+                'setting up its key signing key, and run --verify again '
+                'before publishing.'
+            )
         return (
             _check(
                 'proposed-ds',
@@ -1973,9 +1997,7 @@ def _check_proposed_ds(zone, dnssec, now):
                 'keys',
                 f'{"; ".join(failed)}. A DS record only works for a key that '
                 'signs the zone\'s [[dnskey]] on every nameserver, publishing '
-                'one for these keys would make the zone [[bogus]]. Check the '
-                'zone\'s keys at the provider, it may still be setting up its '
-                'key signing key, and run --verify again before publishing.',
+                f'one for these keys would make the zone [[bogus]]. {advice}',
             ),
             publishable,
         )
@@ -1985,7 +2007,12 @@ def _check_proposed_ds(zone, dnssec, now):
                 'proposed-ds',
                 'info',
                 'The DS records to publish point at keys that sign the zone\'s '
-                f'keys, {label} {_list(tags)}, some of the provider\'s don\'t',
+                f'keys, {label} {_list(tags)}, '
+                + (
+                    'some of the provider\'s don\'t'
+                    if zone.keys
+                    else 'some of the served key signing keys don\'t'
+                ),
                 f'{"; ".join(failed)}. Those are left out of what --verify says '
                 'to publish.',
             ),

@@ -1567,6 +1567,43 @@ class TestEvaluateProposedDs(TestCase):
         self.assertEqual('warning', checks['dnskey-provider']['status'])
         self.assertIs(False, verdict['publish_ds'])
 
+    def test_two_signers(self):
+        # each nameserver serves and signs with only its own key signing key,
+        # the zone looks like it has two signers, no one DS works for both
+        k1, k2 = make_key(), make_key()
+        z1, z2 = make_key(flags=256), make_key(flags=256)
+        obs = observed(
+            server(**signed_by((k1, z1), (k1,), (z1,))),
+            ns2(**signed_by((k2, z2), (k2,), (z2,))),
+        )
+        v1 = DnskeyValue(DnskeyValue.from_rdata_text(k1[1].to_text()))
+        for provider_keys in ([], [key(v1, 'ksk')]):
+            checks, verdict, _ = self.verify(obs, keys=provider_keys)
+            check = checks['proposed-ds']
+            self.assertEqual('warning', check['status'])
+            self.assertIn('more than one signer', check['detail'])
+            self.assertIn('doesn\'t support that yet', check['detail'])
+            self.assertIs(False, verdict['publish_ds'])
+
+    def test_some_served_keys_dont_sign(self):
+        # the provider shows no keys, of the two served key signing keys only
+        # one signs the DNSKEY records
+        k1, k2 = make_key(), make_key()
+        zsk = make_key(flags=256)
+        kwargs = signed_by((k1, k2, zsk), (k1,), (zsk,))
+        checks, _, _ = self.verify(
+            observed(server(**kwargs), ns2(**kwargs)), keys=[]
+        )
+        check = checks['proposed-ds']
+        self.assertEqual('info', check['status'])
+        self.assertTrue(
+            check['summary'].endswith(
+                'some of the served key signing keys don\'t'
+            ),
+            check['summary'],
+        )
+        self.assertNotIn('more than one signer', check['detail'])
+
     def test_nothing_to_publish(self):
         # the provider's only key signing key is retired, it reports nothing
         # to publish
