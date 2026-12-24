@@ -1018,9 +1018,9 @@ class Manager(object):
                 )
 
         aliased_zones = {}
-        # the eligible targets of each zone that is planned, or None when the
-        # zone was skipped for having no eligible sources or targets
-        zone_targets = {}
+        # what each zone is planned with, or None when the zone was skipped for
+        # having no eligible sources or targets
+        zone_kwargs = {}
         delayed_arpa = []
         futures = []
 
@@ -1073,7 +1073,7 @@ class Manager(object):
 
             if not sources:
                 self.log.info('sync:   no eligible sources, skipping')
-                zone_targets[zone_name] = None
+                zone_kwargs[zone_name] = None
                 continue
 
             if eligible_targets:
@@ -1084,7 +1084,7 @@ class Manager(object):
                 # when we don't have any eligible targets, waste of
                 # time/resources
                 self.log.info('sync:   no eligible targets, skipping')
-                zone_targets[zone_name] = None
+                zone_kwargs[zone_name] = None
                 continue
 
             self.log.info('sync:     targets=%s', targets)
@@ -1103,7 +1103,6 @@ class Manager(object):
                 raise ManagerException(
                     f'Zone {decoded_zone_name}, unknown ' f'target: {target}'
                 )
-            zone_targets[zone_name] = targets
 
             kwargs = {
                 'zone_name': zone_name,
@@ -1113,6 +1112,7 @@ class Manager(object):
                 'lenient': lenient,
                 'snapshot': zone_name in alias_sources,
             }
+            zone_kwargs[zone_name] = kwargs
 
             if self.auto_arpa and zone_name.endswith('arpa.'):
                 delayed_arpa.append(kwargs)
@@ -1135,10 +1135,7 @@ class Manager(object):
         # Populate aliases zones.
         futures = []
         for zone_name, zone_source in aliased_zones.items():
-            if (
-                zone_source in zone_targets
-                and zone_targets[zone_source] is None
-            ):
+            if zone_source in zone_kwargs and zone_kwargs[zone_source] is None:
                 # the source zone was skipped, skip its aliases too
                 self.log.info(
                     'sync:   alias zone=%s, source zone skipped, skipping',
@@ -1151,15 +1148,16 @@ class Manager(object):
                 raise ManagerException(
                     f'Zone {idna_decode(zone_name)} cannot be synced without zone {zone_source} sinced it is aliased'
                 )
+            source_kwargs = zone_kwargs[zone_source]
             futures.append(
                 self._executor.submit(
                     self._populate_and_plan,
                     zone_name,
-                    processors,
+                    source_kwargs['processors'],
                     [],
-                    zone_targets[zone_source],
+                    source_kwargs['targets'],
                     desired=desired_config,
-                    lenient=lenient,
+                    lenient=source_kwargs['lenient'],
                 )
             )
 

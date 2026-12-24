@@ -1118,6 +1118,61 @@ zones:
             )
             self.assertEqual(0, tc)
 
+    def test_aliases_processors_and_lenient(self):
+        with TemporaryDirectory() as tmpdir:
+            for zone_name in ('source.tests.', 'last.tests.'):
+                with open(join(tmpdir.dirname, f'{zone_name}yaml'), 'w') as fh:
+                    fh.write('''a:
+  type: A
+  value: 1.2.3.4
+txt:
+  type: TXT
+  value: hello world
+''')
+            config_filename = join(tmpdir.dirname, 'config.yaml')
+            dump = join(tmpdir.dirname, 'dump')
+            with open(config_filename, 'w') as fh:
+                fh.write(f'''providers:
+  in:
+    class: octodns.provider.yaml.YamlProvider
+    directory: {tmpdir.dirname}
+  dump:
+    class: octodns.provider.yaml.YamlProvider
+    directory: {dump}
+processors:
+  no-a:
+    class: octodns.processor.filter.TypeRejectlistFilter
+    rejectlist: [A]
+  no-txt:
+    class: octodns.processor.filter.TypeRejectlistFilter
+    rejectlist: [TXT]
+zones:
+  alias.tests.:
+    alias: source.tests.
+  source.tests.:
+    lenient: true
+    processors: [no-txt]
+    sources: [in]
+    targets: [dump]
+  last.tests.:
+    processors: [no-a]
+    sources: [in]
+    targets: [dump]
+''')
+            manager = Manager(config_filename)
+            with patch.object(
+                manager, '_populate_and_plan', wraps=manager._populate_and_plan
+            ) as mock:
+                # one record in each of the three zones
+                self.assertEqual(3, manager.sync(dry_run=False))
+
+            # the alias is planned like its source zone, not like the last one
+            with open(join(dump, 'alias.tests.yaml')) as fh:
+                self.assertEqual(['a'], list(safe_load(fh)))
+            alias_call = mock.call_args_list[-1]
+            self.assertEqual('alias.tests.', alias_call.args[0])
+            self.assertTrue(alias_call.kwargs['lenient'])
+
     def test_compare(self):
         with TemporaryDirectory() as tmpdir:
             environ['YAML_TMP_DIR'] = tmpdir.dirname
