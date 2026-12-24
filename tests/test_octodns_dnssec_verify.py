@@ -1179,6 +1179,35 @@ class TestEvaluateChain(TestCase):
         )
         self.assertEqual('secure', verdict['status'])
 
+    def test_digest_preference(self):
+        # a correct SHA-1 DS and an incorrect SHA-256 one for the same key:
+        # validators ignore SHA-1 DS records when there are SHA-256 ones
+        # (RFC 4509), so the SHA-1 one can't save the zone
+        wrong = DsValue(DsValue.from_rdata_text(f'64661 13 2 {"ab" * 32}'))
+        checks, verdict, _ = run(parent_ds=[KSK_SHA1, wrong])
+        check = checks['chain']
+        self.assertEqual('problem', check['status'])
+        self.assertIn(
+            f'{KSK_SHA1.to_rdata_text()} isn\'t used', check['detail']
+        )
+        self.assertEqual('broken', verdict['status'])
+
+        # the same with SHA-384, some validators only use the strongest
+        # digest type there is
+        wrong = DsValue(DsValue.from_rdata_text(f'64661 13 4 {"ab" * 48}'))
+        checks, verdict, _ = run(parent_ds=[KSK_DS, wrong])
+        self.assertEqual('problem', checks['chain']['status'])
+        self.assertEqual('broken', verdict['status'])
+
+        # both right, the SHA-1 one is mentioned, it doesn't change the result
+        with patch('octodns.dnssec_verify._load_dnssec', return_value=None):
+            checks, _, _ = run(parent_ds=[KSK_SHA1, KSK_DS])
+        check = checks['chain']
+        self.assertEqual('ok', check['status'])
+        self.assertIn(
+            f'{KSK_SHA1.to_rdata_text()} isn\'t used', check['detail']
+        )
+
     def test_unchecked_digest(self):
         # the parent's only DS is of a digest type that can't be checked,
         # nothing was matched, so the chain isn't called broken
@@ -1230,6 +1259,109 @@ class TestEvaluateChain(TestCase):
             check = checks['chain']
             self.assertEqual('problem', check['status'])
             self.assertIn(why, check['detail'])
+
+
+def make_key(algorithm=13, flags=257):
+    # a new key pair, needs cryptography: the private key and the DNSKEY
+    from cryptography.hazmat.primitives.asymmetric import ec, rsa
+
+    dnssec = _load_dnssec()
+    if algorithm == 13:
+        private = ec.generate_private_key(ec.SECP256R1())
+    else:
+        private = rsa.generate_private_key(public_exponent=65537, key_size=1024)
+    return private, dnssec.make_dnskey(private.public_key(), algorithm, flags)
+
+
+def colliding_keys():
+    # two key signing keys with the same algorithm and key tag, RFC 4034
+    # appendix B allows that, a few hundred keys find a pair
+    dnssec = _load_dnssec()
+    seen = {}
+    while True:
+        new = make_key()
+        tag = dnssec.key_id(new[1])
+        if tag in seen:
+            return seen[tag], new
+        seen[tag] = new
+
+
+def ds_for(key, digest_type=2):
+    value = DnskeyValue(DnskeyValue.from_rdata_text(key[1].to_text()))
+    return value.ds(ZONE, digest_type)
+
+
+def signed_by(served, dnskey_signers, soa_signers):
+    # server() arguments for a zone serving these keys, its DNSKEY and SOA
+    # records signed by the given ones
+    dnssec = _load_dnssec()
+    origin = dns.name.from_text(ZONE)
+    dnskeys = tuple(key[1].to_text() for key in served)
+
+    def sign(rrset_, key):
+        return dnssec.sign(
+            rrset_,
+            key[0],
+            origin,
+            key[1],
+            inception=INCEPTION,
+            expiration=EXPIRATION,
+        ).to_text()
+
+    dnskey_rrset = rrset(ZONE, 'DNSKEY', *dnskeys)
+    soa_rrset = rrset(ZONE, 'SOA', SIGNED_SOA)
+    return {
+        'dnskeys': dnskeys,
+        'dnskey_rrsigs': tuple(sign(dnskey_rrset, k) for k in dnskey_signers),
+        'soa_rrsigs': tuple(sign(soa_rrset, k) for k in soa_signers),
+    }
+
+
+@needs_cryptography
+class TestEvaluateAnchors(TestCase):
+    def test_key_tag_collision(self):
+        # the DS matches key a, key b has the same algorithm and key tag and
+        # it alone signs the DNSKEY records, resolvers only use a
+        a, b = colliding_keys()
+        zsk = make_key(flags=256)
+        kwargs = signed_by((a, b, zsk), (b,), (zsk,))
+        checks, verdict, _ = run(
+            observed(server(**kwargs), ns2(**kwargs)), parent_ds=[ds_for(a)]
+        )
+        self.assertEqual('problem', checks['dnskey-signature']['status'])
+        self.assertEqual('broken', verdict['status'])
+        # signed by a it's fine
+        kwargs = signed_by((a, b, zsk), (a,), (zsk,))
+        checks, verdict, _ = run(
+            observed(server(**kwargs), ns2(**kwargs)), parent_ds=[ds_for(a)]
+        )
+        self.assertEqual('ok', checks['dnskey-signature']['status'])
+        self.assertEqual('secure', verdict['status'])
+
+    def test_anchored_on_different_servers(self):
+        # mid rollover, each server serves and signs with a different key
+        # signing key and the parent has a DS for each: neither DS is stale
+        k1 = make_key()
+        k2 = make_key()
+        zsk = make_key(flags=256)
+        obs = observed(
+            server(**signed_by((k1, zsk), (k1,), (zsk,))),
+            ns2(**signed_by((k2, zsk), (k2,), (zsk,))),
+        )
+        checks, verdict, _ = run(obs, parent_ds=[ds_for(k1), ds_for(k2)])
+        self.assertEqual('ok', checks['chain']['status'])
+        self.assertEqual('warning', checks['dnskey-consistent']['status'])
+        self.assertEqual('secure', verdict['status'])
+
+        # only k1's DS at the parent, ns2 is broken, but k1's DS is what ns1
+        # needs, it mustn't be called old
+        checks, verdict, _ = run(obs, parent_ds=[ds_for(k1)])
+        check = checks['chain']
+        self.assertEqual('problem', check['status'])
+        self.assertIn('ns2.signed.tests. (10.3.0.2)', check['detail'])
+        self.assertNotIn('remove the old', check['detail'])
+        self.assertIn('Don\'t remove', check['detail'])
+        self.assertEqual('broken', verdict['status'])
 
 
 class TestEvaluateUnusableKeys(TestCase):

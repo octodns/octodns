@@ -1039,11 +1039,19 @@ The checks, by their ``id`` in the JSON output:
   resolvers accept but usually means the DS is for the ZSK. Only DS records
   of a digest type octoDNS can check, SHA-1, SHA-256 or SHA-384, are
   matched, others are mentioned. ``skipped`` when none of them can be
-  checked, the verdict is then ``Couldn't be verified``.
+  checked, the verdict is then ``Couldn't be verified``. Like validators,
+  it only uses the DS records of the strongest digest type the parent has:
+  validators ignore SHA-1 DS records when there are SHA-256 ones (RFC 4509)
+  and some only use the strongest type, so a right SHA-1 DS doesn't make up
+  for a wrong SHA-256 one. The ones it doesn't use are mentioned. A DS is
+  only called left over when no nameserver serves a key it matches, during
+  a key change different nameservers may need different DS records, and
+  when only some nameservers serve no key a DS matches, it says not to
+  remove the DS records the others need.
 
 ``dnskey-signature`` and ``soa-signature``
-  The signatures over the DNSKEY records, which must be made by the key the
-  parent's DS points at, and over the SOA record, which must be made by one
+  The signatures over the DNSKEY records, which must be made by exactly the
+  key the parent's DS points at, not another with the same key tag, and over the SOA record, which must be made by one
   of the served keys, checked cryptographically on each nameserver. With a
   DS a bad signature is a ``problem``, without one a ``warning``. One valid
   signature is enough. ``skipped`` when cryptography isn't installed, see

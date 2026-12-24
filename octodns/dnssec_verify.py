@@ -599,13 +599,16 @@ class _Zone(object):
         # keys that can't be used, they're left out of what's derived from
         # the keys but stay in the RRset for checking its signatures
         self.served = {}
+        self.rdatas = {}
         self.unusable = []
         for server in self.signed:
             served = {}
+            rdatas = {}
             for rdata in server['dnskey']:
                 value = _dnskey(rdata)
                 if value is not None:
                     served[value.to_rdata_text()] = value
+                    rdatas[value.to_rdata_text()] = rdata
                 else:
                     self.unusable.append(
                         f'{_label(server)}: '
@@ -613,6 +616,7 @@ class _Zone(object):
                         f'({_unusable_reason(rdata)})'
                     )
             self.served[id(server)] = served
+            self.rdatas[id(server)] = rdatas
         self.has_ds = bool(parent_ds)
         # the parent's DS records of a digest type that can be checked
         # against a key
@@ -621,9 +625,29 @@ class _Zone(object):
             for ds in parent_ds or []
             if ds.digest_type in DnskeyValue.MATCH_DS_DIGEST_TYPES
         ]
+        # those validators use: they ignore a DS with a weaker digest type
+        # when the parent has one with a stronger type, SHA-1 when there's
+        # SHA-256 (RFC 4509 section 3), and some only use the strongest type
+        # there is, so the chain is judged on the strongest
+        strongest = max(
+            (_DIGEST_STRENGTH[ds.digest_type] for ds in self.checkable_ds),
+            default=None,
+        )
+        self.anchor_ds = [
+            ds
+            for ds in self.checkable_ds
+            if _DIGEST_STRENGTH[ds.digest_type] == strongest
+        ]
+        self.ignored_ds = [
+            ds for ds in self.checkable_ds if ds not in self.anchor_ds
+        ]
 
     def served_keys(self, server):
         return self.served[id(server)]
+
+    def rdata(self, server, value):
+        # the served DNSKEY rdata a key came from
+        return self.rdatas[id(server)][value.to_rdata_text()]
 
     def all_served(self):
         ret = {}
@@ -633,6 +657,10 @@ class _Zone(object):
 
 
 _QUERIES = ('soa', 'dnskey', 'ns')
+
+# How strong each DS digest type that can be checked is, SHA-1, SHA-256
+# and SHA-384.
+_DIGEST_STRENGTH = {1: 1, 2: 2, 4: 3}
 
 
 def _evidence(server):
@@ -1453,7 +1481,7 @@ def _ds_matches(zone, server):
     '''
     matched = {}
     notes = []
-    for ds in zone.parent_ds:
+    for ds in zone.anchor_ds:
         for value in zone.served_keys(server).values():
             if not value.matches_ds(zone.zone_name, ds):
                 continue
@@ -1502,7 +1530,7 @@ def _check_chain(zone):
             'can be checked.',
         )
     broken = []
-    stale = set()
+    used = set()
     notes = []
     for server in zone.signed:
         matched, server_notes = _ds_matches(zone, server)
@@ -1511,9 +1539,14 @@ def _check_chain(zone):
                 notes.append(note)
         if not matched:
             broken.append(_label(server))
-        for ds in zone.checkable_ds:
-            if ds.to_rdata_text() not in matched:
-                stale.add(ds.to_rdata_text())
+        used.update(matched)
+    # a DS is only stale when no nameserver serves a key it matches, during
+    # a rollover different nameservers may need different ones
+    stale = {
+        ds.to_rdata_text()
+        for ds in zone.anchor_ds
+        if ds.to_rdata_text() not in used
+    }
     unverifiable = [
         ds.to_rdata_text()
         for ds in zone.parent_ds
@@ -1524,27 +1557,41 @@ def _check_chain(zone):
             f'{_list(unverifiable)} can\'t be checked, its digest type '
             'isn\'t SHA-1, SHA-256 or SHA-384'
         )
-    extra = f' Notes: {"; ".join(notes)}.' if notes else ''
-    if broken:
-        where = (
-            'the nameservers serve'
-            if len(broken) == len(zone.signed)
-            else f'these nameservers serve: {_list(broken)}'
+    ignored = ''
+    if zone.ignored_ds:
+        ignored = (
+            f' {_list(ds.to_rdata_text() for ds in zone.ignored_ds)} isn\'t '
+            'used: validators ignore a DS with a weaker digest type when the '
+            'parent has one with a stronger type, SHA-1 when there\'s SHA-256 '
+            '(RFC 4509), and some only use the strongest type there is, so '
+            'the chain was judged on those.'
         )
+    extra = f' Notes: {"; ".join(notes)}.' if notes else ''
+    extra += ignored
+    if broken and len(broken) == len(zone.signed):
         return _check(
             'chain',
             'problem',
-            (
-                'None of the parent\'s [[dss]] match a key the nameservers serve'
-                if len(broken) == len(zone.signed)
-                else 'Some nameservers don\'t serve a key the parent\'s [[dss]] '
-                'match'
-            ),
-            f'None of the parent\'s DS records match a key {where}, so '
-            '[[validating]] can\'t follow the [[chain]] and treat the zone as '
-            '[[bogus]]. The DS is usually for an old key or another '
-            'provider\'s key. Publish the DS for the current key, '
+            'None of the parent\'s [[dss]] match a key the nameservers serve',
+            'None of the parent\'s DS records match a key the nameservers '
+            'serve, so [[validating]] can\'t follow the [[chain]] and treat '
+            'the zone as [[bogus]]. The DS is usually for an old key or '
+            'another provider\'s key. Publish the DS for the current key, '
             f'{_ds_from(zone)}, and remove the old one at the parent.' + extra,
+        )
+    if broken:
+        return _check(
+            'chain',
+            'problem',
+            'Some nameservers don\'t serve a key the parent\'s [[dss]] match',
+            'None of the parent\'s DS records match a key these nameservers '
+            f'serve: {_list(broken)}, so [[validating]] that ask them can\'t '
+            'follow the [[chain]] and treat the zone as [[bogus]]. The other '
+            'nameservers serve a key a DS matches, so this is usually a key '
+            'change that hasn\'t reached every nameserver, or another signer '
+            'serving these. Don\'t remove the DS records the other '
+            'nameservers need. If it lasts, publish a DS for the key these '
+            f'serve too, {_ds_from(zone)}, or contact the provider.' + extra,
         )
     if stale:
         return _check(
@@ -1562,13 +1609,14 @@ def _check_chain(zone):
             'chain',
             'warning',
             'The parent\'s [[dss]] match served keys, with a caveat',
-            f'{"; ".join(notes)}.',
+            f'{"; ".join(notes)}.' + ignored,
         )
     return _check(
         'chain',
         'ok',
         'Every [[ds]] at the parent matches a key the nameservers serve, so '
         'the [[chain]] holds',
+        ignored.strip() or None,
     )
 
 
@@ -1606,14 +1654,15 @@ def _signatures_skipped():
 
 def _anchors(zone, server):
     '''
-    The (key tag, algorithm) of the keys a server serves that the parent's
-    DS records anchor, None when there are no DS records that can be
+    The served DNSKEY rdata the parent's DS records anchor on a server,
+    exactly the keys they match, a key with the same key tag and algorithm
+    isn't one of them. None when there are no DS records that can be
     checked, then any of the zone's keys will do.
     '''
-    if not zone.checkable_ds:
+    if not zone.anchor_ds:
         return None
     matched, _ = _ds_matches(zone, server)
-    return {(value.key_tag, value.algorithm) for value in matched.values()}
+    return [zone.rdata(server, value) for value in matched.values()]
 
 
 def _assess(zone, dnssec, now):
@@ -1628,6 +1677,12 @@ def _assess(zone, dnssec, now):
     checked = dnssec is not None
     assessed = []
     for server in zone.signed:
+        anchors = _anchors(zone, server)
+        # the DNSKEY records only count when signed by a key the DS anchors,
+        # the other records by any of the keys
+        keyrings = {'dnskey': server['dnskey'], 'soa': server['dnskey']}
+        if anchors is not None:
+            keyrings['dnskey'] = anchors
         results = {}
         for field in ('dnskey', 'soa'):
             rows = []
@@ -1636,13 +1691,13 @@ def _assess(zone, dnssec, now):
                 if checked:
                     try:
                         result = _validate(
-                            dnssec, server[field], rrsig, server['dnskey'], now
+                            dnssec, server[field], rrsig, keyrings[field], now
                         )
                     except ImportError:
                         checked = False
                 rows.append((rrsig, result))
             results[field] = rows
-        assessed.append((server, _anchors(zone, server), results))
+        assessed.append((server, anchors, results))
     if not checked:
         # cryptography went missing part way, nothing counts as checked
         for _, _, results in assessed:
@@ -1655,10 +1710,11 @@ def _relevant(field, rows, anchors):
     # the signatures that count, the DNSKEY set has to be signed by a key
     # the parent's DS anchors
     if field == 'dnskey' and anchors is not None:
+        tags = {(_key_tag(rdata), rdata.algorithm) for rdata in anchors}
         return [
             (rrsig, result)
             for rrsig, result in rows
-            if (rrsig.key_tag, rrsig.algorithm) in anchors
+            if (rrsig.key_tag, rrsig.algorithm) in tags
         ]
     return rows
 
@@ -1711,7 +1767,7 @@ def _check_signed(zone, assessed):
     checks = []
     signer = (
         'the key the parent\'s [[ds]] points at'
-        if zone.checkable_ds
+        if zone.anchor_ds
         else 'one of the zone\'s keys'
     )
     if dnskey_bad:
