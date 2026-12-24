@@ -72,6 +72,10 @@ class TemplatingTest(TestCase):
             ('""{record_name}""', '"txt"'),
             # quoted chunks from a param are unquoted and joined
             ('{chunks}', 'abcdef'),
+            ('prefix {chunks}', 'prefix "abcdef"'),
+            # both
+            ('""{chunks}""', '"abcdef"'),
+            ('""p={chunks}""', '"p="abcdef""'),
         ):
             zone = Zone('unit.tests.', [])
             zone.add_record(

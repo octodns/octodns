@@ -177,7 +177,7 @@ from os.path import isdir, isfile, join
 
 from ..deprecation import deprecated
 from ..record import Record
-from ..record.chunked import is_quoted
+from ..record.chunked import escape_chunk_quotes
 from ..yaml import safe_dump, safe_load
 from . import ProviderException
 from .base import BaseProvider
@@ -425,9 +425,6 @@ class YamlProvider(BaseProvider):
         )
         return exists
 
-    def _quote_literal(self, value):
-        return f'"{value}"' if is_quoted(value) else value
-
     def _apply(self, plan):
         # make a copy of existing we can muck with
         copy = plan.existing.copy()
@@ -455,12 +452,12 @@ class YamlProvider(BaseProvider):
                 if 'values' in d:
                     d['values'] = [v.replace('\\;', ';') for v in d['values']]
             if record._type in ('SPF', 'TXT'):
-                # loading strips a pair of wrapping quotes, so values with
-                # literal ones need another pair
+                # loading unquotes and joins chunks, make sure that leaves
+                # quotes that are part of the value alone
                 if 'value' in d:
-                    d['value'] = self._quote_literal(d['value'])
+                    d['value'] = escape_chunk_quotes(d['value'])
                 if 'values' in d:
-                    d['values'] = [self._quote_literal(v) for v in d['values']]
+                    d['values'] = [escape_chunk_quotes(v) for v in d['values']]
             # we want to output the utf-8 version of the name
             data[record.decoded_name].append(d)
 

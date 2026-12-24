@@ -72,9 +72,22 @@ chunked_value_validator = ChunkedValueValidator(
 )
 
 
-def is_quoted(value):
+def _is_quoted(value):
     '''Return whether double quotes wrap the whole of ``value``.'''
     return len(value) >= 2 and value[0] == '"' and value[-1] == '"'
+
+
+def escape_chunk_quotes(value):
+    '''Escape quotes that loading a TXT/SPF value would otherwise remove.
+
+    :param str value: a processed value
+    :returns: text that ``_ChunkedValue.process`` turns back into ``value``
+    :rtype: str
+    '''
+    # split up literal chunk separators with a separator of their own, the
+    # lookahead allows for ones that share a quote
+    value = re.sub(r'"(?= ")', '"" "', value)
+    return f'"{value}"' if _is_quoted(value) else value
 
 
 def _scan_rdata_tokens(rdata):
@@ -170,6 +183,10 @@ class _ChunkedValuesMixin(ValuesMixin):
 class _ChunkedValue(str):
     VALIDATORS = [chunked_value_validator]
 
+    # Set on the values process returns. The type isn't enough to tell, since
+    # chunked_values are also instances but hold quoted chunks.
+    _processed = False
+
     @classmethod
     def normalize_raw_text(cls, value):
         '''Normalize unescaped TXT/SPF provider text for octoDNS records.
@@ -241,14 +258,15 @@ class _ChunkedValue(str):
     def process(cls, values):
         ret = []
         for v in values:
-            if isinstance(v, _ChunkedValue):
-                # already processed, any quotes left are part of the value
-                ret.append(cls(v))
-                continue
-            # only strip quotes that wrap the whole value
-            if is_quoted(v):
-                v = v[1:-1]
-            ret.append(cls(v.replace('" "', '')))
+            # any quotes left in an already processed value are part of it
+            if not getattr(v, '_processed', False):
+                # only strip quotes that wrap the whole value
+                if _is_quoted(v):
+                    v = v[1:-1]
+                v = v.replace('" "', '')
+            v = cls(v)
+            v._processed = True
+            ret.append(v)
         return ret
 
     @property
@@ -281,9 +299,10 @@ class _ChunkedValue(str):
     def template(self, params):
         if '{' not in self:
             return self
-        value = self.format(**params)
-        if is_quoted(self):
-            # the template was already processed, its quotes are literal
-            return self.__class__(value)
+        if self._processed and _is_quoted(self):
+            # these quotes are literal, keep them and template what's inside
+            inner = self.process([escape_chunk_quotes(self[1:-1])])[0]
+            value = f'"{inner.template(params)}"'
+            return self.process([escape_chunk_quotes(value)])[0]
         # params may have added quoted chunks
-        return self.process([value])[0]
+        return self.process([self.format(**params)])[0]

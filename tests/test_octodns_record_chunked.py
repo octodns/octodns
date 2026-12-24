@@ -11,7 +11,11 @@ import dns.rdata
 from octodns.processor.filter import ValueAllowlistFilter
 from octodns.record import RdataParseError, Record, Rr, TxtRecord
 from octodns.record.base import _process_value_validators
-from octodns.record.chunked import _ChunkedValue, _ChunkedValuesMixin
+from octodns.record.chunked import (
+    _ChunkedValue,
+    _ChunkedValuesMixin,
+    escape_chunk_quotes,
+)
 from octodns.record.spf import SpfRecord
 from octodns.record.txt import TxtValue
 from octodns.zone import Zone
@@ -121,6 +125,34 @@ class TestRecordChunked(TestCase):
             self.assertEqual(expected, record.data['values'])
             self.assertEqual(expected, record.copy().values)
             self.assertEqual(expected, record.copy(values=record.values).values)
+
+    def test_escape_chunk_quotes(self):
+        for value, expected in (
+            ('', ''),
+            ('hello', 'hello'),
+            ('"', '"'),
+            ('"hello', '"hello'),
+            ('"hello"', '""hello""'),
+            ('x" "y', 'x"" " "y'),
+            ('"x" "y"', '""x"" " "y""'),
+            # separators that share a quote
+            ('x" " "y', 'x"" " "" " "y'),
+        ):
+            escaped = escape_chunk_quotes(value)
+            self.assertEqual(expected, escaped)
+            self.assertEqual([value], _ChunkedValue.process([escaped]))
+
+    def test_chunked_presentation_values_copy(self):
+        # chunked_values and rr_values are value objects, but they're quoted
+        # and haven't been processed
+        zone = Zone('unit.tests.', [])
+        for _type in ('SPF', 'TXT'):
+            for value in ('foo', 'x' * 300):
+                record = Record.new(
+                    zone, 'a', {'type': _type, 'ttl': 60, 'value': value}
+                )
+                for values in (record.chunked_values, record.rr_values):
+                    self.assertEqual([value], record.copy(values=values).values)
 
     def test_chunked_legacy_migration_guidance(self):
         value = TxtValue('Hello \\; World')

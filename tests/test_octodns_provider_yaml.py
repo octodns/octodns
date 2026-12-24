@@ -584,6 +584,8 @@ www:
             ('multi', 'TXT', ['""foo""', 'bar']),
             ('plain', 'TXT', ['"foo"']),
             ('semicolon', 'TXT', ['""foo\\; bar""']),
+            # literal chunk separators
+            ('separator', 'TXT', ['""x"" " "y""']),
         ):
             zone.add_record(
                 Record.new(
@@ -595,6 +597,7 @@ www:
             'multi': ['"foo"', 'bar'],
             'plain': ['foo'],
             'semicolon': ['"foo\\; bar"'],
+            'separator': ['"x" "y"'],
         }
         self.assertEqual(expected, {r.name: r.values for r in zone.records})
         for escaped_semicolons in (True, False):
