@@ -1024,7 +1024,9 @@ The checks, by their ``id`` in the JSON output:
   the parent's only DS on every nameserver that answered, for every
   validator policy, see :ref:`How validation is simulated
   <how-validation-is-simulated>`: a nameserver serving the zone unsigned
-  fails every DS. ``ok`` when they pass, ``info`` when some don't, those are
+  fails every DS. In an algorithm rollover, a DS for a key algorithm no DS
+  at the parent has also needs the SOA record signed with that algorithm
+  on every nameserver, see RFC 6781 section 4.1.4. ``ok`` when they pass, ``info`` when some don't, those are
   left out of ``--output-format records``, and ``warning`` when none does,
   or there's no DS record to publish: publishing one would make the zone
   bogus. When any of the provider's DS records, one at the parent already
@@ -1095,7 +1097,9 @@ The checks, by their ``id`` in the JSON output:
   validators that use the strongest digest type present, with the verdict
   reading ``Secure for validators that use any of the parent's DS digest
   types``. ``warning`` when some DS records lead to no key that signs on any
-  nameserver, usually left over from an old key, or when the matching key
+  nameserver, usually left over from an old key, or for a key the provider
+  reports as ``published``, pre-published for a rollover, which is left
+  alone, or when the matching key
   doesn't have the SEP flag, which resolvers accept but usually means the
   DS is for the ZSK. Only DS records of a digest type octoDNS can check,
   SHA-1, SHA-256 or SHA-384, are used, others are mentioned, as are DS
@@ -1107,7 +1111,10 @@ The checks, by their ``id`` in the JSON output:
   :ref:`Advice on DS records <advice-on-ds-records>`: with some nameservers failing it never says to
   remove the DS records the others need, and when no DS works anywhere it
   ends with removing the DS as the way out if the zone has to resolve
-  before a fix is in place. Without cryptography a signature in its
+  before a fix is in place. When some nameservers fail while they serve or
+  sign with different keys it says that's normal for a short while after a
+  key change, to contact the provider if it lasts, and gives the same way
+  out. Without cryptography a signature in its
   validity period stands for a valid one, the verdict is then ``Not fully
   verified``.
 
@@ -1217,7 +1224,9 @@ The checks, by their ``id`` in the JSON output:
   at a key in use, ``problem`` when they all point at such keys, a
   ``warning`` instead when the served zone validates, as for
   ``parent-ds-keys``. Only made when a DS matches one of the provider's
-  keys.
+  keys. When the zone validates and no change is given it says why, see
+  :ref:`Advice on DS records <advice-on-ds-records>`, or that the key the
+  provider has in use doesn't sign the zone's keys yet.
 
 ``parent-ds-digest``
   ``warning`` for a DS at the parent with a SHA-1 or other unsuitable digest
@@ -1276,17 +1285,25 @@ Advice on DS records
     else only those that lead nowhere, when the DS records left leave the
     zone no worse on every nameserver for every validator policy. A DS that
     points at a key the provider still has in use is only removed when
-    another DS for that key stays. Without the provider's keys it's
-    "unless a key rollover that needs it is under way".
+    another DS for that key stays. A DS for a key the provider reports as
+    ``published`` is in use that way, pre-published for a rollover.
   - A single-key rollover or repair: publishing one new DS, for a key with
     the SEP flag whose signature over the DNSKEY records checked out on
-    every nameserver, not of a SHA-1 algorithm, that the provider reports
-    active and not as a zone signing key, or any such key when it reports
+    every nameserver, not of a SHA-1 algorithm, that the provider has in
+    use, its state not ``retired``, ``unpublished`` or ``published``, and
+    doesn't report as a zone signing key, or any such key when it reports
     no keys, then removing the old DS records named, or none, once the new
-    one is there. The new DS has to validate the zone on its own, see
+    one is there. A key the provider only reports by DS records matches the
+    served key by any of them of a digest type that can be checked. In an
+    algorithm rollover, a key algorithm no DS at the parent has, the zone's
+    records have to be signed with the new algorithm on every nameserver
+    first, see ``proposed-ds``. The new DS has to validate the zone on its own, see
     ``proposed-ds``, and both the RRset with it added and the one after the
     removals have to leave the zone no worse on every nameserver for every
     policy. The steps are given in that order.
+
+  Without the provider's keys any removal, alone or after publishing a DS,
+  ends with "unless a key rollover that needs it is under way".
 
   No worse means, for each validator policy and nameserver, secure where it
   was secure, otherwise as it was, secure, or insecure for validators that
@@ -1308,8 +1325,11 @@ Advice on DS records
   checks say why: cryptography isn't installed, some nameservers serve the
   zone unsigned, none answered enough, the nameservers disagree, a key
   change may still be reaching them, the fix needs more than one new DS at
-  once, a signature couldn't be checked, the SOA record's signatures have
-  problems, or the provider's key list and what's served don't line up.
+  once, a signature couldn't be checked, the SOA record has no valid
+  signature, only a zone signing key signs the DNSKEY records, the zone's
+  records aren't signed with a new key's algorithm yet, or, when the
+  dnskey-provider or parent-ds-keys check finds them apart, the provider's
+  key list and what's served don't line up.
   The verdict only says to change the DS records when a check gives a
   change that can be made now. The exceptions are the ways out above,
   removing the DS when ``dnssec.enabled`` is ``false``, and removing it

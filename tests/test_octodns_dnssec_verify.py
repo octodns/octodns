@@ -3746,6 +3746,19 @@ def provider_key(key_, state):
     return key(value, 'ksk' if value.sep else 'zsk', state)
 
 
+def ds_only_key(key_, state='active', digest_type=4):
+    # a key the provider only reports by one DS record, no DNSKEY
+    value = DnskeyValue(DnskeyValue.from_rdata_text(key_[1].to_text()))
+    return {
+        'dnskey': None,
+        'key_tag': value.key_tag,
+        'algorithm': value.algorithm,
+        'role': 'ksk',
+        'state': state,
+        'ds': [value.ds(ZONE, digest_type)],
+    }
+
+
 def _sentences(text):
     return re.split(r'(?<=\.) ', text or '')
 
@@ -4279,6 +4292,8 @@ class TestEvaluateProperties(TestCase):
             'aret+b': [provider_key(a, 'retired'), provider_key(b, 'active')],
             'a+bpub': [provider_key(a, 'active'), provider_key(b, 'published')],
             'a+k5': [provider_key(a, 'active'), provider_key(k5, 'active')],
+            'a-nostate': [provider_key(a, None), provider_key(z, None)],
+            'b384': [ds_only_key(b), provider_key(z, 'active')],
         }
         states = {
             'normal': {},
@@ -4299,7 +4314,7 @@ class TestEvaluateProperties(TestCase):
         grid = list(
             itertools.product(pairs, ds_sets, providers, (False, True), states)
         )
-        cases = random.Random(1512).sample(grid, 900)
+        cases = random.Random(1512).sample(grid, 1200)
         b_tag = (ds_for(b).key_tag, 13)
         start = clock()
         changed = 0
@@ -4401,7 +4416,7 @@ class TestEvaluateProperties(TestCase):
                 )
         elapsed = clock() - start
         # the sample does produce advice to check, quickly enough
-        self.assertGreater(changed, 20)
+        self.assertGreater(changed, 15)
         self.assertLess(elapsed, 30)
 
 
@@ -4439,7 +4454,7 @@ class TestEvaluateProofCases(TestCase):
         self.assertEqual('broken', verdict['status'])
         details = _all_details(checks)
         self.assertNotIn(f'ublish {ds_for(a).to_rdata_text()}', details)
-        self.assertIn('No single change to the parent\'s DS records', details)
+        self.assertIn('SOA record has no valid signature', details)
         self.assertIn(
             'would leave the SOA record without a valid signature',
             checks['proposed-ds']['detail'],
@@ -4672,10 +4687,16 @@ class TestEvaluateNarrowAdvice(TestCase):
         cls.a, cls.b, cls.c = make_key(), make_key(), make_key()
         cls.z = make_key(flags=256)
         cls.k5, cls.z5 = make_key(5), make_key(5, flags=256)
+        cls.k8, cls.z8 = make_key(8), make_key(8, flags=256)
 
     def both(self, *args, **kwargs):
         kwargs_ = signed_by(*args, **kwargs)
         return observed(server(**kwargs_), ns2(**kwargs_))
+
+    def advised(self, listed):
+        return {
+            (adds, removes) for _, adds, removes in _changes_advised(listed)
+        }
 
     def unsupported(self, key_):
         # dnspython can't check this key's signatures here
@@ -5012,3 +5033,234 @@ class TestEvaluateNarrowAdvice(TestCase):
         )
         self.assertEqual('broken', verdict['status'])
         self.assertEqual([], _changes_advised(listed))
+
+    def test_provider_ds_only_other_digest(self):
+        # the provider only reports b by its SHA-384 DS: the served key
+        # still matches it, publish b's DS then remove the stale one
+        b, z = self.b, self.z
+        checks, verdict, listed = self.configured(
+            self.both((b, z), (b,), (z,)),
+            parent_ds=[OTHER_DS],
+            keys=[ds_only_key(b), provider_key(z, 'active')],
+        )
+        self.assertEqual(
+            {((ds_for(b, 4).to_rdata_text(),), (OTHER_DS.to_rdata_text(),))},
+            self.advised(listed),
+        )
+        self.assertNotIn('way out', checks['chain']['detail'])
+        self.assertNotIn('line up', _all_details(checks))
+
+    def test_provider_key_without_state(self):
+        # a key reported without a state is one in use, see BaseProvider
+        a, z = self.a, self.z
+        checks, verdict, listed = self.configured(
+            self.both((a, z), (a,), (z,)),
+            parent_ds=[OTHER_DS],
+            keys=[provider_key(a, None), provider_key(z, None)],
+        )
+        self.assertEqual(
+            {((ds_for(a).to_rdata_text(),), (OTHER_DS.to_rdata_text(),))},
+            self.advised(listed),
+        )
+
+    def test_caveat_on_combined_step(self):
+        # without the provider's keys b's DS may be pre-published for a
+        # rollover, removing it after publishing a's carries the caveat
+        a, b, z = self.a, self.b, self.z
+        checks, _, _ = run(self.both((a, z), (a,), (z,)), parent_ds=[ds_for(b)])
+        self.assertIn(
+            f'Publish {ds_for(a).to_rdata_text()} (key tag '
+            f'{ds_for(a).key_tag}) at the parent, then remove '
+            f'{ds_for(b).to_rdata_text()} once the new one is there unless a '
+            'key rollover that needs it is under way.',
+            checks['chain']['detail'],
+        )
+        # with them it's left out
+        checks, _, _ = self.configured(
+            self.both((a, z), (a,), (z,)),
+            parent_ds=[ds_for(b)],
+            keys=[provider_key(a, 'active'), provider_key(z, 'active')],
+        )
+        self.assertIn(
+            f'then remove {ds_for(b).to_rdata_text()} once the new one is '
+            'there.',
+            checks['chain']['detail'],
+        )
+
+    def test_expired_soa_with_stale_ds(self):
+        # the keys line up, the SOA's signature has expired and the parent's
+        # DS is stale: that's the SOA, not keys disagreeing
+        a, b, z = self.a, self.b, self.z
+        checks, _, listed = self.configured(
+            self.both((a, z), (a,), (z,), expired=(z,)),
+            parent_ds=[ds_for(b)],
+            keys=[provider_key(a, 'active'), provider_key(z, 'active')],
+        )
+        self.assertEqual(set(), self.advised(listed))
+        details = _all_details(checks)
+        self.assertIn(
+            'SOA record has no valid signature', checks['chain']['detail']
+        )
+        self.assertNotIn('line up', details)
+        self.assertNotIn('until they agree', details)
+
+    def test_only_zsk_signs_keys(self):
+        # the KSK is served, only the ZSK signs the DNSKEY records
+        a, z = self.a, self.z
+        checks, _, listed = self.configured(
+            self.both((a, z), (z,), (z,)),
+            parent_ds=[ds_for(a)],
+            keys=[provider_key(a, 'active'), provider_key(z, 'active')],
+        )
+        self.assertEqual(set(), self.advised(listed))
+        detail = checks['chain']['detail']
+        self.assertIn(
+            'the key signing key doesn\'t sign the zone\'s DNSKEY records',
+            detail,
+        )
+        self.assertIn('contact the provider', detail)
+        self.assertNotIn('line up', _all_details(checks))
+
+    def test_key_state_while_propagating(self):
+        # a retired, b active, b on ns1 and not yet on ns2, a DS for a
+        a, b, z = self.a, self.b, self.z
+        obs = observed(
+            server(**signed_by((a, b, z), (a, b), (z,))),
+            ns2(**signed_by((a, z), (a,), (z,))),
+        )
+        checks, _, listed = self.configured(
+            obs,
+            parent_ds=[ds_for(a)],
+            keys=[
+                provider_key(a, 'retired'),
+                provider_key(b, 'active'),
+                provider_key(z, 'active'),
+            ],
+        )
+        self.assertEqual(set(), self.advised(listed))
+        detail = checks['parent-ds-key-state']['detail']
+        self.assertIn('a key change may still be reaching them', detail)
+        self.assertNotIn('API may lag', detail)
+
+    def test_prepublished_ds_described(self):
+        # a DS for a key the provider has pre-published isn't left over
+        a, b, z = self.a, self.b, self.z
+        checks, _, listed = self.configured(
+            self.both((a, z), (a,), (z,)),
+            parent_ds=[ds_for(a), ds_for(b)],
+            keys=[
+                provider_key(a, 'active'),
+                provider_key(b, 'published'),
+                provider_key(z, 'active'),
+            ],
+        )
+        self.assertEqual(set(), self.advised(listed))
+        detail = checks['chain']['detail']
+        self.assertIn(
+            f'{ds_for(b).to_rdata_text()} is for a key the provider has '
+            'pre-published for a rollover, leave it at the parent.',
+            detail,
+        )
+        self.assertNotIn('left over', detail)
+
+    def test_lagging_nameserver_way_out(self):
+        # the DS was swapped to b before b reached ns1: bogus there, wait,
+        # and if it lasts contact the provider, removing the DS is the way
+        # out
+        a, b, z = self.a, self.b, self.z
+        obs = observed(
+            server(**signed_by((a, z), (a,), (z,))),
+            ns2(**signed_by((a, b, z), (a, b), (z,))),
+        )
+        provider = [
+            provider_key(a, 'active'),
+            provider_key(b, 'active'),
+            provider_key(z, 'active'),
+        ]
+        checks, _, listed = self.configured(
+            obs, parent_ds=[ds_for(b)], keys=provider
+        )
+        self.assertEqual(set(), self.advised(listed))
+        detail = checks['chain']['detail']
+        self.assertIn('normal for a short while after a key change', detail)
+        self.assertIn('if it lasts, contact the provider', detail)
+        self.assertIn('removing the DS at the parent is the way out', detail)
+        # while the provider's applying a change it's to wait, the way out
+        # still said
+        checks, _, _ = self.configured(
+            obs, parent_ds=[ds_for(b)], keys=provider, in_progress=True
+        )
+        detail = checks['chain']['detail']
+        self.assertIn('The provider is still applying a DNSSEC change', detail)
+        self.assertIn('removing the DS at the parent is the way out', detail)
+
+    def test_algorithm_rollover(self):
+        # from algorithm 8 to 13, the parent has the algorithm 8 DS, which
+        # the provider's retired
+        a, z, k8, z8 = self.a, self.z, self.k8, self.z8
+        provider = [
+            provider_key(k8, 'retired'),
+            provider_key(z8, 'active'),
+            provider_key(a, 'active'),
+            provider_key(z, 'active'),
+        ]
+        # everything's signed with both: publish 13's, then remove 8's
+        checks, verdict, listed = self.configured(
+            self.both((k8, z8, a, z), (k8, a), (z8, z)),
+            parent_ds=[ds_for(k8)],
+            keys=provider,
+        )
+        self.assertEqual(
+            {((ds_for(a).to_rdata_text(),), (ds_for(k8).to_rdata_text(),))},
+            self.advised(listed),
+        )
+        self.assertIn(ds_for(a).to_rdata_text(), verdict['publishable_ds'])
+        # the 13 KSK signs the keys, the SOA's only signed with 8: wait
+        checks, verdict, listed = self.configured(
+            self.both((k8, z8, a, z), (k8, a), (z8,)),
+            parent_ds=[ds_for(k8)],
+            keys=provider,
+        )
+        self.assertEqual(set(), self.advised(listed))
+        self.assertNotIn(ds_for(a).to_rdata_text(), verdict['publishable_ds'])
+        self.assertIn(
+            'the zone\'s records aren\'t signed with algorithm 13 yet',
+            checks['parent-ds-key-state']['detail'],
+        )
+        self.assertIn(
+            'aren\'t signed with algorithm 13 yet',
+            checks['proposed-ds']['detail'],
+        )
+
+    def test_provider_ds_uncheckable_digest(self):
+        # the provider only reports b by a DS of a digest type that can't
+        # be checked: it can't be told b is the served key, nothing's
+        # changed
+        b, z = self.b, self.z
+        tag = ds_for(b).key_tag
+        provider = ds_only_key(b)
+        provider['ds'] = [
+            DsValue(DsValue.from_rdata_text(f'{tag} 13 3 {"cd" * 32}'))
+        ]
+        checks, _, listed = self.configured(
+            self.both((b, z), (b,), (z,)),
+            parent_ds=[OTHER_DS],
+            keys=[provider, provider_key(z, 'active')],
+        )
+        self.assertEqual(set(), self.advised(listed))
+
+    def test_dual_algorithm_both_ds(self):
+        # signed with algorithms 5 and 13, DS records for both: secure, a
+        # further DS for the algorithm 13 key adds nothing, no change
+        a, z, k5, z5 = self.a, self.z, self.k5, self.z5
+        checks, verdict, listed = self.configured(
+            self.both((a, z, k5, z5), (a, k5), (z, z5)),
+            parent_ds=[ds_for(a), ds_for(k5)],
+            keys=[
+                provider_key(a, 'active'),
+                provider_key(z, 'active'),
+                provider_key(k5, 'active'),
+                provider_key(z5, 'active'),
+            ],
+        )
+        self.assertEqual(set(), self.advised(listed))

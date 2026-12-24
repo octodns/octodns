@@ -149,18 +149,18 @@ def _change_text(change, caveat=False):
         )
     if remove:
         removed = _list(ds.to_rdata_text() for ds in remove)
-        parts.append(
+        text = (
             f'then remove {removed} once the new one is there'
             if add
             else f'remove {removed} at the parent'
-            + (
+        )
+        if caveat:
+            text += (
                 ' unless a key rollover that needs '
                 + ('it' if len(remove) == 1 else 'them')
                 + ' is under way'
-                if caveat
-                else ''
             )
-        )
+        parts.append(text)
     text = ', '.join(parts) + '.'
     return text[0].upper() + text[1:]
 
@@ -223,7 +223,7 @@ def _unproven(zone):
         result == 'soa'
         for results in zone.current.values()
         for result in results.values()
-    ):
+    ) or any(zone.soa[_ANY][id(server)] is None for server in zone.signed):
         return (
             'The zone\'s SOA record has no valid signature in its validity '
             'period that every validator accepts, see the signature checks, '
@@ -231,7 +231,39 @@ def _unproven(zone):
             'records at the parent until that\'s fixed, then run --verify '
             'again.'
         )
-    if zone.keys:
+    unsigned = [
+        server
+        for server in zone.signed
+        if any(
+            value.sep and _eligible_key(value)
+            for value in zone.served_keys(server).values()
+        )
+        and not any(
+            signs == 'valid' and zone.served_keys(server)[text].sep
+            for text, signs in zone.signers[id(server)].items()
+        )
+    ]
+    if unsigned:
+        return (
+            f'On {_list(_label(server) for server in unsigned)} the key '
+            'signing key doesn\'t sign the zone\'s DNSKEY records, only a '
+            'zone signing key does, so no DS can be shown to keep working: a '
+            'DS for the zone signing key breaks at its next rollover. Don\'t '
+            'change the DS records at the parent, contact the provider, then '
+            'run --verify again.'
+        )
+    algorithm = _waiting_algorithm(zone)
+    if algorithm:
+        return (
+            f'A key of algorithm {algorithm} signs the zone\'s keys, but the '
+            f'zone\'s records aren\'t signed with algorithm {algorithm} yet '
+            'on every nameserver, so its DS isn\'t published yet: validators '
+            'that expect the DS\'s algorithm to sign the zone\'s data could '
+            'treat it as bogus. Keep the DS records at the parent as they are '
+            'until the provider signs the zone\'s records with it too, then '
+            'run --verify again.'
+        )
+    if zone.keys and _provider_mismatch(zone):
         return (
             'No single change to the parent\'s DS records could be shown to '
             'keep the zone validating on every nameserver: the provider\'s '
@@ -937,6 +969,9 @@ class _Zone(object):
         # its validity period by a key of an algorithm the policy accepts,
         # ``valid``, ``possible`` or None
         self.soa = {}
+        # server id to the algorithms of its SOA record's signatures in
+        # their validity period that checked out
+        self.soa_algorithms = {}
         self.current = {}
         self.assessed = []
         self._plan = False
@@ -982,6 +1017,11 @@ class _Zone(object):
                 if signs is not None:
                     signers[text] = signs
             self.signers[id(server)] = signers
+            self.soa_algorithms[id(server)] = {
+                rrsig.algorithm
+                for rrsig, result in results['soa']
+                if not _outside(rrsig, now) and result == 'valid'
+            }
             for policy in _POLICIES:
                 algorithms = _policy_algorithms(policy)
                 found = [
@@ -1175,15 +1215,49 @@ class _Zone(object):
                     return None
         return self.validators(after)
 
+    def reports(self, key, value):
+        '''
+        Whether one of the provider's keys is a served key: by its DNSKEY,
+        else by any of its DS records whose digest type can be checked, in
+        that DS's own digest type. None when that can't be told, the
+        provider only reports the key by DS records of digest types that
+        can't be checked and they have the served key's tag and algorithm.
+        '''
+        if key['dnskey'] is not None:
+            return key['dnskey'].to_rdata_text() == value.to_rdata_text()
+        checkable = [
+            ds
+            for ds in key['ds']
+            if ds.digest_type in DnskeyValue.MATCH_DS_DIGEST_TYPES
+        ]
+        if any(self.matches(value, ds) for ds in checkable):
+            return True
+        if (
+            not checkable
+            and key['key_tag'] == value.key_tag
+            and key['algorithm'] == value.algorithm
+        ):
+            return None
+        return False
+
+    def in_service(self, key, value):
+        # whether the provider has one of its keys in use as a key signing
+        # key, its DS one to publish as far as its state goes, see
+        # key_ds_blocker, the served key it is gives the DS
+        return key.get('role') != 'zsk' and (
+            key_ds_blocker(key, value.ds(self.zone_name)) is None
+        )
+
     def rollover_ds(self):
         '''
         The DS records one of which may be published in a single-key
         rollover or repair, see :meth:`plan`: for a key signing key, a
         served key with the SEP flag whose signature over the DNSKEY records
         checked out on every server, not of a SHA-1 signing algorithm, that
-        the provider reports active and not as a zone signing key, or any
-        such key when it reports no keys. The provider's DS records for it
-        first, then SHA-256 and SHA-384 ones, those not at the parent.
+        the provider has in use and doesn't report as a zone signing key,
+        or any
+        such key when it reports no keys, see :meth:`in_service`. The
+        provider's DS records for it first, then SHA-256 and SHA-384 ones, those not at the parent.
         '''
         present = {_ds_key(ds) for ds in self.parent_ds}
         server = self.signed[0]
@@ -1193,13 +1267,10 @@ class _Zone(object):
             if signs != 'valid' or not value.sep:
                 continue
             reported = [
-                key
-                for key in self.keys or []
-                if ds_matches_key(self.zone_name, key, value.ds(self.zone_name))
+                key for key in self.keys or [] if self.reports(key, value)
             ]
             if self.keys and not any(
-                key['state'] == 'active' and key.get('role') != 'zsk'
-                for key in reported
+                self.in_service(key, value) for key in reported
             ):
                 continue
             candidates = [ds for key in reported for ds in key['ds']]
@@ -1317,7 +1388,7 @@ class _Zone(object):
             after = self._after(add=(ds,), remove=wanted) if wanted else None
             if after and self.no_worse(after):
                 options.append(((ds,), wanted, after))
-            elif secure(added) > secure(self.current):
+            else:
                 options.append(((ds,), [], added))
         # a change leaves no validator seeing the zone as bogus anywhere,
         # and does something
@@ -1365,15 +1436,15 @@ class _Zone(object):
         doesn't sign the DNSKEY records on every signed server yet.
         '''
         for key in self.keys or []:
-            if key['state'] != 'active' or key.get('role') == 'zsk':
-                continue
             for server in self.signed:
                 for text, value in self.served_keys(server).items():
-                    if value.sep and ds_matches_key(
-                        self.zone_name, key, value.ds(self.zone_name)
+                    if (
+                        value.sep
+                        and self.reports(key, value)
+                        and self.in_service(key, value)
+                        and self.signers[id(server)].get(text) != 'valid'
                     ):
-                        if self.signers[id(server)].get(text) != 'valid':
-                            return True
+                        return True
         return False
 
     def leftover(self):
@@ -1916,15 +1987,19 @@ def _check_parent_ds_key_state(zone, matched, validates=False):
                 _planned(zone, old)
                 if _removes(zone, old)
                 else (
-                    (
-                        'The key the provider has in use doesn\'t sign the '
-                        'zone\'s keys yet, so keep the DS records at the parent '
-                        'as they are until it does, then run --verify again.'
-                    )
-                    if zone.incoming()
-                    else _LIST_DISAGREES.replace(
-                        'serve a key these match',
-                        'serve and sign with these keys',
+                    _unproven(zone)
+                    if zone.blocked() or _waiting_algorithm(zone)
+                    else (
+                        (
+                            'The key the provider has in use doesn\'t sign the '
+                            'zone\'s keys yet, so keep the DS records at the parent '
+                            'as they are until it does, then run --verify again.'
+                        )
+                        if zone.incoming()
+                        else _LIST_DISAGREES.replace(
+                            'serve a key these match',
+                            'serve and sign with these keys',
+                        )
                     )
                 )
             ),
@@ -2353,26 +2428,7 @@ def _check_dnskey_provider(zone):
     )
     if skipped:
         return skipped
-    served = zone.all_served()
-    reported = set()
-    missing = []
-    for key in zone.keys:
-        if key['dnskey'] is not None:
-            found = key['dnskey'].to_rdata_text() in served
-            if found:
-                reported.add(key['dnskey'].to_rdata_text())
-        else:
-            found = False
-            for value in served.values():
-                if any(
-                    value.matches_ds(zone.zone_name, ds) for ds in key['ds']
-                ):
-                    reported.add(value.to_rdata_text())
-                    found = True
-        # a retired key may or may not still be in the DNSKEY RRset
-        if not found and key['state'] not in ('retired', 'unpublished'):
-            missing.append(key['key_tag'])
-    extra = [value for text, value in served.items() if text not in reported]
+    missing, extra = _provider_diff(zone)
     if not missing and extra and _only_unreported_zsks(zone.keys, extra):
         # some providers' APIs, e.g. Route 53's, only show the key signing
         # keys, the zone signing keys they serve aren't a mismatch
@@ -2409,6 +2465,48 @@ def _check_dnskey_provider(zone):
         'another signer serving some of the nameservers, or the provider\'s '
         'API lagging behind what it serves. Run this again in a while; if it '
         'lasts, check the zone\'s keys in the provider\'s console.',
+    )
+
+
+def _provider_diff(zone):
+    '''
+    The provider's keys the nameservers don't serve, key tags, and the
+    served keys it doesn't report, see :meth:`_Zone.reports`.
+    '''
+    served = zone.all_served()
+    reported = set()
+    missing = []
+    for key in zone.keys:
+        found = False
+        for text, value in served.items():
+            if zone.reports(key, value):
+                reported.add(text)
+                found = True
+        # a retired key may or may not still be in the DNSKEY RRset
+        if not found and key['state'] not in ('retired', 'unpublished'):
+            missing.append(key['key_tag'])
+    extra = [value for text, value in served.items() if text not in reported]
+    return missing, extra
+
+
+def _provider_mismatch(zone):
+    '''
+    Whether the provider's key list and what's served or at the parent
+    don't line up, what the dnskey-provider and parent-ds-keys checks warn
+    about: a key one side has and the other doesn't, other than zone signing
+    keys a provider doesn't report, or a DS at the parent that matches none
+    of the provider's keys.
+    '''
+    missing, extra = _provider_diff(zone)
+    if missing or (extra and not _only_unreported_zsks(zone.keys, extra)):
+        return True
+    return any(
+        ds.digest_type in DnskeyValue.MATCH_DS_DIGEST_TYPES
+        and all(
+            ds_matches_key(zone.zone_name, key, ds) is False
+            for key in zone.keys
+        )
+        for ds in zone.parent_ds or []
     )
 
 
@@ -2570,7 +2668,23 @@ def _check_chain(zone):
             'key a DS points at, so this is usually a key change that hasn\'t '
             'reached every nameserver, or another signer serving these. Don\'t '
             'remove the DS records the other nameservers need. '
-            + _planned(zone)
+            + (
+                _ds_advice(
+                    zone,
+                    _unproven(zone)
+                    + ' This is normal for a short while after a key change; '
+                    'if it lasts, contact the provider.'
+                    + (
+                        ''
+                        if zone.changing or zone.ds_blocker
+                        else ' If the zone has to resolve before then, '
+                        'removing the DS at the parent is the way out.'
+                    ),
+                    emergency=True,
+                )
+                if zone.blocked() == 'disagree'
+                else _planned(zone)
+            )
             + extra,
         )
     strict = [
@@ -2601,6 +2715,17 @@ def _check_chain(zone):
             + extra,
         )
     stale = [ds for ds in zone.anchor_ds if not zone.anchoring(ds)[0]]
+    # those for a key the provider's pre-published for a rollover
+    prepublished = [
+        ds
+        for ds in stale
+        if any(
+            key['state'] == 'published'
+            and ds_matches_key(zone.zone_name, key, ds)
+            for key in zone.keys or []
+        )
+    ]
+    old = [ds for ds in stale if ds not in prepublished]
     if stale:
         return _check(
             'chain',
@@ -2614,17 +2739,42 @@ def _check_chain(zone):
             ),
             f'{observed}. Another DS leads to a key that signs them'
             + (
-                ', so the zone validates, but '
+                ', so the zone validates'
                 if all(
                     result == 'secure'
                     for results in zone.current.values()
                     for result in results.values()
                 )
-                else ', but '
+                else ''
             )
-            + ('this one is' if len(stale) == 1 else 'these are')
-            + ' likely left over from an old key. '
-            + _planned(zone, stale)
+            + (
+                ', but '
+                + (
+                    f'{_list(ds.to_rdata_text() for ds in old)} is'
+                    if prepublished and len(old) == 1
+                    else (
+                        _list(ds.to_rdata_text() for ds in old) + ' are'
+                        if prepublished
+                        else 'this one is' if len(old) == 1 else 'these are'
+                    )
+                )
+                + ' likely left over from an old key.'
+                if old
+                else '.'
+            )
+            + (
+                f' {_list(ds.to_rdata_text() for ds in prepublished)} '
+                + (
+                    'is for a key the provider has pre-published for a '
+                    'rollover, leave it at the parent.'
+                    if len(prepublished) == 1
+                    else 'are for keys the provider has pre-published for a '
+                    'rollover, leave them at the parent.'
+                )
+                if prepublished
+                else ''
+            )
+            + (' ' + _planned(zone, old) if old else '')
             + extra,
         )
     if notes:
@@ -2865,11 +3015,49 @@ def _alone(zone, ds):
         ]
         if worst:
             found.setdefault(worst[0], []).append(_label(server))
-    return [
+    ret = [
         (result, _ALONE[result].format(_list(found[result])))
         for result in _ALONE
         if result in found
     ]
+    unsigned = _unsigned_algorithm(zone, ds)
+    if unsigned:
+        ret.append(
+            (
+                'algorithm',
+                f'is for algorithm {ds.algorithm}, the zone\'s records aren\'t '
+                f'signed with algorithm {ds.algorithm} yet on '
+                f'{_list(_label(server) for server in unsigned)}',
+            )
+        )
+    return ret
+
+
+def _unsigned_algorithm(zone, ds):
+    '''
+    In an algorithm rollover, the parent having no DS of a DS's key
+    algorithm, the signed servers whose SOA record has no valid signature
+    in its validity period of that algorithm. Its DS is only published once
+    the zone's records are signed with it too, see RFC 6781 section 4.1.4.
+    '''
+    if not zone.parent_ds or ds.algorithm in {
+        other.algorithm for other in zone.parent_ds
+    }:
+        return []
+    return [
+        server
+        for server in zone.signed
+        if ds.algorithm not in zone.soa_algorithms[id(server)]
+    ]
+
+
+def _waiting_algorithm(zone):
+    # the algorithm of a DS the report's change could publish but for the
+    # zone's records not being signed with it yet, see _unsigned_algorithm
+    for ds in zone.rollover_ds():
+        if [result for result, _ in _alone(zone, ds)] == ['algorithm']:
+            return ds.algorithm
+    return None
 
 
 def _check_proposed_ds(zone):
