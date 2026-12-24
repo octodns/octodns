@@ -2,6 +2,7 @@
 #
 #
 
+import hashlib
 import itertools
 import re
 from datetime import datetime, timezone
@@ -31,6 +32,7 @@ from helpers import (
     zone_server_replies,
 )
 
+from octodns import dnssec_verify
 from octodns.dnssec_verify import (
     _gloss,
     _load_dnssec,
@@ -3740,14 +3742,9 @@ def sha1_ds(key):
     )
 
 
-def provider_key(key, state):
-    value = DnskeyValue(DnskeyValue.from_rdata_text(key[1].to_text()))
-    return {
-        'key_tag': value.key_tag,
-        'state': state,
-        'dnskey': value,
-        'ds': [value.ds(ZONE)] if value.sep else [],
-    }
+def provider_key(key_, state):
+    value = DnskeyValue(DnskeyValue.from_rdata_text(key_[1].to_text()))
+    return key(value, 'ksk' if value.sep else 'zsk', state)
 
 
 def _sentences(text):
@@ -3940,6 +3937,16 @@ class TestEvaluateReportedCases(TestCase):
                 [ds_for(k5), ds_for(k13)],
                 'the DNSKEY records',
             ),
+            # DS records for both, the algorithm 13 KSK's signature over the
+            # DNSKEY records expired, the algorithm 5 one's current
+            (
+                'dnskey by 13 expired',
+                signed_by(
+                    (k13, z13, k5, z5), (k13, k5), (z13, z5), expired=(k13,)
+                ),
+                [ds_for(k13), ds_for(k5)],
+                'the DNSKEY records',
+            ),
         ):
             obs = observed(server(**kwargs), ns2(**kwargs))
             checks, verdict, _ = run(obs, parent_ds=parent_ds)
@@ -4040,148 +4047,599 @@ class TestEvaluateReportedCases(TestCase):
         )
 
     def test_digest_unknown_key(self):
-        # an unsuitable DS for a key that isn't served: nothing to replace
-        # it with is shown to work
+        # an unsuitable DS for a key that isn't served: the zone validates
+        # without it, so it's removed
         unknown = DsValue(DsValue.from_rdata_text(f'12345 13 3 {"cd" * 32}'))
         checks, _, _ = run(parent_ds=[KSK_DS, unknown])
         self.assertIn(
-            'No change to the parent\'s DS records',
+            f'Remove {unknown.to_rdata_text()} at the parent.',
             checks['parent-ds-digest']['detail'],
         )
 
 
-def _oracle(ds_set, servers, strongest):
-    # an independent model of validation for the property tests: whether,
-    # with the DS RRset, a validator that uses any digest type, or only the
-    # strongest present, finds on each server a DS matching a key it serves
-    # that signs its DNSKEY records; servers as (served values, signer
-    # values). The keys are all algorithm 13 and the digests SHA-256 or
-    # SHA-384, the eligibility rules have nothing else to do here.
-    usable = list(ds_set)
-    if strongest and usable:
-        top = max(ds.digest_type for ds in usable)
-        usable = [ds for ds in usable if ds.digest_type == top]
-    if not usable:
-        return [False for _ in servers]
-    return [
-        any(value.matches_ds(ZONE, ds) for value in signers for ds in usable)
-        for _, signers in servers
+# An independent model of validation for the tests below, it shares nothing
+# with octodns.dnssec_verify: per validator policy, (only uses the strongest
+# DS digest type present, still accepts RSASHA1 and RSASHA1-NSEC3-SHA1),
+# each server that answered is secure when a DS the policy uses matches a
+# served zone key that isn't revoked, a valid signature in its validity
+# period by that key covers the DNSKEY RRset, and one by a key of an
+# algorithm the policy accepts covers the SOA; insecure when the policy uses
+# no DS; bogus otherwise, including a server answering unsigned.
+_ORACLE_POLICIES = ((False, True), (True, True), (False, False), (True, False))
+_ORACLE_DIGESTS = {1: hashlib.sha1, 2: hashlib.sha256, 4: hashlib.sha384}
+_ORACLE_ALGORITHMS = {8, 10, 13, 14, 15, 16}
+
+
+def _oracle_usable(ds_set, policy):
+    strongest, sha1 = policy
+    algorithms = _ORACLE_ALGORITHMS | ({5, 7} if sha1 else set())
+    usable = [
+        ds
+        for ds in ds_set
+        if ds.digest_type in _ORACLE_DIGESTS and ds.algorithm in algorithms
     ]
+    if any(ds.digest_type != 1 for ds in usable):
+        usable = [ds for ds in usable if ds.digest_type != 1]
+    if strongest and usable:
+        top = max(usable, key=lambda ds: (ds.digest_type != 1, ds.digest_type))
+        usable = [ds for ds in usable if ds.digest_type == top.digest_type]
+    return usable, algorithms
+
+
+def _oracle_signs(rrset_, rrsigs, keys, unsupported):
+    import dns.dnssec
+
+    for rrsig in rrsigs or ():
+        if (rrsig.key_tag, rrsig.algorithm) in unsupported:
+            continue
+        try:
+            dns.dnssec.validate_rrsig(
+                rrset_, rrsig, {rrset_.name: keys}, now=NOW
+            )
+            return True
+        except Exception:
+            pass
+    return False
+
+
+def _oracle(ds_set, obs, unsupported=()):
+    import dns.dnssec
+
+    origin = dns.name.from_text(ZONE).canonicalize().to_wire()
+    ret = {}
+    for policy in _ORACLE_POLICIES:
+        usable, algorithms = _oracle_usable(ds_set, policy)
+        results = []
+        for server_ in obs['servers']:
+            if server_['status'] != 'ok':
+                continue
+            if not usable:
+                results.append('insecure')
+                continue
+            if not (server_['soa_rrsig'] and server_['dnskey_rrsig']):
+                results.append('bogus')
+                continue
+            zone_keys = [
+                rdata
+                for rdata in server_['dnskey']
+                if rdata.flags & 0x100
+                and not rdata.flags & 0x80
+                and rdata.protocol == 3
+                and rdata.algorithm in algorithms
+            ]
+            anchors = [
+                rdata
+                for rdata in zone_keys
+                for ds in usable
+                if ds.algorithm == rdata.algorithm
+                and ds.key_tag == dns.dnssec.key_id(rdata)
+                and ds.digest.lower()
+                == _ORACLE_DIGESTS[ds.digest_type](
+                    origin + rdata.to_wire()
+                ).hexdigest()
+            ]
+            signed = any(
+                _oracle_signs(
+                    server_['dnskey'],
+                    [
+                        rrsig
+                        for rrsig in server_['dnskey_rrsig']
+                        if rrsig.key_tag == dns.dnssec.key_id(anchor)
+                    ],
+                    [anchor],
+                    unsupported,
+                )
+                for anchor in anchors
+            )
+            soa = _oracle_signs(
+                server_['soa'],
+                [
+                    rrsig
+                    for rrsig in server_['soa_rrsig']
+                    if rrsig.algorithm in algorithms
+                ],
+                zone_keys,
+                unsupported,
+            )
+            results.append('secure' if signed and soa else 'bogus')
+        ret[policy] = results
+    return ret
+
+
+_ORACLE_PUBLISH = re.compile(
+    r'^(?:Next step: )?[Pp]ublish (\d.*?) at the parent'
+)
+_ORACLE_REMOVE = re.compile(
+    r'(?:^|, then )[Rr]emove (\d.*?) (?:at the parent|once)'
+)
+
+
+def _changes_advised(checks):
+    # the DS records each instruction says to publish and remove, as
+    # (check id, adds, removes)
+    ret = []
+    for check in checks:
+        for sentence in _sentences(check['detail']):
+            adds = _ORACLE_PUBLISH.search(sentence)
+            removes = _ORACLE_REMOVE.search(sentence)
+            if adds or removes:
+                ret.append(
+                    (
+                        check['id'],
+                        tuple(_RDATA_RE.findall(adds.group(1))) if adds else (),
+                        (
+                            tuple(_RDATA_RE.findall(removes.group(1)))
+                            if removes
+                            else ()
+                        ),
+                    )
+                )
+    return ret
+
+
+def _no_worse(before, after):
+    # every policy and server secure after, or insecure for validators that
+    # treat the SHA-1 algorithms as unsupported where it wasn't secure
+    return all(
+        result == 'secure'
+        or (
+            result == 'insecure'
+            and not policy[1]
+            and before[policy][i] != 'secure'
+        )
+        for policy, results in after.items()
+        for i, result in enumerate(results)
+    )
 
 
 @needs_cryptography
 class TestEvaluateProperties(TestCase):
-    # over a grid of two KSKs, which each server serves and signs with, DS
-    # sets of mixed digest types and provider key states: a plain secure
-    # verdict means every server validates for both digest policies, every
-    # publishable DS would validate everywhere alone, every piece of
-    # advice that names DS records leaves a set that validates everywhere,
-    # and nothing raises
+    # over a deterministic sample of a grid of three KSKs and an algorithm 5
+    # pair, which each server serves and signs its DNSKEY and SOA records
+    # with, signatures expired, a server answering unsigned, a signer whose
+    # signatures can't be checked, DS sets of mixed digest types and
+    # algorithms, and provider key states including retired and omitted
+    # keys: checked against the independent model above, a plain secure
+    # verdict means every server validates for every policy, every
+    # publishable DS would validate everywhere alone, all the DS change
+    # instructions in a report applied together leave the zone validating
+    # everywhere, a report gives at most one change, and nothing raises
 
     @classmethod
     def setUpClass(cls):
-        cls.a, cls.b, cls.zsk = make_key(), make_key(), make_key(flags=256)
+        cls.a, cls.b, cls.c = make_key(), make_key(), make_key()
+        cls.z = make_key(flags=256)
+        cls.k5, cls.z5 = make_key(5), make_key(5, flags=256)
 
-    def value(self, key):
-        return DnskeyValue(DnskeyValue.from_rdata_text(key[1].to_text()))
+    def layouts(self):
+        a, b, c, z, k5, z5 = self.a, self.b, self.c, self.z, self.k5, self.z5
+        return {
+            'a': ((a, z), (a,), (z,), ()),
+            'ab_a': ((a, b, z), (a,), (z,), ()),
+            'ab_b': ((a, b, z), (b,), (z,), ()),
+            'ab': ((a, b, z), (a, b), (z,), ()),
+            'abc_bc': ((a, b, c, z), (b, c), (b,), ()),
+            'a_soa_expired': ((a, z), (a,), (z,), (z,)),
+            'a_soa5': ((a, z, k5, z5), (a,), (z5,), ()),
+            'dual': ((a, z, k5, z5), (a, k5), (z, z5), ()),
+            'a_expired_k5': ((a, z, k5, z5), (a, k5), (z5,), (a,)),
+            'k5': ((k5, z5), (k5,), (z5,), ()),
+            'unsigned': None,
+        }
 
     def test_grid(self):
-        a, b, zsk = self.a, self.b, self.zsk
-        layouts = (
-            ((a,), (a,)),
-            ((b,), (b,)),
-            ((a, b), (a,)),
-            ((a, b), (b,)),
-            ((a, b), (a, b)),
-        )
-        ds_sets = (
-            [ds_for(a)],
-            [ds_for(b)],
-            [ds_for(a), ds_for(b, 4)],
-            [ds_for(a, 4), ds_for(b)],
-            [ds_for(a), ds_for(b)],
-            [ds_for(b, 4)],
-        )
-        states = (
-            ('active', 'published'),
-            ('published', 'active'),
-            ('active', 'retired'),
-        )
-        ran = 0
-        advised = 0
-        for (i, first), (j, second) in itertools.combinations_with_replacement(
-            enumerate(layouts), 2
-        ):
-            built = [
-                signed_by(served + (zsk,), signers, (zsk,))
-                for served, signers in (first, second)
-            ]
-            obs = observed(server(**built[0]), ns2(**built[1]))
-            truth = [
-                (
-                    [self.value(k) for k in served],
-                    [self.value(k) for k in signers],
+        import random
+        from time import time as clock
+
+        a, b, c, z, k5 = self.a, self.b, self.c, self.z, self.k5
+        stale = DsValue(DsValue.from_rdata_text(f'12345 13 4 {"ab" * 48}'))
+        ds_sets = {
+            'none': [],
+            'a': [ds_for(a)],
+            'b': [ds_for(b)],
+            'a+b4': [ds_for(a), ds_for(b, 4)],
+            'a4+b': [ds_for(a, 4), ds_for(b)],
+            'abc': [ds_for(a), ds_for(b), ds_for(c)],
+            'b+c4': [ds_for(b), ds_for(c, 4)],
+            'a+stale': [ds_for(a), stale],
+            'k5': [ds_for(k5)],
+            'a+k5': [ds_for(a), ds_for(k5)],
+            'k5sha1': [sha1_ds(k5)],
+            'asha1+b': [sha1_ds(a), ds_for(b)],
+        }
+        providers = {
+            'unknown': None,
+            'hidden': [],
+            'a': [provider_key(a, 'active'), provider_key(z, 'active')],
+            'a+bret': [provider_key(a, 'active'), provider_key(b, 'retired')],
+            'aret+b': [provider_key(a, 'retired'), provider_key(b, 'active')],
+            'a+bpub': [provider_key(a, 'active'), provider_key(b, 'published')],
+            'a+k5': [provider_key(a, 'active'), provider_key(k5, 'active')],
+        }
+        layouts = self.layouts()
+        built = {}
+        for name, layout in layouts.items():
+            if layout is None:
+                built[name] = None
+            else:
+                served, dnskey_signers, soa_signers, expired = layout
+                built[name] = signed_by(
+                    served, dnskey_signers, soa_signers, expired=expired
                 )
-                for served, signers in (first, second)
-            ]
-            for parent_ds in ds_sets:
-                for state_a, state_b in states:
-                    keys_ = [
-                        provider_key(a, state_a),
-                        provider_key(b, state_b),
-                        provider_key(zsk, 'active'),
-                    ]
-                    checks, verdict, _ = run(
-                        obs,
-                        parent_ds=parent_ds,
-                        keys=keys_,
-                        signing=True,
-                        configured=True,
-                        enabled=True,
+        pairs = list(itertools.combinations_with_replacement(layouts, 2))
+        grid = list(itertools.product(pairs, ds_sets, providers, (False, True)))
+        cases = random.Random(1512).sample(grid, 700)
+        # every layout pair is in at least once
+        cases += [
+            (pair, 'a+b4', 'a', False)
+            for pair in pairs
+            if not any(case[0] == pair for case in cases)
+        ]
+        b_tag = (ds_for(b).key_tag, 13)
+        start = clock()
+        changed = 0
+        for (first, second), ds_name, provider, b_unsupported in cases:
+            servers = []
+            for name, address, layout in (
+                (NS[0], '10.3.0.1', first),
+                (NS[1], '10.3.0.2', second),
+            ):
+                if built[layout] is None:
+                    servers.append(unsigned(name=name, address=address))
+                else:
+                    servers.append(
+                        server(name=name, address=address, **built[layout])
                     )
-                    ran += 1
-                    case = (
-                        i,
-                        j,
-                        [d.to_rdata_text()[:12] for d in parent_ds],
-                        state_a,
-                        state_b,
-                    )
-                    if verdict['summary'].startswith('Secure: '):
-                        for strongest in (False, True):
-                            self.assertTrue(
-                                all(_oracle(parent_ds, truth, strongest)), case
-                            )
-                    for text in verdict['publishable_ds']:
-                        ds = DsValue(DsValue.from_rdata_text(text))
-                        self.assertTrue(all(_oracle([ds], truth, False)), case)
-                    for check in checks.values():
-                        for sentence in _sentences(check['detail']):
-                            if not _DS_MUTATION.search(sentence):
-                                continue
-                            texts = _RDATA_RE.findall(sentence)
-                            if not texts:
-                                continue
-                            advised += 1
-                            head, _, tail = sentence.partition('emove ')
-                            add = [
-                                DsValue(DsValue.from_rdata_text(t))
-                                for t in _RDATA_RE.findall(head)
-                                if 'ublish' in head
-                            ]
-                            remove = {t for t in _RDATA_RE.findall(tail)}
-                            if not tail:
-                                remove = set()
-                            after = [
-                                ds
-                                for ds in parent_ds
-                                if ds.to_rdata_text() not in remove
-                            ] + add
-                            for strongest in (False, True):
-                                self.assertTrue(
-                                    all(_oracle(after, truth, strongest)),
-                                    (case, check['id'], sentence),
-                                )
-        self.assertEqual(15 * 6 * 3, ran)
-        # the grid does produce advice to check
+            obs = observed(*servers)
+            parent_ds = ds_sets[ds_name]
+            unsupported = (b_tag,) if b_unsupported else ()
+            case = (first, second, ds_name, provider, b_unsupported)
+
+            real = dnssec_verify._validate
+
+            def validate(dnssec, rrset_, rrsig, keys_, now):
+                if (rrsig.key_tag, rrsig.algorithm) in unsupported:
+                    return 'unsupported'
+                return real(dnssec, rrset_, rrsig, keys_, now)
+
+            with patch('octodns.dnssec_verify._validate', validate):
+                checks, verdict, listed = run(
+                    obs,
+                    parent_ds=parent_ds,
+                    keys=providers[provider],
+                    signing=True,
+                    configured=True,
+                    enabled=True,
+                )
+            before = _oracle(parent_ds, obs, unsupported)
+            # (a) plain secure means secure everywhere for every policy
+            if verdict['summary'].startswith('Secure: '):
+                self.assertTrue(
+                    all(r == 'secure' for rs in before.values() for r in rs),
+                    case,
+                )
+            # (b) every publishable DS validates alone, or is at the parent
+            # already when nothing could be checked
+            present = {ds.to_rdata_text() for ds in parent_ds}
+            for text in verdict['publishable_ds']:
+                if not verdict['ds_checked']:
+                    self.assertIn(text, present, case)
+                    continue
+                alone = _oracle(
+                    [DsValue(DsValue.from_rdata_text(text))], obs, unsupported
+                )
+                self.assertTrue(
+                    all(r == 'secure' for rs in alone.values() for r in rs),
+                    (case, text),
+                )
+            # (d) one change per report
+            advised = _changes_advised(listed)
+            plans = {
+                (frozenset(adds), frozenset(removes))
+                for _, adds, removes in advised
+            }
+            self.assertLessEqual(len(plans), 1, (case, advised))
+            # (c) all of it applied together leaves the zone validating
+            # wherever it did, and everywhere it can
+            if plans:
+                changed += 1
+                adds, removes = plans.pop()
+                after = [
+                    ds for ds in parent_ds if ds.to_rdata_text() not in removes
+                ] + [
+                    DsValue(DsValue.from_rdata_text(text))
+                    for text in adds
+                    if text not in present
+                ]
+                self.assertTrue(
+                    _no_worse(before, _oracle(after, obs, unsupported)),
+                    (case, advised),
+                )
+        elapsed = clock() - start
+        # the sample does produce advice to check, quickly enough
+        self.assertGreater(changed, 20)
+        self.assertLess(elapsed, 30)
+
+
+def _all_details(checks):
+    return ' '.join(check['detail'] or '' for check in checks.values())
+
+
+@needs_cryptography
+class TestEvaluateProofCases(TestCase):
+    # what's advised or certified comes from one definition of whether a
+    # server validates with a DS RRset, SOA included, from verified
+    # signatures only, with every nameserver that answered counted, and one
+    # change per report
+
+    @classmethod
+    def setUpClass(cls):
+        cls.a, cls.b, cls.c = make_key(), make_key(), make_key()
+        cls.z = make_key(flags=256)
+        cls.k5, cls.z5 = make_key(5), make_key(5, flags=256)
+
+    def both(self, *args, **kwargs):
+        kwargs_ = signed_by(*args, **kwargs)
+        return observed(server(**kwargs_), ns2(**kwargs_))
+
+    def test_soa_in_the_proof(self):
+        a, z, k5, z5 = self.a, self.z, self.k5, self.z5
+        # an algorithm 13 zone whose SOA signature expired, a stale DS for
+        # an algorithm 5 key: publishing the algorithm 13 DS leaves it bogus
+        obs = self.both((a, z), (a,), (z,), expired=(z,))
+        checks, verdict, _ = run(
+            obs,
+            parent_ds=[ds_for(k5)],
+            keys=[provider_key(a, 'active'), provider_key(z, 'active')],
+        )
+        self.assertEqual('broken', verdict['status'])
+        details = _all_details(checks)
+        self.assertNotIn(f'ublish {ds_for(a).to_rdata_text()}', details)
+        self.assertIn('No change to the parent\'s DS records', details)
+        self.assertIn(
+            'would leave the SOA record without a valid signature',
+            checks['proposed-ds']['detail'],
+        )
+        self.assertEqual([], verdict['publishable_ds'])
+
+        # DNSKEY signed with algorithms 5 and 13, the SOA only with 5, the
+        # parent has the algorithm 5 key's DS and a stale SHA-384 one: an
+        # algorithm 13 DS would leave validators that treat 5 as unsupported
+        # without an SOA signature they accept
+        obs = self.both((a, z, k5, z5), (a, k5), (z5,))
+        tag = ds_for(k5).key_tag
+        stale = DsValue(DsValue.from_rdata_text(f'{tag} 5 4 {"ab" * 48}'))
+        checks, verdict, _ = run(obs, parent_ds=[ds_for(k5), stale])
+        details = _all_details(checks)
+        self.assertNotIn(f'ublish {ds_for(a).to_rdata_text()}', details)
+        self.assertNotIn(f'ublish {ds_for(a, 4).to_rdata_text()}', details)
+        self.assertEqual('insecure', verdict['status'])
+
+    def test_unverified_signer_not_certified(self):
+        # both serve and sign with a and b, the parent has a's DS, the
+        # provider offers b too, whose signature can't be checked: b's DS
+        # isn't certified, the check couldn't be made
+        a, b, z = self.a, self.b, self.z
+        obs = self.both((a, b, z), (a, b), (z,))
+        b_tag = ds_for(b).key_tag
+        real = dnssec_verify._validate
+
+        def validate(dnssec, rrset_, rrsig, keys_, now):
+            if rrsig.key_tag == b_tag:
+                return 'unsupported'
+            return real(dnssec, rrset_, rrsig, keys_, now)
+
+        with patch('octodns.dnssec_verify._validate', validate):
+            checks, verdict, _ = run(
+                obs,
+                parent_ds=[ds_for(a)],
+                keys=[
+                    provider_key(a, 'active'),
+                    provider_key(b, 'active'),
+                    provider_key(z, 'active'),
+                ],
+                signing=True,
+                configured=True,
+                enabled=True,
+            )
+        self.assertIs(False, verdict['ds_checked'])
+        self.assertEqual([ds_for(a).to_rdata_text()], verdict['publishable_ds'])
+        check = checks['proposed-ds']
+        self.assertEqual('warning', check['status'])
+        self.assertIn('couldn\'t be checked', check['detail'])
+        self.assertIn(f'key tag {b_tag}', check['detail'])
+
+    def test_unsigned_server_not_certified(self):
+        # ns2 answers unsigned: no new DS is certified, with a DS at the
+        # parent too, and no change is advised
+        obs = observed(server(), unsigned(name=NS[1], address='10.3.0.2'))
+        for parent_ds in ([ZSK_DS], [OTHER_DS]):
+            checks, verdict, _ = run(
+                obs,
+                parent_ds=parent_ds,
+                keys=keys(),
+                signing=True,
+                configured=True,
+                enabled=True,
+            )
+            self.assertIsNone(verdict['publish_ds'])
+            self.assertEqual([], verdict['publishable_ds'])
+            self.assertIs(True, verdict['ds_checked'])
+            self.assertIn(
+                'can\'t vouch for the unsigned zone ns2.signed.tests.',
+                checks['proposed-ds']['detail'],
+            )
+            details = _all_details(checks)
+            self.assertNotIn(f'ublish {KSK_DS.to_rdata_text()}', details)
+        self.assertIn(
+            'Some nameservers serve the zone unsigned, no DS record works',
+            checks['chain']['detail'],
+        )
+
+    def test_one_change_per_report(self):
+        # a, b and c at the parent, served everywhere, b and c sign the
+        # DNSKEY records, b the SOA; the provider has a active, b retired and
+        # doesn't report c: removing b or c is each fine alone, not both
+        a, b, c = self.a, self.b, self.c
+        obs = self.both((a, b, c), (b, c), (b,))
+        parent_ds = [ds_for(a), ds_for(b), ds_for(c)]
+        checks, verdict, listed = run(
+            obs,
+            parent_ds=parent_ds,
+            keys=[provider_key(a, 'active'), provider_key(b, 'retired')],
+        )
+        advised = _changes_advised(listed)
         self.assertTrue(advised)
+        self.assertEqual(
+            1, len({(adds, removes) for _, adds, removes in advised})
+        )
+        _, adds, removes = advised[0]
+        self.assertEqual((), adds)
+        self.assertEqual(1, len(removes))
+        after = [ds for ds in parent_ds if ds.to_rdata_text() not in removes]
+        self.assertTrue(_no_worse(_oracle(parent_ds, obs), _oracle(after, obs)))
+        details = _all_details(checks)
+        self.assertIn('Make this change, then run --verify again.', details)
+        self.assertIn('isn\'t shown to keep the zone validating yet', details)
+
+    def test_retired_key_not_added(self):
+        a, b, c, z = self.a, self.b, self.c, self.z
+        obs = self.both((a, b, z), (a, b), (z,))
+        provider = [
+            provider_key(a, 'retired'),
+            provider_key(b, 'active'),
+            provider_key(z, 'active'),
+        ]
+        # a stale SHA-384 DS for c next to b's SHA-256 one: no DS for a,
+        # which the provider is retiring
+        checks, _, _ = run(
+            obs, parent_ds=[ds_for(b), ds_for(c, 4)], keys=provider
+        )
+        details = _all_details(checks)
+        for digest_type in (2, 4):
+            self.assertNotIn(
+                f'ublish {ds_for(a, digest_type).to_rdata_text()}', details
+            )
+        # b's SHA-384 DS in its place
+        self.assertIn(
+            f'ublish {ds_for(b, 4).to_rdata_text()} (key tag '
+            f'{ds_for(b).key_tag}) at the parent, then remove '
+            f'{ds_for(c, 4).to_rdata_text()}',
+            details,
+        )
+        # a's SHA-1 DS: not replaced with a SHA-256 one for a
+        checks, _, _ = run(
+            obs, parent_ds=[sha1_ds(a), ds_for(b)], keys=provider
+        )
+        detail = checks['parent-ds-digest']['detail']
+        self.assertNotIn(ds_for(a).to_rdata_text(), detail)
+        self.assertIn(f'Remove {sha1_ds(a).to_rdata_text()}', detail)
+        # without the provider's keys nothing holds it back
+        checks, _, _ = run(obs, parent_ds=[sha1_ds(a)], keys=[])
+        self.assertIn(
+            f'Publish {ds_for(a).to_rdata_text()}',
+            checks['parent-ds-digest']['detail'],
+        )
+
+    def test_unproven_reasons(self):
+        # why nothing's proven: the nameservers serve it unsigned, none
+        # answered
+        for obs, text in (
+            (
+                unsigned_observed(),
+                'The nameservers that answered serve the zone ' 'unsigned',
+            ),
+            (
+                observed(
+                    server(status='no-answer', error='timeout'),
+                    ns2(status='no-answer', error='timeout'),
+                ),
+                'No nameserver answered enough to tell',
+            ),
+        ):
+            checks, _, _ = run(obs, parent_ds=[OTHER_DS], keys=keys())
+            self.assertIn(text, checks['parent-ds-keys']['detail'])
+            self.assertNotIn('cryptography', checks['parent-ds-keys']['detail'])
+
+    def test_mid_rollover_sha1_algorithm_ds(self):
+        # signed with algorithms 13 and 5, the parent only has the algorithm
+        # 5 key's DS: the next step is the algorithm 13 key's DS
+        a, z, k5, z5 = self.a, self.z, self.k5, self.z5
+        obs = self.both((a, z, k5, z5), (a, k5), (z, z5))
+        for provider in (
+            [
+                provider_key(a, 'active'),
+                provider_key(k5, 'active'),
+                provider_key(z, 'active'),
+                provider_key(z5, 'active'),
+            ],
+            None,
+        ):
+            checks, verdict, _ = run(obs, parent_ds=[ds_for(k5)], keys=provider)
+            check = checks['signature-algorithm']
+            self.assertEqual('warning', check['status'])
+            self.assertEqual(
+                'The parent\'s only DS records validators can use are for '
+                'keys using a SHA-1 signing algorithm, which current guidance '
+                'has validators treat as unsupported',
+                check['summary'],
+            )
+            self.assertIn(
+                f'Next step: publish {ds_for(a).to_rdata_text()}',
+                check['detail'],
+            )
+            self.assertEqual('insecure', verdict['status'])
+            self.assertIn(
+                'change the DS records as the signature-algorithm check says',
+                verdict['summary'],
+            )
+
+    def test_stale_without_claiming_it_validates(self):
+        # a's DS and a stale one, the SOA's only signed with algorithm 5:
+        # bogus for validators that treat it as unsupported, so the stale
+        # DS warning doesn't say the zone validates
+        a, z5 = self.a, self.z5
+        obs = self.both((a, z5), (a,), (z5,))
+        checks, verdict, _ = run(obs, parent_ds=[ds_for(a), OTHER_DS])
+        self.assertEqual('problem', checks['signature-algorithm']['status'])
+        detail = checks['chain']['detail']
+        self.assertIn('Another DS leads to a key that signs them, but', detail)
+        self.assertNotIn('so the zone validates', detail)
+
+    def test_unsupported_algorithm_ds_with_provider_keys(self):
+        # the parent's only DS is for algorithm 250 on a healthy algorithm 13
+        # zone: validators disregard it, insecure, not bogus
+        unknown = DsValue(DsValue.from_rdata_text(f'64661 250 2 {"ab" * 32}'))
+        checks, verdict, _ = run(parent_ds=[unknown], keys=keys())
+        check = checks['parent-ds-keys']
+        self.assertEqual('warning', check['status'])
+        self.assertNotIn('bogus', check['detail'])
+        self.assertEqual('insecure', verdict['status'])
+        # the provider's DS is what's next, in the chain check and here
+        self.assertIn(
+            f'Next step: publish {KSK_DS.to_rdata_text()}',
+            checks['chain']['detail'],
+        )
+        self.assertIn(
+            'change the DS records as the chain check says', verdict['summary']
+        )

@@ -1558,7 +1558,10 @@ class TestCmdDnssecVerify(TestCase):
         return manager.dnssec_details(['signed.tests.'])
 
     def test_to_records(self):
-        details = self._details([VERIFY_DS], unsigned_ns2=True)
+        # without cryptography nothing's checked, the DS at the parent
+        # already is kept
+        with patch('octodns.dnssec_verify._load_dnssec', return_value=None):
+            details = self._details([VERIFY_DS], unsigned_ns2=True)
         records = to_records(details, True, True)
         self.assertIn(
             '''# DS records for signed.tests.
@@ -1578,6 +1581,24 @@ class TestCmdDnssecVerify(TestCase):
         )
 
     @needs_cryptography
+    def test_to_records_unsigned_server(self):
+        # a nameserver serves the zone unsigned, no DS can vouch for it, so
+        # even with one at the parent, where publish_ds is None, none is
+        # emitted
+        details = self._details([VERIFY_DS], unsigned_ns2=True)
+        verdict = details['signed.tests.']['verdict']
+        self.assertIsNone(verdict['publish_ds'])
+        self.assertEqual([], verdict['publishable_ds'])
+        self.assertIs(True, verdict['ds_checked'])
+        records = to_records(details, True, True)
+        self.assertIn(
+            f'# not included: {VERIFY_DS.to_rdata_text()} --verify found the '
+            'zone wouldn\'t validate with it on every nameserver\n',
+            records,
+        )
+        self.assertEqual({}, safe_load(records) or {})
+
+    @needs_cryptography
     def test_to_records_not_ready(self):
         # signed without a DS yet, but a nameserver serves it unsigned, the
         # DS is held back
@@ -1591,8 +1612,8 @@ class TestCmdDnssecVerify(TestCase):
         )
         self.assertIn('# Nothing to publish.\n', records)
         self.assertIn(
-            f'# not included: {VERIFY_DS.to_rdata_text()} --verify says not to '
-            'publish a DS record yet, see the verdict above\n',
+            f'# not included: {VERIFY_DS.to_rdata_text()} --verify found the '
+            'zone wouldn\'t validate with it on every nameserver\n',
             records,
         )
         self.assertEqual({}, safe_load(records) or {})
