@@ -664,6 +664,21 @@ class TestEvaluateParentDs(TestCase):
 
 
 class TestEvaluateDelegation(TestCase):
+    def test_case_insensitive(self):
+        # DNS names aren't case sensitive, a zone NS record spelled
+        # differently from the parent's matches it
+        checks, verdict, _ = run(
+            observed(
+                server(ns=('NS1.Signed.Tests.', 'ns2.signed.tests.')),
+                ns2(ns=(NS[0], 'NS2.SIGNED.TESTS.')),
+                nameservers=('ns1.signed.TESTS.', NS[1]),
+            ),
+            parent_ds=[KSK_DS],
+        )
+        check = checks['delegation']
+        self.assertEqual('ok', check['status'])
+        self.assertIn('2 nameservers', check['summary'])
+
     def test_failed(self):
         checks, verdict, _ = run(
             observed(error='no usable response'), parent_ds=[KSK_DS]
@@ -2139,6 +2154,24 @@ class TestObserve(TestCase):
                 ZONE, NS, {NS[0]: [NS1], NS[1]: [NS2]}
             ),
         }
+
+    def test_names_case_insensitive(self):
+        # the zone's NS records spell its nameservers differently from the
+        # parent's delegation, they're the same nameservers, each address is
+        # asked once and they're all in the delegation
+        replies = {
+            **self.two_glued(),
+            **signed_server(NS1, ns=('NS1.SIGNED.TESTS.', 'Ns2.Signed.Tests.')),
+            **signed_server(NS2, ns=('NS1.SIGNED.TESTS.', 'Ns2.Signed.Tests.')),
+        }
+        obs, _, _, _ = self.observe(replies)
+        self.assertEqual(
+            [(NS1, True), (NS2, True)],
+            [(s['address'], s['in_parent']) for s in obs['servers']],
+        )
+        checks, _ = evaluate(ZONE, obs, parent_ds=[], now=NOW)
+        delegation = next(c for c in checks if c['id'] == 'delegation')
+        self.assertEqual('ok', delegation['status'])
 
     def test_later_query_fails(self):
         # ns2 answers its SOA unsigned and has no DNSKEY records, then its NS

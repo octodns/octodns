@@ -1012,7 +1012,8 @@ The checks, by their ``id`` in the JSON output:
 
 ``delegation``
   The nameservers the parent delegates to against the zone's own NS records,
-  as each nameserver serves them. ``warning`` when they differ, listing the
+  as each nameserver serves them, ignoring case as DNS does, names are shown
+  lower cased. ``warning`` when they differ, listing the
   names only at the parent and only in the zone, or when the nameservers
   disagree. Resolvers may use either list, so a stale entry, for example an
   old provider's nameserver, can send them to servers that don't serve the

@@ -1144,7 +1144,9 @@ def _check_delegation(zone):
             f'The lookup failed: {observed["delegation_error"]}. '
             'The zone\'s nameservers weren\'t checked. ' + _DIRECT_HINT,
         )
-    parent = set(delegation['nameservers'])
+    # names are compared, and shown, lower cased, DNS names aren't case
+    # sensitive
+    parent = {name.lower() for name in delegation['nameservers']}
     if delegation['shared']:
         return _check(
             'delegation',
@@ -1158,7 +1160,9 @@ def _check_delegation(zone):
     by_server = {}
     for server in zone.answered:
         if server['ns'] is not None:
-            names = tuple(sorted(_name_text(r.target) for r in server['ns']))
+            names = tuple(
+                sorted({_name_text(r.target).lower() for r in server['ns']})
+            )
             by_server.setdefault(names, []).append(_label(server))
     if not by_server:
         return _check(
