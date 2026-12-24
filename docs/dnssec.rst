@@ -1145,6 +1145,12 @@ How the checks are made
   requested, over UDP and over TCP when an answer is truncated, since a
   recursive resolver can't show differences between nameservers.
 
+  Every address a nameserver has is asked, those in the parent's glue and
+  those its own A and AAAA records give, since resolvers may use either.
+  When a nameserver answers some queries and then stops, what it answered
+  still counts: an SOA record without a signature shows it serves the zone
+  unsigned even when its DNSKEY or NS query then times out.
+
   Names and error messages from DNS answers are shown in DNS presentation
   format: a byte that isn't printable, such as a newline, shows as
   ``\DDD``, its decimal value, and so does a ``[`` followed by another.

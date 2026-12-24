@@ -1693,6 +1693,116 @@ class TestObserve(TestCase):
             server['error'],
         )
 
+    def two_glued(self):
+        # the TLD delegates to ns1 and ns2.signed.tests., with glue
+        return {
+            ('10.0.0.1', ZONE, 'NS'): dns_referral(
+                'tests.', ['ns.tests.'], {'ns.tests.': [TLD]}
+            ),
+            (TLD, ZONE, 'NS'): dns_referral(
+                ZONE, NS, {NS[0]: [NS1], NS[1]: [NS2]}
+            ),
+        }
+
+    def test_later_query_fails(self):
+        # ns2 answers its SOA unsigned and has no DNSKEY records, then its NS
+        # query times out: what it answered still shows it serves the zone
+        # unsigned
+        unsigned_ns2 = zone_server_replies(NS2, ZONE, ns=NS, soa=SIGNED_SOA)
+        del unsigned_ns2[(NS2, ZONE, 'NS')]
+        replies = {
+            **self.two_glued(),
+            **signed_server(NS1, ns=NS),
+            **unsigned_ns2,
+        }
+        obs, _, _, _ = self.observe(replies)
+        ns2 = next(s for s in obs['servers'] if s['address'] == NS2)
+        self.assertEqual('no-answer', ns2['status'])
+        self.assertEqual('NS query: no answer, timed out', ns2['error'])
+        self.assertEqual(['soa', 'dnskey'], ns2['answered'])
+        self.assertIsNotNone(ns2['soa'])
+        checks, verdict = evaluate(ZONE, obs, parent_ds=[KSK_DS], now=NOW)
+        by_id = {c['id']: c for c in checks}
+        self.assertEqual('problem', by_id['nameservers-signed']['status'])
+        self.assertIn(
+            'ns2.signed.tests. (10.3.0.2) serves no DNSKEY records',
+            by_id['nameservers-signed']['detail'],
+        )
+        self.assertEqual('warning', by_id['nameservers-answer']['status'])
+        self.assertEqual('broken', verdict['status'])
+
+        # its SOA answered unsigned, then its DNSKEY query timed out, the
+        # unsigned SOA is enough
+        unsigned_ns2 = zone_server_replies(NS2, ZONE, ns=NS, soa=SIGNED_SOA)
+        del unsigned_ns2[(NS2, ZONE, 'DNSKEY')]
+        obs, _, _, _ = self.observe(
+            {**self.two_glued(), **signed_server(NS1, ns=NS), **unsigned_ns2}
+        )
+        checks, verdict = evaluate(ZONE, obs, parent_ds=[KSK_DS], now=NOW)
+        self.assertEqual('broken', verdict['status'])
+        self.assertIn(
+            'an SOA record without a signature',
+            verdict['summary'] + ' '.join(c['detail'] or '' for c in checks),
+        )
+
+        # a signed SOA, then the DNSKEY query timed out, there's nothing to
+        # go on, it's only a nameserver that didn't answer
+        partial = signed_server(NS2, ns=NS)
+        del partial[(NS2, ZONE, 'DNSKEY')]
+        obs, _, _, _ = self.observe(
+            {**self.two_glued(), **signed_server(NS1, ns=NS), **partial}
+        )
+        checks, _ = evaluate(ZONE, obs, parent_ds=[KSK_DS], now=NOW)
+        by_id = {c['id']: c for c in checks}
+        self.assertEqual('ok', by_id['nameservers-signed']['status'])
+        self.assertIn('1 in all', by_id['nameservers-signed']['summary'])
+
+    def test_addresses_beyond_glue(self):
+        # the parent's glue only has ns1's IPv4 address, its own AAAA records
+        # have an IPv6 one that serves the zone unsigned, it's asked too
+        replies = {
+            ('10.0.0.1', ZONE, 'NS'): dns_referral(
+                'tests.', ['ns.tests.'], {'ns.tests.': [TLD]}
+            ),
+            (TLD, ZONE, 'NS'): dns_referral(ZONE, [NS[0]], {NS[0]: [NS1]}),
+            **signed_server(NS1, ns=(NS[0],)),
+            **zone_server_replies(
+                'fd00::3:9', ZONE, ns=(NS[0],), soa=SIGNED_SOA
+            ),
+        }
+        for rdtype in ('A', 'AAAA'):
+            replies[('10.0.0.1', NS[0], rdtype)] = dns_referral(
+                'tests.', ['ns.tests.'], {'ns.tests.': [TLD]}
+            )
+            replies[(TLD, NS[0], rdtype)] = dns_referral(
+                ZONE, [NS[0]], {NS[0]: [NS1]}
+            )
+        replies[(NS1, NS[0], 'A')] = {
+            'aa': True,
+            'answer': [rrset(NS[0], 'A', NS1)],
+        }
+        replies[(NS1, NS[0], 'AAAA')] = {
+            'aa': True,
+            'answer': [rrset(NS[0], 'AAAA', 'fd00::3:9')],
+        }
+        obs, _, _, _ = self.observe(replies)
+        self.assertEqual(
+            [NS1, 'fd00::3:9'], [s['address'] for s in obs['servers']]
+        )
+        checks, verdict = evaluate(ZONE, obs, parent_ds=[KSK_DS], now=NOW)
+        self.assertEqual('broken', verdict['status'])
+        self.assertIn(
+            'fd00::3:9',
+            verdict['summary'] + ' '.join(c['detail'] or '' for c in checks),
+        )
+
+        # the lookup fails, the glue is still used, without an error
+        for rdtype in ('A', 'AAAA'):
+            del replies[(NS1, NS[0], rdtype)]
+        obs, _, _, _ = self.observe(replies)
+        self.assertEqual([NS1], [s['address'] for s in obs['servers']])
+        self.assertEqual({}, obs['nameserver_errors'])
+
     def test_hostile_names(self):
         # names in DNS answers can hold any byte, a [[term]] marker or a
         # newline in one is shown escaped and doesn't crash or rewrite the

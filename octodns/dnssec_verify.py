@@ -311,6 +311,9 @@ def _probe(decoded_zone_name, name, ns_name, address, in_parent):
         'dnskey': None,
         'dnskey_rrsig': None,
         'ns': None,
+        # the queries it answered authoritatively, kept when a later one
+        # fails, what it answered still counts
+        'answered': [],
     }
     rdtypes = (
         (dns.rdatatype.SOA, 'soa'),
@@ -344,6 +347,7 @@ def _probe(decoded_zone_name, name, ns_name, address, in_parent):
         server[field] = rrset
         if field != 'ns':
             server[f'{field}_rrsig'] = rrsig
+        server['answered'].append(field)
     log.info(
         'verify: zone=%s, %s (%s): %s%s',
         decoded_zone_name,
@@ -446,20 +450,24 @@ def observe(zone_name, method='resolver'):
 
     def ask(ns_names, in_parent):
         for ns_name in ns_names:
-            addresses = glue.get(ns_name)
-            if not addresses:
-                try:
-                    addresses = _addresses(decoded_zone_name, ns_name, method)
-                except dns.exception.DNSException as e:
+            # the parent's glue and the nameserver's own addresses, resolvers
+            # may use either
+            addresses = list(glue.get(ns_name) or [])
+            try:
+                found = _addresses(decoded_zone_name, ns_name, method)
+            except dns.exception.DNSException as e:
+                if not addresses:
                     observed['nameserver_errors'][
                         _name_text(ns_name)
                     ] = f'couldn\'t look up its addresses: {_error(e)}'
                     continue
-                if not addresses:
-                    observed['nameserver_errors'][
-                        _name_text(ns_name)
-                    ] = 'it has no addresses'
-                    continue
+                found = []
+            addresses.extend(a for a in found if a not in addresses)
+            if not addresses:
+                observed['nameserver_errors'][
+                    _name_text(ns_name)
+                ] = 'it has no addresses'
+                continue
             for address in addresses:
                 observed['servers'].append(
                     _probe(decoded_zone_name, name, ns_name, address, in_parent)
@@ -573,15 +581,11 @@ class _Zone(object):
         self.answered = [s for s in servers if s['status'] == 'ok']
         self.signed = []
         self.unsigned = []
-        for server in self.answered:
-            if (
-                server['dnskey']
-                and server['dnskey_rrsig']
-                and server['soa']
-                and server['soa_rrsig']
-            ):
+        for server in servers:
+            evidence = _evidence(server)
+            if evidence == 'signed':
                 self.signed.append(server)
-            else:
+            elif evidence == 'unsigned':
                 self.unsigned.append(server)
         # each signed server's keys, rdata text to the key
         self.served = {}
@@ -611,7 +615,35 @@ class _Zone(object):
         return ret
 
 
+_QUERIES = ('soa', 'dnskey', 'ns')
+
+
+def _evidence(server):
+    '''
+    Whether a server's answers show it serves the zone ``signed`` or
+    ``unsigned``, None when it didn't answer enough to tell. An answer
+    without signatures is enough to tell it's unsigned, even when a later
+    query failed.
+    '''
+    answered = server.get(
+        'answered', _QUERIES if server['status'] == 'ok' else ()
+    )
+    if 'soa' in answered and not (server['soa'] and server['soa_rrsig']):
+        return 'unsigned'
+    if 'dnskey' in answered and not (
+        server['dnskey'] and server['dnskey_rrsig']
+    ):
+        return 'unsigned'
+    if 'soa' in answered and 'dnskey' in answered:
+        return 'signed'
+    return None
+
+
 def _unsigned_reason(server):
+    if not (server['soa'] and server['soa_rrsig']):
+        if 'dnskey' not in server.get('answered', _QUERIES):
+            # the DNSKEY query wasn't answered
+            return 'an SOA record without a signature'
     if not server['dnskey']:
         return 'no DNSKEY records'
     if not server['dnskey_rrsig']:
@@ -1161,7 +1193,7 @@ def _check_nameservers_signed(zone):
             'nameservers-signed',
             'Whether the nameservers serve the zone signed wasn\'t checked',
         )
-    if not zone.answered:
+    if not zone.answered and not zone.signed and not zone.unsigned:
         return None
     unsigned = [
         f'{_label(s)} serves {_unsigned_reason(s)}' for s in zone.unsigned
