@@ -1545,6 +1545,74 @@ class TestEvaluateProposedDs(TestCase):
         self.assertNotIn('Next step: once', detail)
 
 
+class TestEvaluateChangingDs(TestCase):
+    WAIT = (
+        'The provider is still applying a DNSSEC change: wait for it to '
+        'finish, then run --verify again before changing DS records at the '
+        'parent.'
+    )
+
+    def changing(self, **kwargs):
+        kwargs.setdefault('keys', keys())
+        with patch('octodns.dnssec_verify._load_dnssec', return_value=None):
+            return run(
+                signing=True,
+                enabled=True,
+                configured=True,
+                in_progress=True,
+                **kwargs,
+            )
+
+    def assertWaits(self, check):
+        self.assertTrue(check['detail'].endswith(self.WAIT), check['detail'])
+        for advice in (
+            'Publish',
+            'publish a',
+            'publish the',
+            'remove',
+            'Remove',
+            'replace',
+        ):
+            self.assertNotIn(
+                advice, check['detail'].replace(self.WAIT, ''), check['id']
+            )
+
+    def test_old_ds(self):
+        # an old DS that matches nothing: still broken, but no instructions
+        # to change the DS records while the provider's changing things
+        checks, verdict, _ = self.changing(parent_ds=[OTHER_DS])
+        self.assertEqual('broken', verdict['status'])
+        self.assertEqual('problem', checks['chain']['status'])
+        self.assertWaits(checks['chain'])
+        self.assertEqual('problem', checks['parent-ds-keys']['status'])
+        self.assertWaits(checks['parent-ds-keys'])
+
+    def test_stale_and_unmatched(self):
+        checks, _, _ = self.changing(parent_ds=[KSK_DS, OTHER_DS])
+        self.assertEqual('warning', checks['chain']['status'])
+        self.assertWaits(checks['chain'])
+        self.assertEqual('warning', checks['parent-ds-keys']['status'])
+        self.assertWaits(checks['parent-ds-keys'])
+
+    def test_digest(self):
+        checks, _, _ = self.changing(parent_ds=[KSK_SHA1])
+        self.assertEqual('warning', checks['parent-ds-digest']['status'])
+        self.assertWaits(checks['parent-ds-digest'])
+
+    def test_key_state(self):
+        for ds, state in (([KSK_DS], 'retired'), ([KSK_DS, ZSK_DS], 'retired')):
+            checks, _, _ = self.changing(
+                parent_ds=ds, keys=keys(ksk_state=state, zsk_state='active')
+            )
+            self.assertWaits(checks['parent-ds-key-state'])
+
+    def test_not_changing(self):
+        # settled, the advice is there
+        with patch('octodns.dnssec_verify._load_dnssec', return_value=None):
+            checks, _, _ = run(parent_ds=[OTHER_DS], keys=keys())
+        self.assertIn('Publish the DS', checks['chain']['detail'])
+
+
 class TestEvaluateUnusableKeys(TestCase):
     def test_empty_public_key(self):
         # a served DNSKEY with an empty public key field, wire 01 01 03 0d,

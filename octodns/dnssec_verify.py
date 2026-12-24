@@ -68,6 +68,20 @@ _STOPPING = (
 )
 
 
+# Said instead of advice to change the parent's DS records while the
+# provider is applying a DNSSEC change.
+_WAIT_DS = (
+    'The provider is still applying a DNSSEC change: wait for it to finish, '
+    'then run --verify again before changing DS records at the parent.'
+)
+
+
+def _ds_advice(zone, advice):
+    # advice to change the parent's DS records, unless the provider is still
+    # changing things, then it's to wait
+    return _WAIT_DS if zone.changing else advice
+
+
 def _stopping(zone):
     # what's next for a zone whose config says not to sign it
     if zone.changing:
@@ -831,9 +845,12 @@ def _check_parent_ds_digest(zone):
         f'{_list(ds.to_rdata_text() for ds in bad)}. SHA-1 (digest type 1) '
         'and GOST (3) must not be used for DS records any more (RFC 8624), '
         'some validating resolvers ignore them, and a zone whose only DS '
-        'records are ignored is treated as insecure. Publish a SHA-256 DS '
-        f'for the same key, {_ds_from(zone)}, and then remove this one at '
-        'the parent.',
+        'records are ignored is treated as insecure. '
+        + _ds_advice(
+            zone,
+            f'Publish a SHA-256 DS for the same key, {_ds_from(zone)}, and '
+            'then remove this one at the parent.',
+        ),
     )
 
 
@@ -939,9 +956,12 @@ def _check_parent_ds_keys(zone, validates=False):
                 f'{_list(ds.to_rdata_text() for ds in unmatched)}. They\'re '
                 'likely for an old key or another provider\'s key. If the '
                 'zone\'s nameservers don\'t serve a key they match either, '
-                'see the chain check, the zone is [[bogus]]. Publish the DS '
-                'that octodns-dnssec shows for the provider\'s active key, '
-                'then remove these at the parent.',
+                'see the chain check, the zone is [[bogus]]. '
+                + _ds_advice(
+                    zone,
+                    'Publish the DS that octodns-dnssec shows for the '
+                    'provider\'s active key, then remove these at the parent.',
+                ),
             )
         )
     elif unmatched:
@@ -954,8 +974,12 @@ def _check_parent_ds_keys(zone, validates=False):
                 f'{_list(ds.to_rdata_text() for ds in unmatched)}. Resolvers '
                 'only need one DS that matches, so this isn\'t breaking '
                 'anything by itself, but it\'s likely left over from an old '
-                'key or another provider. Remove it at the parent once '
-                'you\'re sure nothing uses it.',
+                'key or another provider. '
+                + _ds_advice(
+                    zone,
+                    'Remove it at the parent once you\'re sure nothing uses '
+                    'it.',
+                ),
             )
         )
     elif unverified:
@@ -968,8 +992,12 @@ def _check_parent_ds_keys(zone, validates=False):
                 f'{_list(ds.to_rdata_text() for ds in unverified)}. Their '
                 'digest type isn\'t one octoDNS can check, SHA-1, SHA-256 or '
                 'SHA-384, or the provider only reports the key by DS records '
-                'of other digest types. A digest type that isn\'t one of '
-                'those is best replaced with a SHA-256 DS record.',
+                'of other digest types. '
+                + _ds_advice(
+                    zone,
+                    'A digest type that isn\'t one of those is best replaced '
+                    'with a SHA-256 DS record.',
+                ),
             )
         )
     else:
@@ -982,11 +1010,11 @@ def _check_parent_ds_keys(zone, validates=False):
             )
         )
     if matched:
-        checks.append(_check_parent_ds_key_state(matched, validates))
+        checks.append(_check_parent_ds_key_state(zone, matched, validates))
     return checks
 
 
-def _check_parent_ds_key_state(matched, validates=False):
+def _check_parent_ds_key_state(zone, matched, validates=False):
     retired = []
     unpublished = []
     good = False
@@ -1020,8 +1048,11 @@ def _check_parent_ds_key_state(matched, validates=False):
             'The parent has a [[ds]] for a key the provider is retiring or '
             'doesn\'t publish',
             detail + 'Another DS points at a key in use, so the zone '
-            'validates. Once the key rollover is done, remove these at the '
-            'parent.',
+            'validates. '
+            + _ds_advice(
+                zone,
+                'Once the key rollover is done, remove these at the parent.',
+            ),
         )
     if validates:
         return _check(
@@ -1040,9 +1071,13 @@ def _check_parent_ds_key_state(matched, validates=False):
         'The parent\'s [[dss]] only point at keys the provider is retiring or '
         'doesn\'t publish',
         detail + 'When the provider stops publishing the key the zone '
-        'becomes [[bogus]]. Publish the DS for the provider\'s active key '
-        'now, octodns-dnssec shows it, and remove these once the new one is '
-        'live.',
+        'becomes [[bogus]]. '
+        + _ds_advice(
+            zone,
+            'Publish the DS for the provider\'s active key now, '
+            'octodns-dnssec shows it, and remove these once the new one is '
+            'live.',
+        ),
     )
 
 
@@ -1590,8 +1625,13 @@ def _check_chain(zone):
             'None of the parent\'s DS records match a key the nameservers '
             'serve, so [[validating]] can\'t follow the [[chain]] and treat '
             'the zone as [[bogus]]. The DS is usually for an old key or '
-            'another provider\'s key. Publish the DS for the current key, '
-            f'{_ds_from(zone)}, and remove the old one at the parent.' + extra,
+            'another provider\'s key. '
+            + _ds_advice(
+                zone,
+                f'Publish the DS for the current key, {_ds_from(zone)}, and '
+                'remove the old one at the parent.',
+            )
+            + extra,
         )
     if broken:
         return _check(
@@ -1604,8 +1644,13 @@ def _check_chain(zone):
             'nameservers serve a key a DS matches, so this is usually a key '
             'change that hasn\'t reached every nameserver, or another signer '
             'serving these. Don\'t remove the DS records the other '
-            'nameservers need. If it lasts, publish a DS for the key these '
-            f'serve too, {_ds_from(zone)}, or contact the provider.' + extra,
+            'nameservers need. '
+            + _ds_advice(
+                zone,
+                'If it lasts, publish a DS for the key these serve too, '
+                f'{_ds_from(zone)}, or contact the provider.',
+            )
+            + extra,
         )
     if stale:
         return _check(
@@ -1615,8 +1660,12 @@ def _check_chain(zone):
             'nameservers serve',
             f'{_list(sorted(stale))}. Another DS matches, so the zone '
             'validates, but this one is likely left over from an old key. '
-            'Remove it at the parent unless a key rollover that needs it is '
-            'under way.' + extra,
+            + _ds_advice(
+                zone,
+                'Remove it at the parent unless a key rollover that needs it '
+                'is under way.',
+            )
+            + extra,
         )
     if notes:
         return _check(

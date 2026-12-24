@@ -1168,7 +1168,9 @@ The checks, by their ``id`` in the JSON output:
 While a provider reports a DNSSEC change in progress, ``in_progress`` in its
 state, the checks don't advise syncing or publishing a DS record, and
 mismatches the change explains are ``info``. Problems with a DS at the
-parent, such as a broken chain or bad signatures, stay problems.
+parent, such as a broken chain or bad signatures, stay problems, but
+instead of saying to publish, replace or remove DS records they say to wait
+for the provider to finish and run ``--verify`` again before changing them.
 
 What ``--verify`` doesn't check
   ``--verify`` checks the delegation, each nameserver that answers, the
