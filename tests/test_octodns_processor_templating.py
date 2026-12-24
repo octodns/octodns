@@ -64,6 +64,24 @@ def _find(zone, name):
 
 
 class TemplatingTest(TestCase):
+    def test_txt_quotes(self):
+        templ = Templating('test', context={'chunks': '"abc" "def"'})
+
+        for value, expected in (
+            # literal quotes in the template are kept
+            ('""{record_name}""', '"txt"'),
+            # quoted chunks from a param are unquoted and joined
+            ('{chunks}', 'abcdef'),
+        ):
+            zone = Zone('unit.tests.', [])
+            zone.add_record(
+                Record.new(
+                    zone, 'txt', {'type': 'TXT', 'ttl': 42, 'value': value}
+                )
+            )
+            got, _ = templ.process_source_and_target_zones(zone, None, None)
+            self.assertEqual([expected], _find(got, 'txt').values)
+
     def test_cname(self):
         templ = Templating('test')
 

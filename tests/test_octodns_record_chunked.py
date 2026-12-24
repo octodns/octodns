@@ -89,6 +89,39 @@ class TestRecordChunked(TestCase):
         self.assertEqual('"a \\"quote\\""', rdata)
         self.assertEqual('a "quote"', _ChunkedValue.from_rdata_text(rdata))
 
+    def test_chunked_value_process_idempotent(self):
+        for value, expected in (
+            ('hello', 'hello'),
+            ('"hello"', 'hello'),
+            # literal quotes are written with a second pair
+            ('""hello""', '"hello"'),
+            ('""""', '""'),
+            ('"x"" " "y"', 'x" "y'),
+        ):
+            once = _ChunkedValue.process([value])
+            self.assertEqual([expected], once)
+            self.assertEqual([expected], _ChunkedValue.process(once))
+
+        # values are converted to the type that's processing them
+        got = TxtValue.process(_ChunkedValue.process(['""hello""']))
+        self.assertEqual(['"hello"'], got)
+        self.assertIsInstance(got[0], TxtValue)
+
+    def test_chunked_literal_quotes_copy(self):
+        zone = Zone('unit.tests.', [])
+        for _type in ('SPF', 'TXT'):
+            record = Record.new(
+                zone,
+                'a',
+                {'type': _type, 'ttl': 60, 'values': ['""foo""', 'bar']},
+            )
+            expected = ['"foo"', 'bar']
+            self.assertEqual(expected, record.values)
+            # data has the actual values, providers send them to their APIs
+            self.assertEqual(expected, record.data['values'])
+            self.assertEqual(expected, record.copy().values)
+            self.assertEqual(expected, record.copy(values=record.values).values)
+
     def test_chunked_legacy_migration_guidance(self):
         value = TxtValue('Hello \\; World')
         with warnings.catch_warnings(record=True) as caught:

@@ -72,6 +72,11 @@ chunked_value_validator = ChunkedValueValidator(
 )
 
 
+def is_quoted(value):
+    '''Return whether double quotes wrap the whole of ``value``.'''
+    return len(value) >= 2 and value[0] == '"' and value[-1] == '"'
+
+
 def _scan_rdata_tokens(rdata):
     '''Tokenize presentation text, reporting whether a comment was dropped.
 
@@ -236,8 +241,12 @@ class _ChunkedValue(str):
     def process(cls, values):
         ret = []
         for v in values:
+            if isinstance(v, _ChunkedValue):
+                # already processed, any quotes left are part of the value
+                ret.append(cls(v))
+                continue
             # only strip quotes that wrap the whole value
-            if len(v) >= 2 and v[0] == '"' and v[-1] == '"':
+            if is_quoted(v):
                 v = v[1:-1]
             ret.append(cls(v.replace('" "', '')))
         return ret
@@ -272,4 +281,9 @@ class _ChunkedValue(str):
     def template(self, params):
         if '{' not in self:
             return self
-        return self.__class__(self.format(**params))
+        value = self.format(**params)
+        if is_quoted(self):
+            # the template was already processed, its quotes are literal
+            return self.__class__(value)
+        # params may have added quoted chunks
+        return self.process([value])[0]
