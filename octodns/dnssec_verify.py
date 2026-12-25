@@ -307,6 +307,18 @@ def _unproven(zone):
             'until the provider signs the zone\'s records with it too, then '
             'run --verify again.'
         )
+    for ds in zone.rollover_ds():
+        displaced = zone.displaces(ds)
+        if displaced and not _alone(zone, ds):
+            return (
+                f'Publishing {ds.to_rdata_text()} would stop validators using '
+                f'{_list(other.to_rdata_text() for other in displaced)}, '
+                'which a key rollover may still need, and the provider shows '
+                'no keys to rule one out. Keep the DS records at the parent '
+                'as they are: first rule out a rollover that needs them, or '
+                'publish a DS of the same or stronger digest type for the '
+                'incoming key as well, then run --verify again.'
+            )
     if zone.keys and _provider_mismatch(zone):
         return (
             'No single change to the parent\'s DS records could be shown to '
@@ -1490,7 +1502,11 @@ class _Zone(object):
                 break
         for ds in self.rollover_ds():
             added = self._after(add=(ds,))
-            if not self.no_worse(added) or _alone(self, ds):
+            if (
+                not self.no_worse(added)
+                or _alone(self, ds)
+                or self.displaces(ds)
+            ):
                 continue
             after = self._after(add=(ds,), remove=wanted) if wanted else None
             if after and self.no_worse(after):
@@ -1521,6 +1537,24 @@ class _Zone(object):
             ),
         )
         return (add, remove)
+
+    def displaces(self, ds):
+        '''
+        Without the provider's keys, the parent's DS records that adding a
+        DS would make validators of some policy ignore, see
+        :func:`_eligible_ds`: a key rollover may still need them, so the
+        addition isn't made. Empty with the provider's keys.
+        '''
+        if self.keys:
+            return []
+        after = self.parent_ds + [ds]
+        ret = []
+        for policy in _POLICIES:
+            kept = {_ds_key(other) for other in _eligible_ds(after, policy)}
+            for other in _eligible_ds(self.parent_ds, policy):
+                if _ds_key(other) not in kept and other not in ret:
+                    ret.append(other)
+        return ret
 
     def modern(self):
         '''

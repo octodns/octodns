@@ -227,14 +227,17 @@ class TestEvaluateSecure(TestCase):
             'records shows, at the parent',
             checks['parent-ds']['detail'],
         )
-        # the DS records to publish are named, computed from the served
-        # key that's shown to sign
+        # a SHA-256 DS would make validators ignore the SHA-1 one, which a
+        # rollover may still need without the provider's keys to rule one
+        # out: none's added
         checks, _, _ = run(parent_ds=[KSK_SHA1], keys=[], signing=True)
         self.assertIn(
-            f'Publish {KSK_DS.to_rdata_text()} (key tag 64661) at the parent, '
-            f'then remove {KSK_SHA1.to_rdata_text()} once the new one is there',
+            f'Publishing {KSK_DS.to_rdata_text()} would stop validators using '
+            f'{KSK_SHA1.to_rdata_text()}, which a key rollover may still need',
             checks['parent-ds-digest']['detail'],
         )
+        # the DS records to publish are named, computed from the served
+        # key that's shown to sign
         for keys_ in ([], keys()):
             checks, _, _ = run(parent_ds=[OTHER_DS], keys=keys_, signing=True)
             self.assertIn(
@@ -3492,8 +3495,8 @@ class TestEvaluateInProgress(TestCase):
         self.assertIs(False, verdict['publish_ds'])
         checks, _, _ = run(parent_ds=[KSK_SHA1], keys=[])
         self.assertIn(
-            f'Publish {KSK_DS.to_rdata_text()} (key tag 64661) at the parent, '
-            f'then remove {KSK_SHA1.to_rdata_text()} once the new one is there',
+            f'Publishing {KSK_DS.to_rdata_text()} would stop validators using '
+            f'{KSK_SHA1.to_rdata_text()}',
             checks['parent-ds-digest']['detail'],
         )
 
@@ -4473,6 +4476,20 @@ class TestEvaluateProperties(TestCase):
             if hidden_keys:
                 self.assertTrue(present <= set(rendered), case)
                 self.assertEqual([], verdict['planned_removals'], case)
+                # and every DS validators of a policy use still is, an
+                # addition doesn't displace one a rollover may need
+                rendered_ds = [
+                    DsValue(DsValue.from_rdata_text(text)) for text in rendered
+                ]
+                for policy in dnssec_verify._POLICIES:
+                    kept = {
+                        ds.to_rdata_text()
+                        for ds in dnssec_verify._eligible_ds(
+                            rendered_ds, policy
+                        )
+                    }
+                    for ds in dnssec_verify._eligible_ds(parent_ds, policy):
+                        self.assertIn(ds.to_rdata_text(), kept, case)
             else:
                 self.assertEqual([], verdict['conditional_removals'], case)
             if verdict['planned_ds'] is not None:
@@ -4713,10 +4730,11 @@ class TestEvaluateProofCases(TestCase):
         detail = checks['parent-ds-digest']['detail']
         self.assertNotIn(ds_for(a).to_rdata_text(), detail)
         self.assertIn(f'Remove {sha1_ds(a).to_rdata_text()}', detail)
-        # without the provider's keys nothing holds it back
+        # without the provider's keys it's held back as it would make
+        # validators ignore a's SHA-1 DS, which can't be shown unneeded
         checks, _, _ = run(obs, parent_ds=[sha1_ds(a)], keys=[])
         self.assertIn(
-            f'Publish {ds_for(a).to_rdata_text()}',
+            f'Publishing {ds_for(a).to_rdata_text()} would stop validators',
             checks['parent-ds-digest']['detail'],
         )
 
@@ -5269,8 +5287,51 @@ class TestEvaluateNarrowAdvice(TestCase):
             planned = values(verdict['planned_ds'])
             self.assertTrue(secure(planned, now))
             self.assertTrue(secure(planned, switched))
+        # SHA-1 DS records for a and b: adding a SHA-256 one for a would make
+        # validators ignore both, leaving nothing for b after the switch, so
+        # it isn't added, b's removal stays conditional and the record is the
+        # parent's
+        displaced = [sha1_ds(a), sha1_ds(b)]
+        for keys in (None, []):
+            _, verdict, listed = self.configured(
+                now, parent_ds=displaced, keys=keys
+            )
+            self.assertEqual(texts(displaced), verdict['planned_ds'])
+            self.assertEqual(
+                texts([sha1_ds(b)]), verdict['conditional_removals']
+            )
+            self.assertEqual([], verdict['publishable_ds'])
+            self.assertEqual(
+                {()}, {adds for _, adds, _ in _changes_advised(listed)}
+            )
+            # with only a's SHA-1 DS there's no change, with why
+            checks, verdict, listed = self.configured(
+                now, parent_ds=[sha1_ds(a)], keys=keys
+            )
+            self.assertIsNone(verdict['planned_ds'])
+            self.assertEqual([], verdict['publishable_ds'])
+            self.assertEqual([], _changes_advised(listed))
+            self.assertIn(
+                f'Publishing {ds_for(a).to_rdata_text()} would stop '
+                f'validators using {sha1_ds(a).to_rdata_text()}, which a key '
+                'rollover may still need',
+                _all_details(checks),
+            )
+            for obs in (now, switched):
+                self.assertTrue(
+                    _no_worse(_oracle(displaced, obs), _oracle(displaced, obs))
+                )
+            # what adding a's SHA-256 DS would have done
+            self.assertFalse(
+                _no_worse(
+                    _oracle(displaced, switched),
+                    _oracle(displaced + [ds_for(a)], switched),
+                )
+            )
         # with the provider's keys the removals are made
         provider = [provider_key(a, 'active'), provider_key(z, 'active')]
+        _, verdict, _ = self.configured(now, parent_ds=displaced, keys=provider)
+        self.assertIsNotNone(verdict['planned_ds'])
         _, verdict, _ = self.configured(
             now, parent_ds=[ds_for(a), ds_for(b)], keys=provider
         )

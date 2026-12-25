@@ -1770,12 +1770,15 @@ class TestCmdDnssecVerify(TestCase):
         # the plan's addition, less its removals
         from test_octodns_dnssec_verify import (
             OTHER_DS,
+            _no_worse,
+            _oracle,
             ds_for,
             make_key,
             ns2,
             observed,
             provider_key,
             server,
+            sha1_ds,
             signed_by,
         )
 
@@ -1903,6 +1906,26 @@ class TestCmdDnssecVerify(TestCase):
             records,
         )
         self.assertNotIn('# remove once', records)
+        # SHA-1 DS records for a and b: a SHA-256 one for a would make
+        # validators ignore both, b's gone after a switch to b, so none's
+        # added and the record is the parent's, no worse now or after the
+        # switch
+        original = [sha1_ds(a), sha1_ds(b)]
+        verdict, records = self._rollover_records(
+            (a, z), (a,), (z,), [], original
+        )
+        self.assertEqual(
+            {ds.to_rdata_text() for ds in original}, values(records)
+        )
+        rendered = [
+            DsValue(DsValue.from_rdata_text(t)) for t in values(records)
+        ]
+        for layout in (((a, z), (a,), (z,)), ((b, z), (b,), (z,))):
+            kwargs = signed_by(*layout)
+            obs = observed(server(**kwargs), ns2(**kwargs))
+            self.assertTrue(
+                _no_worse(_oracle(original, obs), _oracle(rendered, obs))
+            )
 
     @needs_cryptography
     def test_to_records_algorithm_rollover(self):

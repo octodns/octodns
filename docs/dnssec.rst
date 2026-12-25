@@ -1515,7 +1515,9 @@ visible, after which ``--verify`` is to be run again. When the provider's
 keys aren't known, a DS that looks unused may be placed ahead of a key
 rollover, so the change's removals, now or after its next step, are
 conditional: ``conditional_removals`` lists them, ``planned_ds`` keeps
-them and ``planned_removals`` doesn't list them. When a signing target's
+them and ``planned_removals`` doesn't list them. For the same reason no
+DS is added that would make validators of some policy ignore one at the
+parent, for example a SHA-256 DS next to SHA-1 ones. When a signing target's
 keys or state couldn't be read, the checks give no change to make and
 nothing new to publish: ``planned_ds`` is ``null``, ``publishable_ds``
 lists only DS records already at the parent, ``publish_ds`` isn't
