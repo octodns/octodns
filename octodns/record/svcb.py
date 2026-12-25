@@ -242,7 +242,7 @@ class SvcbValueValidator(ValueValidator):
                                 validator_id=self.id,
                             )
                         )
-                except ValueError:
+                except (ValueError, TypeError):
                     reasons.append(
                         ValidationReason(
                             f'invalid priority "{value["svcpriority"]}"',
