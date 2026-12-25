@@ -707,6 +707,7 @@ class Manager(object):
         targets,
         desired=None,
         lenient=False,
+        snapshot=False,
     ):
         zone = self.get_zone(zone_name)
         self.log.debug(
@@ -717,7 +718,8 @@ class Manager(object):
 
         if desired:
             # This is an alias zone, rather than populate it we'll copy the
-            # records over from `desired`.
+            # records over from `desired`, the source zone's records as
+            # populated, before its processors ran.
             for _, records in desired._records.items():
                 for record in records:
                     zone.add_record(record.copy(zone=zone), lenient=lenient)
@@ -737,6 +739,16 @@ class Manager(object):
                         source.__class__.__name__,
                     )
                     source.populate(zone)
+
+        populated = None
+        if snapshot:
+            # this zone has aliases, which need its records from before any
+            # processors run. An unhydrated copy reads through to `zone` and
+            # would see the processors' changes, so hydrate it now. The
+            # snapshot shares its records with `zone`, which is safe as
+            # processors must not modify records directly, see BaseProcessor
+            populated = zone.copy()
+            populated.hydrate()
 
         for processor in processors:
             try:
@@ -824,8 +836,9 @@ class Manager(object):
             if plan:
                 plans.append((target, plan))
 
-        # Return the zone as it's the desired state
-        return plans, zone
+        # Return the zone as it's the desired state, or the pre-processor
+        # snapshot when one was requested for use by alias zones
+        return plans, populated or zone
 
     def _get_sources(self, decoded_zone_name, config, eligible_sources):
         try:
@@ -1007,11 +1020,17 @@ class Manager(object):
                 )
 
         aliased_zones = {}
-        # the eligible targets of each zone that is planned, or None when the
-        # zone was skipped for having no eligible sources or targets
-        zone_targets = {}
+        # what each zone is planned with, or None when the zone was skipped for
+        # having no eligible sources or targets
+        zone_kwargs = {}
         delayed_arpa = []
         futures = []
+
+        # the zones that are aliased by a zone in this run, unknown zones have a
+        # config of None and are rejected below
+        alias_sources = {
+            c['alias'] for c in zones.values() if c and 'alias' in c
+        }
 
         for zone_name, config in zones.items():
             if config is None:
@@ -1056,7 +1075,7 @@ class Manager(object):
 
             if not sources:
                 self.log.info('sync:   no eligible sources, skipping')
-                zone_targets[zone_name] = None
+                zone_kwargs[zone_name] = None
                 continue
 
             if eligible_targets:
@@ -1067,7 +1086,7 @@ class Manager(object):
                 # when we don't have any eligible targets, waste of
                 # time/resources
                 self.log.info('sync:   no eligible targets, skipping')
-                zone_targets[zone_name] = None
+                zone_kwargs[zone_name] = None
                 continue
 
             self.log.info('sync:     targets=%s', targets)
@@ -1086,7 +1105,6 @@ class Manager(object):
                 raise ManagerException(
                     f'Zone {decoded_zone_name}, unknown ' f'target: {target}'
                 )
-            zone_targets[zone_name] = targets
 
             kwargs = {
                 'zone_name': zone_name,
@@ -1094,7 +1112,9 @@ class Manager(object):
                 'sources': sources,
                 'targets': targets,
                 'lenient': lenient,
+                'snapshot': zone_name in alias_sources,
             }
+            zone_kwargs[zone_name] = kwargs
 
             if self.auto_arpa and zone_name.endswith('arpa.'):
                 delayed_arpa.append(kwargs)
@@ -1104,7 +1124,8 @@ class Manager(object):
                 )
 
         # Wait on all results and unpack/flatten the plans and store the
-        # desired states in case we need them below
+        # desired states, pre-processor snapshots for aliased zones, in case we
+        # need them below
         plans = []
         desired = {}
         for future in futures:
@@ -1116,10 +1137,7 @@ class Manager(object):
         # Populate aliases zones.
         futures = []
         for zone_name, zone_source in aliased_zones.items():
-            if (
-                zone_source in zone_targets
-                and zone_targets[zone_source] is None
-            ):
+            if zone_source in zone_kwargs and zone_kwargs[zone_source] is None:
                 # the source zone was skipped, skip its aliases too
                 self.log.info(
                     'sync:   alias zone=%s, source zone skipped, skipping',
@@ -1132,15 +1150,16 @@ class Manager(object):
                 raise ManagerException(
                     f'Zone {idna_decode(zone_name)} cannot be synced without zone {zone_source} sinced it is aliased'
                 )
+            source_kwargs = zone_kwargs[zone_source]
             futures.append(
                 self._executor.submit(
                     self._populate_and_plan,
                     zone_name,
-                    processors,
+                    source_kwargs['processors'],
                     [],
-                    zone_targets[zone_source],
+                    source_kwargs['targets'],
                     desired=desired_config,
-                    lenient=lenient,
+                    lenient=source_kwargs['lenient'],
                 )
             )
 

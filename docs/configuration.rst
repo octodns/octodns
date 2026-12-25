@@ -107,6 +107,11 @@ where zones share config, but not records.::
       targets:
         - ns1
 
+octoDNS plans an alias zone with the source zone's records as populated by the
+sources, before any processors run on them. The processors then run once on the
+alias zone itself, so processors that depend on the zone name or collect state,
+such as auto-arpa, treat the alias as its own zone.
+
 General Configuration Concepts
 ------------------------------
 
