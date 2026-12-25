@@ -11,7 +11,11 @@ import dns.rdata
 from octodns.processor.filter import ValueAllowlistFilter
 from octodns.record import RdataParseError, Record, Rr, TxtRecord
 from octodns.record.base import _process_value_validators
-from octodns.record.chunked import _ChunkedValue, _ChunkedValuesMixin
+from octodns.record.chunked import (
+    _ChunkedValue,
+    _ChunkedValuesMixin,
+    escape_chunk_quotes,
+)
 from octodns.record.spf import SpfRecord
 from octodns.record.txt import TxtValue
 from octodns.zone import Zone
@@ -116,6 +120,40 @@ class TestRecordChunked(TestCase):
         rdata = record.to_rrset().rdatas[0]
         self.assertEqual('"a \\"quote\\""', rdata)
         self.assertEqual('a "quote"', _ChunkedValue.from_rdata_text(rdata))
+
+    def test_chunked_literal_quotes_copy(self):
+        zone = Zone('unit.tests.', [])
+        for _type in ('SPF', 'TXT'):
+            record = Record.new(
+                zone,
+                'a',
+                {'type': _type, 'ttl': 60, 'values': ['""foo""', 'bar']},
+            )
+            expected = ['"foo"', 'bar']
+            self.assertEqual(expected, record.values)
+            # data has the actual values, providers send them to their APIs
+            self.assertEqual(expected, record.data['values'])
+            self.assertEqual(expected, record.copy().values)
+            self.assertEqual(expected, record.copy(values=record.values).values)
+            self.assertEqual(expected, record.copy().copy().values)
+            # new values are the actual values too
+            self.assertEqual(['"new"'], record.copy(value='"new"').values)
+
+    def test_escape_chunk_quotes(self):
+        for value, expected in (
+            ('', ''),
+            ('hello', 'hello'),
+            ('"', '"'),
+            ('"hello', '"hello'),
+            ('"hello"', '""hello""'),
+            ('x" "y', 'x"" " "y'),
+            ('"x" "y"', '""x"" " "y""'),
+            # separators that share a quote
+            ('x" " "y', 'x"" " "" " "y'),
+        ):
+            escaped = escape_chunk_quotes(value)
+            self.assertEqual(expected, escaped)
+            self.assertEqual([value], _ChunkedValue.process([escaped]))
 
     def test_chunked_legacy_migration_guidance(self):
         value = TxtValue('Hello \\; World')

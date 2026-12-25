@@ -72,6 +72,24 @@ chunked_value_validator = ChunkedValueValidator(
 )
 
 
+def _is_quoted(value):
+    '''Return whether double quotes wrap the whole of ``value``.'''
+    return len(value) >= 2 and value[0] == '"' and value[-1] == '"'
+
+
+def escape_chunk_quotes(value):
+    '''Escape quotes that loading a TXT/SPF value would otherwise remove.
+
+    :param str value: a processed value
+    :returns: text that ``_ChunkedValue.process`` turns back into ``value``
+    :rtype: str
+    '''
+    # split up literal chunk separators with a separator of their own, the
+    # lookahead allows for ones that share a quote
+    value = re.sub(r'"(?= ")', '"" "', value)
+    return f'"{value}"' if _is_quoted(value) else value
+
+
 def _scan_rdata_tokens(rdata):
     '''Tokenize presentation text, reporting whether a comment was dropped.
 
@@ -151,6 +169,18 @@ class _ChunkedValuesMixin(ValuesMixin):
             else:
                 ret['values'] = list(self.values)
         return ret
+
+    def copy(self, zone=None, value=None, values=None, lenient=True):
+        # Record.new processes the values again, escape them so that it doesn't
+        # remove quotes that are part of them
+        if values is None and value is not None:
+            value = escape_chunk_quotes(value)
+        else:
+            values = self.values if values is None else values
+            values = [escape_chunk_quotes(v) for v in values]
+        return super().copy(
+            zone=zone, value=value, values=values, lenient=lenient
+        )
 
     @property
     def rr_values(self):
@@ -250,7 +280,7 @@ class _ChunkedValue(str):
         ret = []
         for v in values:
             # only strip quotes that wrap the whole value
-            if len(v) >= 2 and v[0] == '"' and v[-1] == '"':
+            if _is_quoted(v):
                 v = v[1:-1]
             ret.append(cls(v.replace('" "', '')))
         return ret
@@ -285,4 +315,6 @@ class _ChunkedValue(str):
     def template(self, params):
         if '{' not in self:
             return self
-        return self.__class__(self.format(**params))
+        # escaped so that process only removes quotes that params add
+        value = escape_chunk_quotes(self).format(**params)
+        return self.process([value])[0]
