@@ -232,8 +232,9 @@ class TestEvaluateSecure(TestCase):
         # out: none's added
         checks, _, _ = run(parent_ds=[KSK_SHA1], keys=[], signing=True)
         self.assertIn(
-            f'Publishing {KSK_DS.to_rdata_text()} would stop validators using '
-            f'{KSK_SHA1.to_rdata_text()}, which a key rollover may still need',
+            'Adding a DS record with a stronger digest type would stop '
+            f'validators using {KSK_SHA1.to_rdata_text()}, which a key '
+            'rollover may still need',
             checks['parent-ds-digest']['detail'],
         )
         # the DS records to publish are named, computed from the served
@@ -3495,8 +3496,8 @@ class TestEvaluateInProgress(TestCase):
         self.assertIs(False, verdict['publish_ds'])
         checks, _, _ = run(parent_ds=[KSK_SHA1], keys=[])
         self.assertIn(
-            f'Publishing {KSK_DS.to_rdata_text()} would stop validators using '
-            f'{KSK_SHA1.to_rdata_text()}',
+            'Adding a DS record with a stronger digest type would stop '
+            f'validators using {KSK_SHA1.to_rdata_text()}',
             checks['parent-ds-digest']['detail'],
         )
 
@@ -4732,11 +4733,25 @@ class TestEvaluateProofCases(TestCase):
         self.assertIn(f'Remove {sha1_ds(a).to_rdata_text()}', detail)
         # without the provider's keys it's held back as it would make
         # validators ignore a's SHA-1 DS, which can't be shown unneeded
-        checks, _, _ = run(obs, parent_ds=[sha1_ds(a)], keys=[])
-        self.assertIn(
-            f'Publishing {ds_for(a).to_rdata_text()} would stop validators',
-            checks['parent-ds-digest']['detail'],
-        )
+        # the same when the incoming key is served but doesn't sign yet. No
+        # DS to publish is named, for either key: a stronger one for the
+        # incoming key would be the only one some validators use
+        waiting = self.both((a, b, z), (a,), (z,))
+        for obs_ in (obs, waiting):
+            checks, verdict, _ = run(obs_, parent_ds=[sha1_ds(a)], keys=[])
+            self.assertIn(
+                'Adding a DS record with a stronger digest type would stop '
+                f'validators using {sha1_ds(a).to_rdata_text()}',
+                checks['parent-ds-digest']['detail'],
+            )
+            details = _all_details(checks)
+            self.assertNotIn('ublish a DS', details)
+            for key in (a, b):
+                for digest_type in (2, 4):
+                    self.assertNotIn(
+                        ds_for(key, digest_type).to_rdata_text(), details
+                    )
+            self.assertIsNone(verdict['planned_ds'])
 
     def test_unproven_reasons(self):
         # why nothing's proven: the nameservers serve it unsigned, none
@@ -5312,7 +5327,7 @@ class TestEvaluateNarrowAdvice(TestCase):
             self.assertEqual([], verdict['publishable_ds'])
             self.assertEqual([], _changes_advised(listed))
             self.assertIn(
-                f'Publishing {ds_for(a).to_rdata_text()} would stop '
+                'Adding a DS record with a stronger digest type would stop '
                 f'validators using {sha1_ds(a).to_rdata_text()}, which a key '
                 'rollover may still need',
                 _all_details(checks),

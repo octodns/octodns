@@ -311,13 +311,13 @@ def _unproven(zone):
         displaced = zone.displaces(ds)
         if displaced and not _alone(zone, ds):
             return (
-                f'Publishing {ds.to_rdata_text()} would stop validators using '
+                'Adding a DS record with a stronger digest type would stop '
+                'validators using '
                 f'{_list(other.to_rdata_text() for other in displaced)}, '
                 'which a key rollover may still need, and the provider shows '
                 'no keys to rule one out. Keep the DS records at the parent '
-                'as they are: first rule out a rollover that needs them, or '
-                'publish a DS of the same or stronger digest type for the '
-                'incoming key as well, then run --verify again.'
+                'as they are, check with the provider whether a key rollover '
+                'is planned or under way, then run --verify again.'
             )
     if zone.keys and _provider_mismatch(zone):
         return (
