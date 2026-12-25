@@ -835,16 +835,16 @@ class TestEvaluateDelegation(TestCase):
         )
         self.assertEqual('undelegated', verdict['status'])
 
-        # a problem that doesn't need the delegation is still reported
+        # a DS that matches none of the provider's keys is still reported,
+        # as a warning, no nameserver was asked for the zone's keys
         checks, verdict, _ = run(
             undelegated(), parent_ds=[OTHER_DS], keys=keys(), signing=True
         )
-        self.assertEqual('problem', checks['parent-ds-keys']['status'])
+        self.assertEqual('warning', checks['parent-ds-keys']['status'])
         self.assertEqual('undelegated', verdict['status'])
         self.assertTrue(
             verdict['summary'].endswith(
-                'Next step: add the NS records at the parent. Fix the '
-                'problems below first.'
+                'Next step: add the NS records at the parent.'
             )
         )
 
@@ -1388,11 +1388,13 @@ class TestEvaluateChain(TestCase):
 
 def make_key(algorithm=13, flags=257):
     # a new key pair, needs cryptography: the private key and the DNSKEY
-    from cryptography.hazmat.primitives.asymmetric import ec, rsa
+    from cryptography.hazmat.primitives.asymmetric import ec, ed25519, rsa
 
     dnssec = _load_dnssec()
     if algorithm == 13:
         private = ec.generate_private_key(ec.SECP256R1())
+    elif algorithm == 15:
+        private = ed25519.Ed25519PrivateKey.generate()
     else:
         private = rsa.generate_private_key(public_exponent=65537, key_size=1024)
     return private, dnssec.make_dnskey(private.public_key(), algorithm, flags)
@@ -4271,6 +4273,9 @@ class TestEvaluateProperties(TestCase):
             'a_expired_k5': ((a, z, k5, z5), (a, k5), (z5,), (a,)),
             'k5': ((k5, z5), (k5,), (z5,), ()),
             'unsigned': None,
+            # nameservers that weren't checked
+            'timeout': 'no-answer',
+            'unreachable': 'unreachable',
         }
 
     def test_grid(self):
@@ -4319,8 +4324,8 @@ class TestEvaluateProperties(TestCase):
         layouts = self.layouts()
         built = {}
         for name, layout in layouts.items():
-            if layout is None:
-                built[name] = None
+            if layout is None or isinstance(layout, str):
+                built[name] = layout
             else:
                 served, dnskey_signers, soa_signers, expired = layout
                 built[name] = signed_by(
@@ -4343,6 +4348,15 @@ class TestEvaluateProperties(TestCase):
             ):
                 if built[layout] is None:
                     servers.append(unsigned(name=name, address=address))
+                elif isinstance(built[layout], str):
+                    servers.append(
+                        server(
+                            name=name,
+                            address=address,
+                            status=built[layout],
+                            error='failed',
+                        )
+                    )
                 else:
                     servers.append(
                         server(name=name, address=address, **built[layout])
@@ -4398,6 +4412,23 @@ class TestEvaluateProperties(TestCase):
                 for _, adds, removes in advised
             }
             self.assertLessEqual(len(plans), 1, (case, advised))
+            unchecked = [
+                layout
+                for layout in (first, second)
+                if isinstance(built[layout], str)
+            ]
+            # (j) with no nameserver answering, the provider's key list
+            # alone gives no problem
+            if len(unchecked) == 2:
+                self.assertEqual(
+                    [],
+                    [c['id'] for c in listed if c['status'] == 'problem'],
+                    case,
+                )
+            # (k) nothing's removed while a nameserver wasn't checked
+            if unchecked:
+                for _, _, removes in advised:
+                    self.assertFalse(removes, (case, advised))
             # (i) the verdict only points at a change the checks give
             if 'change the DS records as' in verdict['summary']:
                 self.assertTrue(plans, case)
@@ -5584,4 +5615,341 @@ class TestEvaluateNarrowAdvice(TestCase):
         )
         check = checks['parent-ds-key-state']
         self.assertEqual('warning', check['status'])
+        # nothing answered, so whether the zone validates isn't known
+        self.assertIn(
+            'None of the zone\'s nameservers answered with its keys',
+            check['detail'],
+        )
+        # with them answering, serving b, the zone doesn't validate, but
+        # the unresolved DS may be b's: still a warning
+        checks, verdict, _ = self.configured(
+            self.both((b, z), (b,), (z,)),
+            parent_ds=[ds_for(a), maybe],
+            keys=[
+                provider_key(a, 'retired'),
+                provider_key(b, 'active'),
+                provider_key(z, 'active'),
+            ],
+        )
+        check = checks['parent-ds-key-state']
+        self.assertEqual('warning', check['status'])
         self.assertIn('it may point at a key in use', check['detail'])
+
+    def test_retired_and_unresolved_ds_ruled_out(self):
+        # the provider reports retired a by its SHA-384 DS alone, active b
+        # and z have other tags, the parent has a's SHA-384 and SHA-256 DS
+        # records: the SHA-256 one can only be a's
+        a, b, z = self.a, self.b, self.z
+        provider = [
+            ds_only_key(a, 'retired'),
+            provider_key(b, 'active'),
+            provider_key(z, 'active'),
+        ]
+        parent_ds = [ds_for(a, 4), ds_for(a)]
+        # the nameservers time out: no evidence the zone fails, a warning
+        # that still says what the provider's state means
+        checks, verdict, listed = self.configured(
+            observed(
+                server(status='no-answer', error='timeout'),
+                ns2(status='no-answer', error='timeout'),
+            ),
+            parent_ds=parent_ds,
+            keys=provider,
+        )
+        self.assertEqual('unverified', verdict['status'])
+        self.assertEqual(
+            [], [c['id'] for c in listed if c['status'] == 'problem']
+        )
+        check = checks['parent-ds-key-state']
+        self.assertEqual('warning', check['status'])
+        self.assertEqual(
+            'The parent\'s DS records only point at keys the provider is '
+            'retiring or doesn\'t publish',
+            check['summary'],
+        )
+        self.assertIn(
+            'When the provider stops publishing the key the zone becomes',
+            check['detail'],
+        )
+        self.assertNotIn('may point at a key in use', check['detail'])
+        # they answer, serving b, the zone doesn't validate: no key in use
+        # can be the SHA-256 DS's, a problem
+        checks, verdict, _ = self.configured(
+            self.both((b, z), (b,), (z,)), parent_ds=parent_ds, keys=provider
+        )
+        self.assertEqual('broken', verdict['status'])
+        check = checks['parent-ds-key-state']
+        self.assertEqual('problem', check['status'])
+        self.assertNotIn('may point at a key in use', check['detail'])
+
+    def test_no_dnskey_answer_no_problem(self):
+        # the provider's key list alone isn't evidence validators fail:
+        # with no DNSKEY answer from any nameserver these are warnings
+        a, b, z = self.a, self.b, self.z
+        down = {
+            status: observed(
+                server(status=status, error='failed'),
+                ns2(status=status, error='failed'),
+            )
+            for status in ('unreachable', 'no-answer', 'lame')
+        }
+        down['delegation'] = observed(error='timed out')
+        cases = (
+            # matching none of the provider's keys
+            (
+                [OTHER_DS],
+                [provider_key(a, 'active'), provider_key(z, 'active')],
+            ),
+            # only pointing at a key it's retiring
+            (
+                [ds_for(b)],
+                [
+                    provider_key(a, 'active'),
+                    provider_key(b, 'retired'),
+                    provider_key(z, 'active'),
+                ],
+            ),
+        )
+        for name, obs in down.items():
+            for parent_ds, provider in cases:
+                checks, verdict, listed = self.configured(
+                    obs, parent_ds=parent_ds, keys=provider
+                )
+                self.assertEqual('unverified', verdict['status'], name)
+                self.assertEqual(
+                    [],
+                    [c['id'] for c in listed if c['status'] == 'problem'],
+                    name,
+                )
+                self.assertEqual([], _changes_advised(listed), name)
+            self.assertEqual(
+                'warning', checks['parent-ds-key-state']['status'], name
+            )
+            checks, _, _ = self.configured(
+                obs, parent_ds=cases[0][0], keys=cases[0][1]
+            )
+            check = checks['parent-ds-keys']
+            self.assertEqual('warning', check['status'], name)
+            self.assertIn(
+                'None of the zone\'s nameservers answered with its keys',
+                check['detail'],
+            )
+        # with one nameserver answering it's evidence, they stay problems
+        obs = observed(
+            server(**signed_by((a, z), (a,), (z,))),
+            ns2(status='no-answer', error='timeout'),
+        )
+        for (parent_ds, provider), id in zip(
+            cases, ('parent-ds-keys', 'parent-ds-key-state')
+        ):
+            checks, verdict, _ = self.configured(
+                obs, parent_ds=parent_ds, keys=provider
+            )
+            self.assertEqual('broken', verdict['status'])
+            self.assertEqual('problem', checks[id]['status'])
+
+    def test_unchecked_nameserver_holds_removal(self):
+        # ns2 wasn't checked, it may still serve a key a DS to remove
+        # matches: publishing one that validates on ns1 is still given,
+        # removing isn't
+        a, z = self.a, self.z
+        provider = [provider_key(a, 'active'), provider_key(z, 'active')]
+        signed = signed_by((a, z), (a,), (z,))
+        new = ds_for(a).to_rdata_text()
+        stale = OTHER_DS.to_rdata_text()
+        for status in ('unreachable', 'no-answer', 'lame'):
+            obs = observed(server(**signed), ns2(status=status, error='x'))
+            # only a stale DS
+            checks, verdict, listed = self.configured(
+                obs, parent_ds=[OTHER_DS], keys=provider
+            )
+            self.assertEqual({((new,), ())}, self.advised(listed), status)
+            self.assertIn(new, verdict['publishable_ds'])
+            detail = checks['chain']['detail']
+            self.assertIn(
+                f'Publish {new} (key tag {ds_for(a).key_tag}) at the parent '
+                'now.',
+                detail,
+            )
+            self.assertIn(
+                'ns2.signed.tests. wasn\'t checked, it may still serve the '
+                'key another DS is for',
+                detail,
+            )
+            self.assertIn(
+                'once every nameserver answers before removing', detail
+            )
+            # a good DS and a stale one
+            checks, verdict, listed = self.configured(
+                obs, parent_ds=[ds_for(a), OTHER_DS], keys=provider
+            )
+            self.assertEqual(set(), self.advised(listed), status)
+            self.assertEqual('secure', verdict['status'])
+            self.assertIn(
+                'on every nameserver that answered', verdict['summary']
+            )
+            for id in ('chain', 'parent-ds-keys'):
+                self.assertIn(
+                    'ns2.signed.tests. wasn\'t checked, it may still serve '
+                    'the key a DS that looks unneeded here is for',
+                    checks[id]['detail'],
+                    id,
+                )
+            # only an unusable DS, the zone's insecure as without one: the
+            # first usable DS waits as in the enable flow
+            checks, verdict, listed = self.configured(
+                obs, parent_ds=[OBSOLETE_DS], keys=provider
+            )
+            self.assertEqual(set(), self.advised(listed), status)
+            self.assertNotIn(new, verdict['publishable_ds'])
+            self.assertIn('wasn\'t checked', verdict['held_ds'][new])
+            # and the enable flow itself
+            _, verdict, _ = self.configured(obs, parent_ds=[], keys=provider)
+            self.assertIs(False, verdict['publish_ds'])
+        # a nameserver name that couldn't be resolved isn't checked either
+        obs = observed(
+            server(**signed),
+            nameserver_errors={'ns2.signed.tests.': 'NXDOMAIN'},
+        )
+        _, _, listed = self.configured(
+            obs, parent_ds=[ds_for(a), OTHER_DS], keys=provider
+        )
+        self.assertEqual(set(), self.advised(listed))
+        # an address that can't be reached beside one that answered is
+        # the same nameserver, it's checked
+        obs = observed(
+            server(**signed),
+            server(address='fd00::1', status='unreachable', error='x'),
+            ns2(**signed),
+        )
+        _, _, listed = self.configured(
+            obs, parent_ds=[ds_for(a), OTHER_DS], keys=provider
+        )
+        self.assertEqual({((), (stale,))}, self.advised(listed))
+        # both answer: unchanged
+        obs = self.both((a, z), (a,), (z,))
+        _, _, listed = self.configured(obs, parent_ds=[OTHER_DS], keys=provider)
+        self.assertEqual({((new,), (stale,))}, self.advised(listed))
+        _, _, listed = self.configured(
+            obs, parent_ds=[ds_for(a), OTHER_DS], keys=provider
+        )
+        self.assertEqual({((), (stale,))}, self.advised(listed))
+
+    def test_first_ds_algorithm_signs_soa(self):
+        # a DS is only offered when every server's SOA has a valid
+        # signature of its key's algorithm, whatever the parent has
+        a, z, k8, z8 = self.a, self.z, self.k8, self.z8
+        k15, z15 = make_key(15), make_key(15, flags=256)
+        csk13, csk8, csk15 = make_key(13), make_key(8), make_key(15)
+        # the single algorithm enable flow, KSK and ZSK or a CSK
+        for served, ksk, zsk in (
+            ((a, z), a, z),
+            ((k8, z8), k8, z8),
+            ((k15, z15), k15, z15),
+            ((csk13,), csk13, csk13),
+            ((csk8,), csk8, csk8),
+            ((csk15,), csk15, csk15),
+        ):
+            _, verdict, _ = self.configured(
+                self.both(served, (ksk,), (zsk,)),
+                parent_ds=[],
+                keys=[provider_key(key_, 'active') for key_ in served],
+            )
+            self.assertEqual(
+                [ds_for(ksk).to_rdata_text()], verdict['publishable_ds']
+            )
+            self.assertIs(True, verdict['publish_ds'])
+        # KSKs of 8 and 13 sign the keys, only 8 signs the SOA, no DS or
+        # only unusable ones: only 8's is offered
+        provider = [
+            provider_key(k8, 'active'),
+            provider_key(z8, 'active'),
+            provider_key(a, 'active'),
+            provider_key(z, 'active'),
+        ]
+        for parent_ds in ([], [OBSOLETE_DS]):
+            _, verdict, listed = self.configured(
+                self.both((k8, z8, a, z), (k8, a), (z8,)),
+                parent_ds=parent_ds,
+                keys=provider,
+            )
+            self.assertEqual(
+                [ds_for(k8).to_rdata_text()], verdict['publishable_ds']
+            )
+            self.assertIn(
+                'algorithm 13', verdict['held_ds'][ds_for(a).to_rdata_text()]
+            )
+            for _, adds, _ in _changes_advised(listed):
+                self.assertNotIn(ds_for(a).to_rdata_text(), adds)
+        # only an obsolete algorithm 3 DS, 15 and 13 sign the keys, only 15
+        # the SOA, 15's retired, 13's active: 13's is held back
+        dsa = DsValue(DsValue.from_rdata_text(f'12347 3 2 {"ab" * 32}'))
+        _, verdict, listed = self.configured(
+            self.both((k15, z15, a, z), (k15, a), (z15,)),
+            parent_ds=[dsa],
+            keys=[
+                provider_key(k15, 'retired'),
+                provider_key(z15, 'active'),
+                provider_key(a, 'active'),
+                provider_key(z, 'active'),
+            ],
+        )
+        self.assertNotIn(ds_for(a).to_rdata_text(), verdict['publishable_ds'])
+        self.assertEqual([], _changes_advised(listed))
+
+    def test_unsigned_with_unusable_ds(self):
+        # served unsigned, the parent only has DS records validators can't
+        # use: the zone's insecure, not bogus, they're to be removed
+        a, z = self.a, self.z
+        dsa = DsValue(DsValue.from_rdata_text(f'12347 3 2 {"ab" * 32}'))
+        for parent_ds in ([OBSOLETE_DS], [dsa], [OBSOLETE_DS, dsa]):
+            for kwargs in (
+                {'signing': False, 'enabled': False, 'keys': None},
+                {'enabled': None, 'keys': None},
+                {
+                    'keys': [
+                        provider_key(a, 'active'),
+                        provider_key(z, 'active'),
+                    ]
+                },
+            ):
+                checks, verdict, listed = self.configured(
+                    unsigned_observed(), parent_ds=parent_ds, **kwargs
+                )
+                self.assertNotEqual('broken', verdict['status'], kwargs)
+                self.assertEqual(
+                    [],
+                    [c['id'] for c in listed if c['status'] == 'problem'],
+                    kwargs,
+                )
+                check = checks['nameservers-signed']
+                self.assertEqual('warning', check['status'])
+                self.assertNotIn('bogus', check['detail'])
+                self.assertIn('Remove these at the parent', check['detail'])
+        # a usable one is still a problem
+        checks, verdict, _ = self.configured(
+            unsigned_observed(), parent_ds=[ds_for(a)], enabled=False
+        )
+        self.assertEqual('broken', verdict['status'])
+        self.assertEqual('problem', checks['nameservers-signed']['status'])
+        self.assertEqual('problem', checks['config']['status'])
+
+    def test_sha1_zone_with_unusable_ds(self):
+        # signed only with algorithm 5, only an unusable DS: the reason is
+        # the algorithm, and the next step is moving off it
+        k5, z5 = self.k5, self.z5
+        dsa = DsValue(DsValue.from_rdata_text(f'12347 3 2 {"ab" * 32}'))
+        for parent_ds in ([OBSOLETE_DS], [dsa]):
+            checks, _, _ = self.configured(
+                self.both((k5, z5), (k5,), (z5,)),
+                parent_ds=parent_ds,
+                keys=[provider_key(k5, 'active'), provider_key(z5, 'active')],
+            )
+            detail = checks['parent-ds-keys']['detail']
+            self.assertIn('SHA-1 signing algorithm', detail)
+            self.assertIn('RFC 9905 says not to create DS records', detail)
+            self.assertNotIn('until a key that signs', detail)
+            self.assertIn(
+                'move the zone to algorithm 13',
+                checks['signature-algorithm']['detail'],
+            )

@@ -192,7 +192,7 @@ def to_json(details):
 def _unverified(zone, verify):
     # the parent's DS records that can't be checked against the provider's
     # keys, under --verify less those the served keys link to one of them
-    linked = zone['verdict']['linked_ds'] if verify else []
+    linked = zone['verdict']['linked_ds'] if verify else {}
     return [
         ds
         for ds in zone['parent_ds_unverified'] or []
@@ -200,21 +200,15 @@ def _unverified(zone, verify):
     ]
 
 
-def _linked(zone, verify, key=None):
+def _linked(zone, verify, key):
     # the parent's DS records the served keys link to one of the provider's
-    # keys, those of a key's tag and algorithm, under --verify
-    linked = zone['verdict']['linked_ds'] if verify else []
+    # keys, under --verify, those linked to this key, by its DS records
+    linked = zone['verdict']['linked_ds'] if verify else {}
+    texts = {ds.to_rdata_text() for ds in key['ds']}
     return [
         ds
         for ds in zone['parent_ds_unverified'] or []
-        if ds.to_rdata_text() in linked
-        and (
-            key is None
-            or (
-                ds.key_tag == key['key_tag']
-                and ds.algorithm == key['algorithm']
-            )
-        )
+        if texts & set(linked.get(ds.to_rdata_text(), ()))
     ]
 
 

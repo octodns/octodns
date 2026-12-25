@@ -219,6 +219,22 @@ def _unproven(zone):
             'can\'t check, so --verify can\'t show that changing the DS '
             'records at the parent is safe. Don\'t change them based on this.'
         )
+    if zone.unchecked and zone.plan(held=False):
+        if not zone.anchor_ds:
+            return (
+                f'{_unchecked_text(zone)}, and validators can\'t use any of '
+                'the parent\'s DS records now, so publishing one they can '
+                'could make the zone [[bogus]] on '
+                + ('it' if len(zone.unchecked) == 1 else 'them')
+                + '. Don\'t change the DS records at the parent until every '
+                'nameserver answers, then run --verify again.'
+            )
+        return (
+            f'{_unchecked_text(zone)}, it may still serve the key a DS that '
+            'looks unneeded here is for, so don\'t remove any DS record at '
+            'the parent until every nameserver answers, then run --verify '
+            'again.'
+        )
     if any(
         result == 'soa'
         for results in zone.current.values()
@@ -266,6 +282,15 @@ def _unproven(zone):
             'change the DS records at the parent, contact the provider, then '
             'run --verify again.'
         )
+    if not zone.modern():
+        return (
+            'The zone\'s keys only use a SHA-1 signing algorithm, RSASHA1 or '
+            'RSASHA1-NSEC3-SHA1, and RFC 9905 says not to create DS records '
+            'for them, so there\'s no DS to publish, see the '
+            'signature-algorithm check. Keep the DS records at the parent as '
+            'they are until the zone\'s moved to algorithm 13 (or 8) at the '
+            'provider, then run --verify again.'
+        )
     algorithm = _waiting_algorithm(zone)
     if algorithm:
         return (
@@ -312,6 +337,13 @@ def _plan_advice(zone, concern=(), prefix=''):
     text = _change_text(plan, caveat=not zone.keys)
     if prefix:
         text = prefix + text[0].lower() + text[1:]
+    if zone.unchecked and zone.wanted():
+        # what's to be removed waits for every nameserver to be checked
+        return (
+            f'{text[:-1]} now. {_unchecked_text(zone)}, it may still serve '
+            'the key another DS is for, so run --verify again once every '
+            'nameserver answers before removing any.'
+        ), False
     if zone.leftover():
         text += ' Make this change, then run --verify again.'
     left = [ds for ds in concern if _ds_key(ds) not in removed]
@@ -342,9 +374,19 @@ def _action(zone):
     return zone.plan()
 
 
+def _unchecked_text(zone):
+    # the nameservers that weren't checked, see _Zone.unchecked
+    return (
+        f'{_list(zone.unchecked)} '
+        + ('wasn\'t' if len(zone.unchecked) == 1 else 'weren\'t')
+        + ' checked'
+    )
+
+
 def _removes(zone, old):
-    # whether the report's change removes these DS records
-    plan = zone.plan()
+    # whether the report's change, with every nameserver checked, removes
+    # these DS records
+    plan = zone.plan(held=False)
     return bool(plan) and {_ds_key(ds) for ds in plan[1]} >= {
         _ds_key(ds) for ds in old
     }
@@ -928,6 +970,19 @@ class _Zone(object):
                 self.signed.append(server)
             elif evidence == 'unsigned':
                 self.unsigned.append(server)
+        # some nameserver answered the DNSKEY query, without that what the
+        # provider reports alone is no evidence validators fail the zone
+        self.dnskey_answered = any(
+            'dnskey' in _answered(server) for server in servers
+        )
+        # the delegated nameservers none of whose addresses answered enough
+        # to tell how they serve the zone, or whose addresses couldn't be
+        # found: they may serve other keys, see plan
+        told = {server['name'] for server in self.signed + self.unsigned}
+        self.unchecked = sorted(
+            {server['name'] for server in servers if server['name'] not in told}
+            | set(observed['nameserver_errors'])
+        )
         # each signed server's keys, rdata text to the key, and the served
         # keys that can't be used, they're left out of what's derived from
         # the keys but stay in the RRset for checking its signatures
@@ -990,6 +1045,7 @@ class _Zone(object):
         self.current = {}
         self.assessed = []
         self._plan = False
+        self._held_plan = False
         self._matched = {}
         # the DS records that passed proposed-ds, None when they couldn't
         # be checked
@@ -1362,7 +1418,7 @@ class _Zone(object):
             return 'uncertain'
         return None
 
-    def plan(self):
+    def plan(self, held=True):
         '''
         The one change to the parent's DS RRset the report gives, as (add,
         remove), every check that gives DS change advice renders it, see
@@ -1384,10 +1440,27 @@ class _Zone(object):
         ``secure`` in more places or remove something, the one that's secure everywhere, then
         secure in the most places, then removes the most, then adds
         nothing. None when there's none.
+
+        While a delegated nameserver wasn't checked, see :attr:`unchecked`,
+        it may still serve a key a DS to remove matches, so nothing's
+        removed, and while validators can't use any of the parent's DS
+        records a first usable one could make the zone bogus on it, as in
+        the enable flow, so nothing's published either.
+
+        :param held: False for the change there'd be with every nameserver
+                     checked.
         '''
-        if self._plan is not False:
-            return self._plan
-        self._plan = None
+        if held and self.unchecked:
+            if not self.anchor_ds:
+                return None
+            if self._held_plan is False:
+                self._held_plan = self._make_plan(removals=False)
+            return self._held_plan
+        if self._plan is False:
+            self._plan = self._make_plan()
+        return self._plan
+
+    def _make_plan(self, removals=True):
         if self.blocked() or not self.parent_ds:
             return None
 
@@ -1399,7 +1472,7 @@ class _Zone(object):
             )
 
         total = len(_POLICIES) * len(self.signed)
-        wanted = self.wanted()
+        wanted = self.wanted() if removals else []
         dead = [ds for ds in wanted if not self.anchoring(ds)[0]]
         options = []
         for remove in (wanted, dead):
@@ -1428,18 +1501,18 @@ class _Zone(object):
             )
             and (option[1] or secure(option[2]) > secure(self.current))
         ]
-        if options:
-            add, remove, _ = max(
-                options,
-                key=lambda option: (
-                    secure(option[2]) == total,
-                    secure(option[2]),
-                    len(option[1]),
-                    -len(option[0]),
-                ),
-            )
-            self._plan = (add, remove)
-        return self._plan
+        if not options:
+            return None
+        add, remove, _ = max(
+            options,
+            key=lambda option: (
+                secure(option[2]) == total,
+                secure(option[2]),
+                len(option[1]),
+                -len(option[0]),
+            ),
+        )
+        return (add, remove)
 
     def modern(self):
         '''
@@ -1589,6 +1662,11 @@ def _ds_key(ds):
     return (ds.key_tag, ds.algorithm, ds.digest_type, ds.digest.lower())
 
 
+def _answered(server):
+    # the queries a server answered authoritatively
+    return server.get('answered', _QUERIES if server['status'] == 'ok' else ())
+
+
 def _evidence(server):
     '''
     Whether a server's answers show it serves the zone ``signed`` or
@@ -1596,9 +1674,7 @@ def _evidence(server):
     without signatures is enough to tell it's unsigned, even when a later
     query failed.
     '''
-    answered = server.get(
-        'answered', _QUERIES if server['status'] == 'ok' else ()
-    )
+    answered = _answered(server)
     if 'soa' in answered and not (server['soa'] and server['soa_rrsig']):
         return 'unsigned'
     if 'dnskey' in answered and not (
@@ -1836,6 +1912,13 @@ _LIST_DISAGREES = (
 )
 
 
+# Why the provider's key list alone is no evidence the zone fails.
+_NO_DNSKEY_ANSWER = (
+    'None of the zone\'s nameservers answered with its keys, see the '
+    'nameservers-answer check, so'
+)
+
+
 def _check_parent_ds_keys(zone, validates=False):
     if not zone.parent_ds:
         return []
@@ -1909,6 +1992,22 @@ def _check_parent_ds_keys(zone, validates=False):
                 + _planned(zone, unmatched),
             )
         )
+    elif none and not zone.dnskey_answered:
+        # the provider's key list alone is no evidence validators fail it
+        checks.append(
+            _check(
+                'parent-ds-keys',
+                'warning',
+                'None of the parent\'s [[dss]] match a key the provider '
+                'reports',
+                f'{_list(ds.to_rdata_text() for ds in unmatched)}. They\'re '
+                'likely for an old key or another provider\'s key. '
+                + _NO_DNSKEY_ANSWER
+                + ' whether they serve a key these match can\'t be checked, '
+                'if they don\'t the zone is [[bogus]]. '
+                + _planned(zone, unmatched),
+            )
+        )
     elif none:
         checks.append(
             _check(
@@ -1924,7 +2023,7 @@ def _check_parent_ds_keys(zone, validates=False):
             )
         )
     elif unmatched:
-        plan = zone.plan()
+        plan = zone.plan(held=False)
         gone = plan and {_ds_key(ds) for ds in plan[1]} >= {
             _ds_key(ds) for ds in unmatched
         }
@@ -2054,7 +2153,21 @@ def _check_parent_ds_key_state(zone, matched, validates=False, unverified=()):
                 )
             ),
         )
-    if unverified:
+    if not zone.dnskey_answered:
+        # the provider's state alone is no evidence validators fail it
+        return _check(
+            'parent-ds-key-state',
+            'warning',
+            'The parent\'s [[dss]] only point at keys the provider is '
+            'retiring or doesn\'t publish',
+            detail
+            + _NO_DNSKEY_ANSWER
+            + ' whether the zone still validates can\'t be checked. When the '
+            'provider stops publishing the key the zone becomes [[bogus]]. '
+            + _planned(zone, old),
+        )
+    possible = [ds for ds in unverified if zone.in_use(ds)]
+    if possible:
         # those may point at a key in use
         return _check(
             'parent-ds-key-state',
@@ -2062,7 +2175,7 @@ def _check_parent_ds_key_state(zone, matched, validates=False, unverified=()):
             'The parent has a [[ds]] for a key the provider is retiring or '
             'doesn\'t publish',
             detail
-            + f'{_list(ds.to_rdata_text() for ds in unverified)} can\'t be '
+            + f'{_list(ds.to_rdata_text() for ds in possible)} can\'t be '
             'checked against the provider\'s keys, it may point at a key in '
             'use. ' + _planned(zone, old),
         )
@@ -2300,6 +2413,18 @@ def _check_nameservers_signed(zone):
         f'{_label(s)} serves {_unsigned_reason(s)}' for s in zone.unsigned
     ]
     if not zone.signed:
+        if zone.has_ds and not zone.anchor_ds:
+            # validators disregard them, see the chain check
+            return _check(
+                'nameservers-signed',
+                'warning',
+                'None of the nameservers serve the zone signed, and the '
+                'parent has [[dss]] validators can\'t use',
+                f'{"; ".join(unsigned)}. Validators disregard '
+                f'{_list(ds.to_rdata_text() for ds in zone.parent_ds)} and '
+                'treat the zone as [[insecure]]. '
+                + _ds_advice(zone, 'Remove these at the parent.', remove=True),
+            )
         if zone.has_ds:
             return _check(
                 'nameservers-signed',
@@ -2359,7 +2484,7 @@ def _check_nameservers_signed(zone):
             'Every nameserver address serves the zone signed, with [[dnskey]] '
             f'and [[rrsig]], {len(zone.signed)} in all',
         )
-    if zone.has_ds:
+    if zone.anchor_ds:
         return _check(
             'nameservers-signed',
             'problem',
@@ -2888,18 +3013,19 @@ def _check_signatures(zone, dnssec, now):
 
 def _check_algorithm(zone, assessed, now):
     '''
-    With a DS at the parent, from how validators see the zone, see
+    With a DS at the parent validators can use, from how they see the zone, see
     :meth:`_Zone.validators`: a warning when only the DS records for SHA-1
     signing algorithms can be used, validators that treat those as
     unsupported treat the zone as insecure, and a problem when there's one
     for another algorithm but on some server only the SHA-1 ones lead to
-    valid signatures, those validators treat it as bogus. Without one, a
+    valid signatures, those validators treat it as bogus. Without one, as
+    they treat the zone the same with or without the parent's DS records, a
     warning when on some server the DNSKEY or SOA records' only usable
     signatures use a SHA-1 signing algorithm: of those that count, checked
     valid and in their validity period now; without cryptography, in their
     validity period and not checked at all. None otherwise.
     '''
-    if zone.has_ds:
+    if zone.anchor_ds:
         return _check_algorithm_ds(zone)
     found = set()
     servers = []
@@ -2937,15 +3063,12 @@ def _check_algorithm(zone, assessed, now):
         'them as unsupported, so up-to-date validators treat the zone as '
         '[[insecure]], while resolver software keeps validating them and '
         'some deployed resolvers still do. Next step: move the zone to '
-        'algorithm 13 (ECDSA P-256), or 8 (RSA/SHA-256), at the provider'
-        + ('.' if zone.has_ds else ', before publishing a DS record.'),
+        'algorithm 13 (ECDSA P-256), or 8 (RSA/SHA-256), at the provider, '
+        'before publishing a DS record.',
     )
 
 
 def _check_algorithm_ds(zone):
-    if not zone.anchor_ds:
-        # no DS validators support at all, see the chain check
-        return None
     names = _list(
         f'{name} (algorithm {algorithm})'
         for algorithm, name in _SHA1_ALGORITHMS.items()
@@ -3121,15 +3244,13 @@ def _alone(zone, ds):
 
 def _unsigned_algorithm(zone, ds):
     '''
-    In an algorithm rollover, the parent having no DS of a DS's key
-    algorithm, the signed servers whose SOA record has no valid signature
-    in its validity period of that algorithm. Its DS is only published once
-    the zone's records are signed with it too, see RFC 6781 section 4.1.4.
+    The signed servers whose SOA record has no valid signature in its
+    validity period of a DS's key algorithm, whatever the parent has. Its
+    DS is only published once the zone's records are signed with it too, see
+    RFC 6781 section 4.1.4: a validator that supports that algorithm and
+    none of the others would find the zone's keys but no signature over its
+    records it can use.
     '''
-    if not zone.anchor_ds or ds.algorithm in {
-        other.algorithm for other in zone.anchor_ds
-    }:
-        return []
     return [
         server
         for server in zone.signed
@@ -3216,8 +3337,27 @@ def _check_proposed_ds(zone):
     # the algorithms of the DS records held back only until the zone's
     # records are signed with them, None once one's held back otherwise
     waiting = set()
+    # those held back only until every nameserver's checked
+    unanswered = []
     for name, ds in candidates:
         reasons = _alone(zone, ds)
+        if (
+            not reasons
+            and zone.has_ds
+            and not zone.anchor_ds
+            and zone.unchecked
+        ):
+            # as in the enable flow, the first DS validators can use could
+            # make the zone bogus on a nameserver that wasn't checked
+            reasons = [
+                (
+                    'unchecked',
+                    'would be the first DS validators can use while '
+                    f'{_unchecked_text(zone)}, it could make the zone bogus '
+                    'there',
+                )
+            ]
+            unanswered.append(ds)
         if {result for result, _ in reasons} == {'unverified'}:
             unchecked.append(f'{name} {reasons[0][1]}')
         elif reasons:
@@ -3261,6 +3401,19 @@ def _check_proposed_ds(zone):
         if None not in waiting
         else None
     )
+    if not passed and len(unanswered) == len(failed):
+        return (
+            _check(
+                'proposed-ds',
+                'warning',
+                'The [[ds]] to publish waits for every nameserver to answer',
+                f'{"; ".join(failed)}. Keep the DS records at the parent as '
+                'they are until every nameserver answers, then run --verify '
+                'again.',
+            ),
+            publishable,
+            True,
+        )
     if not passed and algorithms:
         return (
             _check(
@@ -3705,7 +3858,7 @@ def _check_config(zone, enabled):
         return None
     value = 'not set' if enabled is None else str(enabled).lower()
     if enabled is not True and zone.has_ds:
-        if not zone.signed:
+        if not zone.signed and zone.anchor_ds:
             return _check(
                 'config',
                 'problem',
@@ -3842,8 +3995,6 @@ def _verdict_summary(zone, checks):
                 'delegated.'
             )
         summary += ' Next step: add the NS records at the parent.'
-        if any(check['status'] == 'problem' for check in checks):
-            summary += ' Fix the problems below first.'
         return 'undelegated', summary
     for check in checks:
         if check['status'] == 'problem':
@@ -3852,6 +4003,13 @@ def _verdict_summary(zone, checks):
         check = by_id.get(id)
         if check and check['status'] == 'skipped':
             return 'unverified', f'Couldn\'t be verified: {check["summary"]}.'
+    if zone.has_ds and not zone.anchor_ds and not zone.signed:
+        return (
+            'insecure',
+            'Not signed, and validators can\'t use the parent\'s [[dss]], so '
+            'they disregard them and treat the zone as [[insecure]]. Next '
+            'step: see the nameservers-signed check.',
+        )
     if zone.has_ds and zone.checkable_ds and not zone.anchor_ds:
         return (
             'insecure',
@@ -4110,11 +4268,16 @@ def evaluate(
         'publishable_ds': publishable,
         'ds_checked': ds_checked,
         'held_ds': zone.held if ds_checked else {},
-        'linked_ds': [
-            ds.to_rdata_text()
+        'linked_ds': {
+            ds.to_rdata_text(): [
+                other.to_rdata_text()
+                for key in zone.keys or []
+                if zone.links(key, ds)
+                for other in key['ds']
+            ]
             for ds in zone.parent_ds or []
             if any(zone.links(key, ds) for key in zone.keys or [])
-        ],
+        },
     }
     for check in checks:
         check['summary'] = _gloss(check['summary'], seen)
@@ -4199,7 +4362,8 @@ def verify_zone(
              checked and held back, RDATA text to why, and **linked_ds**, the
              parent's DS records, RDATA text, that match one of the
              provider's keys, directly or through the served key they
-             match. See the DNSSEC docs for every check.
+             match, each to the DS records, RDATA text, of the provider's
+             keys it matches. See the DNSSEC docs for every check.
     :rtype: tuple(list[dict], dict)
 
     :raises ValueError: When ``method`` isn't a known lookup method.

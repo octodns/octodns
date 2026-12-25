@@ -1406,10 +1406,12 @@ def _verify_servers(
     unsigned_ns2=False,
     undelegated=False,
     dnskey_rrsigs=(DNSKEY_RRSIG_KSK, DNSKEY_RRSIG_ZSK),
+    silent=False,
 ):
     # the tests. TLD delegates signed.tests. to its two nameservers, which
     # serve it signed, unless unsigned_ns2, or with undelegated answers for
-    # it itself without NS records, it's a name inside tests.
+    # it itself without NS records, it's a name inside tests., with silent
+    # neither answers
     replies = {
         (VERIFY_TLD, 'signed.tests.', 'NS'): (
             {'aa': True}
@@ -1421,7 +1423,7 @@ def _verify_servers(
             )
         )
     }
-    for address in ('10.3.0.1', '10.3.0.2'):
+    for address in () if silent else ('10.3.0.1', '10.3.0.2'):
         signed = address == '10.3.0.1' or not unsigned_ns2
         replies.update(
             zone_server_replies(
@@ -1785,16 +1787,26 @@ class TestCmdDnssecVerify(TestCase):
         # the provider only reports the KSK by its SHA-384 DS, the parent
         # has the SHA-256 one: the served key links them, it isn't listed as
         # unchecked
+        # a retired key with the same tag and algorithm whose own SHA-256
+        # DS isn't the parent's: the parent's isn't shown under it
+        retired = DsValue(
+            DsValue.from_rdata_text(f'{VERIFY_KSK.key_tag} 13 2 {"ab" * 32}')
+        )
         keys = [
             {'ds': [VERIFY_KSK.ds('signed.tests.', 4)], 'state': 'active'},
             {'dnskey': VERIFY_ZSK.to_rdata_text(), 'state': 'active'},
+            {'ds': [retired], 'state': 'retired'},
         ]
         details = self._details([VERIFY_DS], keys=keys)
         self.assertEqual(
             [VERIFY_DS], details['signed.tests.']['parent_ds_unverified']
         )
         self.assertEqual(
-            [VERIFY_DS.to_rdata_text()],
+            {
+                VERIFY_DS.to_rdata_text(): [
+                    VERIFY_KSK.ds('signed.tests.', 4).to_rdata_text()
+                ]
+            },
             details['signed.tests.']['verdict']['linked_ds'],
         )
         text = to_text(details, True, True)
@@ -1803,16 +1815,23 @@ class TestCmdDnssecVerify(TestCase):
             text,
         )
         self.assertNotIn('can\'t be checked against', text)
-        # the parent's SHA-256 DS is still shown, at the parent
-        self.assertIn(
-            f'signed.tests. IN DS {VERIFY_DS.to_rdata_text()} ; at parent\n',
-            text,
+        # the parent's SHA-256 DS is still shown, at the parent, once, under
+        # the key it links to
+        self.assertEqual(
+            1,
+            text.count(
+                f'signed.tests. IN DS {VERIFY_DS.to_rdata_text()} ; at '
+                'parent\n'
+            ),
         )
         records = to_records(details, True, True)
         self.assertNotIn('can\'t be checked against', records)
-        self.assertIn(
-            f'# at parent, not in this record: {VERIFY_DS.to_rdata_text()}\n',
-            records,
+        self.assertEqual(
+            1,
+            records.count(
+                '# at parent, not in this record: '
+                f'{VERIFY_DS.to_rdata_text()}\n'
+            ),
         )
         # without --verify it's against the provider's data alone
         text = to_text(self._details_unverified_keys(keys), True)
@@ -1982,9 +2001,18 @@ class TestCmdDnssecVerify(TestCase):
             self.assertEqual(0, code)
             self.assertIn('  Verdict: Not delegated: ', out)
 
-    def _main(self, *args, parent=(), unsigned_ns2=False, undelegated=False):
+    def _main(
+        self,
+        *args,
+        parent=(),
+        unsigned_ns2=False,
+        undelegated=False,
+        silent=False,
+    ):
         out = StringIO()
-        servers, resolve = _verify_servers(parent, unsigned_ns2, undelegated)
+        servers, resolve = _verify_servers(
+            parent, unsigned_ns2, undelegated, silent=silent
+        )
         with (
             patch(
                 'sys.argv', ['octodns-dnssec', '--config-file', CONFIG, *args]
@@ -2040,6 +2068,15 @@ class TestCmdDnssecVerify(TestCase):
         )
         self.assertEqual(0, code)
         self.assertIn('    Warning: ', out)
+
+        # nor a DS the provider's keys don't match while no nameserver
+        # answers, that's no evidence the zone fails
+        code, out = self._main(
+            '--verify', 'signed.tests.', parent=[FOREIGN], silent=True
+        )
+        self.assertEqual(0, code)
+        self.assertIn('  Verdict: Couldn\'t be verified: ', out)
+        self.assertNotIn('Problem: ', out)
 
         # without --verify the checks aren't made
         code, out = self._main('signed.tests.', parent=[VERIFY_DS])
