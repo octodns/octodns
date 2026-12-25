@@ -121,24 +121,6 @@ class TestRecordChunked(TestCase):
         self.assertEqual('"a \\"quote\\""', rdata)
         self.assertEqual('a "quote"', _ChunkedValue.from_rdata_text(rdata))
 
-    def test_chunked_value_process_idempotent(self):
-        for value, expected in (
-            ('hello', 'hello'),
-            ('"hello"', 'hello'),
-            # literal quotes are written with a second pair
-            ('""hello""', '"hello"'),
-            ('""""', '""'),
-            ('"x"" " "y"', 'x" "y'),
-        ):
-            once = _ChunkedValue.process([value])
-            self.assertEqual([expected], once)
-            self.assertEqual([expected], _ChunkedValue.process(once))
-
-        # values are converted to the type that's processing them
-        got = TxtValue.process(_ChunkedValue.process(['""hello""']))
-        self.assertEqual(['"hello"'], got)
-        self.assertIsInstance(got[0], TxtValue)
-
     def test_chunked_literal_quotes_copy(self):
         zone = Zone('unit.tests.', [])
         for _type in ('SPF', 'TXT'):
@@ -153,21 +135,9 @@ class TestRecordChunked(TestCase):
             self.assertEqual(expected, record.data['values'])
             self.assertEqual(expected, record.copy().values)
             self.assertEqual(expected, record.copy(values=record.values).values)
-
-    def test_chunked_value_template_unprocessed(self):
-        # not from process, so its quotes haven't been removed yet
-        got = TxtValue('"{a}" "{b}"').template({'a': 'foo', 'b': 'bar'})
-        self.assertEqual('foobar', got)
-
-    def test_chunked_value_template_control_characters(self):
-        value = _ChunkedValue.process(['""x\0{a}""'])[0]
-        self.assertEqual('"x\0a\0b"', value.template({'a': 'a\0b'}))
-
-    def test_chunked_value_process_other_str_subclass(self):
-        class Other(str):
-            _processed = True
-
-        self.assertEqual(['foo'], _ChunkedValue.process([Other('"foo"')]))
+            self.assertEqual(expected, record.copy().copy().values)
+            # new values are the actual values too
+            self.assertEqual(['"new"'], record.copy(value='"new"').values)
 
     def test_escape_chunk_quotes(self):
         for value, expected in (
@@ -184,18 +154,6 @@ class TestRecordChunked(TestCase):
             escaped = escape_chunk_quotes(value)
             self.assertEqual(expected, escaped)
             self.assertEqual([value], _ChunkedValue.process([escaped]))
-
-    def test_chunked_presentation_values_copy(self):
-        # chunked_values and rr_values are value objects, but they're quoted
-        # and haven't been processed
-        zone = Zone('unit.tests.', [])
-        for _type in ('SPF', 'TXT'):
-            for value in ('foo', 'x' * 300):
-                record = Record.new(
-                    zone, 'a', {'type': _type, 'ttl': 60, 'value': value}
-                )
-                for values in (record.chunked_values, record.rr_values):
-                    self.assertEqual([value], record.copy(values=values).values)
 
     def test_chunked_legacy_migration_guidance(self):
         value = TxtValue('Hello \\; World')

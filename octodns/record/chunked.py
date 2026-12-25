@@ -170,6 +170,18 @@ class _ChunkedValuesMixin(ValuesMixin):
                 ret['values'] = list(self.values)
         return ret
 
+    def copy(self, zone=None, value=None, values=None, lenient=True):
+        # Record.new processes the values again, escape them so that it doesn't
+        # remove quotes that are part of them
+        if values is None and value is not None:
+            value = escape_chunk_quotes(value)
+        else:
+            values = self.values if values is None else values
+            values = [escape_chunk_quotes(v) for v in values]
+        return super().copy(
+            zone=zone, value=value, values=values, lenient=lenient
+        )
+
     @property
     def rr_values(self):
         '''Return presentation-form values for the deprecated ``rrs`` API.'''
@@ -195,10 +207,6 @@ class _ChunkedValuesMixin(ValuesMixin):
 
 class _ChunkedValue(str):
     VALIDATORS = [chunked_value_validator]
-
-    # Set on the values process returns. The type isn't enough to tell, since
-    # chunked_values are also instances but hold quoted chunks.
-    _processed = False
 
     @classmethod
     def normalize_raw_text(cls, value):
@@ -271,15 +279,10 @@ class _ChunkedValue(str):
     def process(cls, values):
         ret = []
         for v in values:
-            # any quotes left in an already processed value are part of it
-            if not (isinstance(v, _ChunkedValue) and v._processed):
-                # only strip quotes that wrap the whole value
-                if _is_quoted(v):
-                    v = v[1:-1]
-                v = v.replace('" "', '')
-            v = cls(v)
-            v._processed = True
-            ret.append(v)
+            # only strip quotes that wrap the whole value
+            if _is_quoted(v):
+                v = v[1:-1]
+            ret.append(cls(v.replace('" "', '')))
         return ret
 
     @property
@@ -312,19 +315,6 @@ class _ChunkedValue(str):
     def template(self, params):
         if '{' not in self:
             return self
-        if not self._processed or escape_chunk_quotes(self) == self:
-            # No literal quotes to protect. Any that are here may pair up with
-            # ones from params, e.g. '"v=DKIM1\; p=" {quoted_key}'
-            return self.process([self.format(**params)])[0]
-        # The template has literal quotes, but params may add quoted chunks.
-        # Mask the literal ones so that processing only sees the latter. This
-        # assumes the mask, a private use character, isn't in the value.
-        mask = '\ue000'
-        value = self.replace('"', mask).format(**params)
-        wrapping = ''
-        while len(value) >= 2 and value[0] == value[-1] == mask:
-            value = value[1:-1]
-            wrapping += '"'
-        value = self.process([value])[0].replace(mask, '"')
-        value = f'{wrapping}{value}{wrapping}'
-        return self.process([escape_chunk_quotes(value)])[0]
+        # escaped so that process only removes quotes that params add
+        value = escape_chunk_quotes(self).format(**params)
+        return self.process([value])[0]

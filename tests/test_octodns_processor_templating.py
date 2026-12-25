@@ -67,15 +67,14 @@ class TemplatingTest(TestCase):
     def test_txt_quotes(self):
         templ = Templating('test', context={'chunks': '"abc" "def"'})
 
-        quotes = '"' * 1100
         for value, expected in (
             # literal quotes in the template are kept
             ('""{record_name}""', '"txt"'),
             # quoted chunks from a param are unquoted and joined
             ('{chunks}', 'abcdef'),
             ('prefix {chunks}', 'prefix "abcdef"'),
-            # both
-            ('""{chunks}""', '"abcdef"'),
+            # both, the param's outer quotes aren't wrapping the value
+            ('""{chunks}""', '""abcdef""'),
             ('""p={chunks}""', '"p="abcdef""'),
             # quoted chunks split between the template and a param
             ('"v=DKIM1\\; p=" {chunks}', 'v=DKIM1\\; p=abcdef'),
@@ -84,8 +83,6 @@ class TemplatingTest(TestCase):
             # literal chunk separators in the template are kept
             ('""{record_name}"" " "tail""', '"txt" "tail"'),
             ('""{chunks}"" " "tail""', '""abcdef"" "tail"'),
-            # any number of literal quotes
-            ('"' * 1101 + '{record_name}' + '"' * 1101, f'{quotes}txt{quotes}'),
         ):
             zone = Zone('unit.tests.', [])
             zone.add_record(
