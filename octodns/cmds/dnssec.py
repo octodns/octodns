@@ -16,6 +16,7 @@ from octodns.dnssec import key_ds_blocker
 from octodns.idna import idna_decode
 from octodns.manager import Manager
 from octodns.provider.base import BaseProvider
+from octodns.record.ds import DsValue
 from octodns.yaml import safe_dump
 
 # the order octodns.yaml loads and dumps a zone file's records in
@@ -429,6 +430,60 @@ def _zone_records(zone_name, zone, check_parent, verify=False):
                     emitted.append(ds)
                     publish.append((key, ds))
 
+    # under --verify with DS records at the parent the record is its
+    # complete DS RRset: what's there, after the next step of the change
+    # --verify gives, else as it is
+    planned = None
+    pending = []
+    if verify and zone['parent_ds']:
+        verdict = zone['verdict']
+        parent_texts = [ds.to_rdata_text() for ds in zone['parent_ds']]
+        texts = verdict['planned_ds']
+        if texts is None:
+            texts = parent_texts
+            notes.append(
+                'Under --verify this record is the parent\'s complete DS '
+                'RRset as it is, --verify gives no change to make now.'
+            )
+        else:
+            notes.append(
+                'Under --verify this record is the parent\'s complete DS '
+                'RRset after the next step of the change the checks give.'
+            )
+        planned = [DsValue(DsValue.from_rdata_text(t)) for t in texts]
+        # those in the record aren't held back
+        held = [h for h in held if not any(f': {t} ' in h for t in texts)]
+        kept = []
+        for key, ds in publish:
+            if ds.to_rdata_text() in texts:
+                kept.append((key, ds))
+            else:
+                held.append(
+                    f'# not included: {ds.to_rdata_text()} --verify gives no '
+                    'change that adds it now, see the checks above'
+                )
+        tags = {key['key_tag'] for key, _ in kept}
+        sources = {
+            target_id: [tag for tag in found if tag in tags]
+            for target_id, found in sources.items()
+            if set(found) & tags
+        }
+        publish = kept
+        emitted = [ds for _, ds in publish]
+        for ds in zone['parent_ds']:
+            text = ds.to_rdata_text()
+            if text not in texts:
+                pending.append(
+                    f'# left out, --verify\'s plan removes it: {text}'
+                )
+            elif ds not in emitted:
+                pending.append(f'# kept, the parent has it: {text}')
+        for text in verdict['planned_removals']:
+            pending.append(
+                '# remove once the new DS is visible at the parent, then run '
+                f'--verify again: {text}'
+            )
+
     if publish:
         froms = []
         for target_id, tags in sources.items():
@@ -451,11 +506,14 @@ def _zone_records(zone_name, zone, check_parent, verify=False):
                 'the only ones in the zone\'s delegation.'
             )
         )
+    elif planned:
+        notes.insert(0, 'No new DS record to publish.')
     else:
         notes.insert(0, 'Nothing to publish.')
     for note in notes:
         lines.extend(_comment(note))
     lines.extend(held)
+    lines.extend(pending)
 
     if check_parent:
         lines.extend(_comment(_parent_lookup(zone)))
@@ -470,7 +528,11 @@ def _zone_records(zone_name, zone, check_parent, verify=False):
             for target in zone['targets'].values():
                 for key in target['keys']:
                     for ds in key['parent_ds'] + _linked(zone, verify, key):
-                        if ds not in emitted and ds not in others:
+                        if (
+                            ds not in emitted
+                            and ds not in (planned or [])
+                            and ds not in others
+                        ):
                             others.append(ds)
             for ds in others:
                 lines.append(
@@ -488,8 +550,8 @@ def _zone_records(zone_name, zone, check_parent, verify=False):
                     for ds in ds_list:
                         lines.append(f'#   {ds.to_rdata_text()}')
 
-    if publish:
-        values = sorted(emitted)
+    values = sorted(emitted if planned is None else planned)
+    if values:
         record = {'type': 'DS'}
         if len(values) == 1:
             record['value'] = dict(values[0])
@@ -521,7 +583,10 @@ def to_records(details, check_parent, verify=False):
     ``check_parent`` the parent lookup's findings are added as comments, the
     record is the same either way. With ``verify`` the zone's verdict and
     the summaries of its problems and warnings come first, see
-    :func:`to_text`. Zones are separated by a blank line.
+    :func:`to_text`, and with DS records at the parent the record is its
+    complete DS RRset: the verdict's ``planned_ds``, else exactly the
+    parent's DS records, never leaving one out the change doesn't remove.
+    Zones are separated by a blank line.
     '''
     groups = {}
     for zone_name, zone in details.items():

@@ -1585,22 +1585,27 @@ class TestCmdDnssecVerify(TestCase):
 
     @needs_cryptography
     def test_to_records_unsigned_server(self):
-        # a nameserver serves the zone unsigned, no DS can vouch for it, so
-        # even with one at the parent, where publish_ds is None, none is
-        # emitted
+        # a nameserver serves the zone unsigned, no DS can vouch for it, and
+        # no change is given: the record is the parent's DS RRset as it is
         details = self._details([VERIFY_DS], unsigned_ns2=True)
         verdict = details['signed.tests.']['verdict']
         self.assertIsNone(verdict['publish_ds'])
         self.assertEqual([], verdict['publishable_ds'])
         self.assertIs(True, verdict['ds_checked'])
+        self.assertIsNone(verdict['planned_ds'])
         records = to_records(details, True, True)
         self.assertIn(
-            f'# not included: {VERIFY_DS.to_rdata_text()} --verify found it '
-            'can\'t vouch for the unsigned zone ns2.signed.tests. (10.3.0.2) '
-            'serve\n',
-            records,
+            'can\'t vouch for the unsigned zone ns2.signed.tests.',
+            verdict['held_ds'][VERIFY_DS.to_rdata_text()],
         )
-        self.assertEqual({}, safe_load(records) or {})
+        self.assertNotIn(
+            f'# not included: {VERIFY_DS.to_rdata_text()}', records
+        )
+        self.assertIn(
+            f'# kept, the parent has it: {VERIFY_DS.to_rdata_text()}\n', records
+        )
+        self.assertIn('complete DS', records)
+        self.assertEqual(dict(VERIFY_DS), safe_load(records)['signed']['value'])
 
     @needs_cryptography
     def test_to_records_not_ready(self):
@@ -1654,9 +1659,11 @@ class TestCmdDnssecVerify(TestCase):
         keys,
         parent_ds,
         unsupported=(),
+        obs=None,
     ):
         # the records output for a zone signed as given, see
-        # test_octodns_dnssec_verify, the target reporting keys
+        # test_octodns_dnssec_verify, the target reporting keys, the parent
+        # having parent_ds, obs the nameservers' answers otherwise
         from test_octodns_dnssec_verify import (
             ZONE,
             ns2,
@@ -1667,7 +1674,9 @@ class TestCmdDnssecVerify(TestCase):
 
         from octodns import dnssec_verify
 
-        kwargs = signed_by(served, dnskey_signers, soa_signers)
+        if obs is None:
+            kwargs = signed_by(served, dnskey_signers, soa_signers)
+            obs = observed(server(**kwargs), ns2(**kwargs))
         real = dnssec_verify._validate
 
         def validate(dnssec, rrset_, rrsig, keys_, now):
@@ -1678,7 +1687,7 @@ class TestCmdDnssecVerify(TestCase):
         with patch('octodns.dnssec_verify._validate', validate):
             checks, verdict = dnssec_verify.evaluate(
                 ZONE,
-                observed(server(**kwargs), ns2(**kwargs)),
+                obs,
                 parent_ds=parent_ds,
                 keys=keys,
                 signing=True,
@@ -1693,9 +1702,126 @@ class TestCmdDnssecVerify(TestCase):
             {**key, 'parent_ds': [ds for ds in key['ds'] if ds in parent_ds]}
             for key in keys
         ]
+        reported = [ds for key in keys for ds in key['ds']]
+        zone['parent_ds'] = list(parent_ds)
+        zone['parent_ds_unmatched'] = [
+            ds for ds in parent_ds if ds not in reported
+        ]
+        zone['parent_ds_unverified'] = []
         zone['verdict'] = verdict
         zone['checks'] = checks
         return verdict, to_records(details, True, True)
+
+    @needs_cryptography
+    def test_to_records_planned(self):
+        # under --verify with DS records at the parent the record is the
+        # parent's complete DS RRset after the next step: what's there, plus
+        # the plan's addition, less its removals
+        from test_octodns_dnssec_verify import (
+            OTHER_DS,
+            ds_for,
+            make_key,
+            ns2,
+            observed,
+            provider_key,
+            server,
+            signed_by,
+        )
+
+        def values(records):
+            record = (safe_load(records) or {}).get('signed')
+            if record is None:
+                return set()
+            found = record.get('values') or [record['value']]
+            return {DsValue(v).to_rdata_text() for v in found}
+
+        k8, z8 = make_key(8), make_key(8, flags=256)
+        a, b, z = make_key(), make_key(), make_key(flags=256)
+        # algorithm 8's DS at the parent, ns1 signs the keys with 8 and 13
+        # and the SOA with 13 only, ns2 times out: the alg 8 DS stays, as
+        # it is, nothing new
+        keys = [
+            provider_key(k8, 'active'),
+            provider_key(z8, 'active'),
+            provider_key(a, 'active'),
+            provider_key(z, 'active'),
+        ]
+        signed = signed_by((k8, z8, a, z), (k8, a), (z,))
+        verdict, records = self._rollover_records(
+            None,
+            None,
+            None,
+            keys,
+            [ds_for(k8)],
+            obs=observed(
+                server(**signed), ns2(status='no-answer', error='timeout')
+            ),
+        )
+        self.assertIsNone(verdict['planned_ds'])
+        self.assertEqual({ds_for(k8).to_rdata_text()}, values(records))
+        self.assertIn(f'# not included: {ds_for(a).to_rdata_text()} ', records)
+        # a rollover, a's retired and gone, b's served: the next step's set,
+        # a and b, a to be removed once b's visible
+        keys = [
+            provider_key(a, 'retired'),
+            provider_key(b, 'active'),
+            provider_key(z, 'active'),
+        ]
+        verdict, records = self._rollover_records(
+            (b, z), (b,), (z,), keys, [ds_for(a)]
+        )
+        self.assertEqual(
+            {ds_for(a).to_rdata_text(), ds_for(b).to_rdata_text()},
+            values(records),
+        )
+        self.assertIn(
+            f'# remove once the new DS is visible at the parent, then run '
+            f'--verify again: {ds_for(a).to_rdata_text()}\n',
+            records,
+        )
+        # removing a stale DS: the record leaves it out
+        keys = [provider_key(a, 'active'), provider_key(z, 'active')]
+        verdict, records = self._rollover_records(
+            (a, z), (a,), (z,), keys, [ds_for(a), OTHER_DS]
+        )
+        self.assertEqual({ds_for(a).to_rdata_text()}, values(records))
+        self.assertIn(
+            f'# left out, --verify\'s plan removes it: '
+            f'{OTHER_DS.to_rdata_text()}\n',
+            records,
+        )
+        # no plan: exactly the parent's, a DS the provider doesn't report
+        # kept, with a comment
+        verdict, records = self._rollover_records(
+            (a, z), (a,), (z,), keys, [ds_for(a)]
+        )
+        self.assertIsNone(verdict['planned_ds'])
+        self.assertEqual({ds_for(a).to_rdata_text()}, values(records))
+        # ns2 wasn't checked: the stale DS no key of the provider's matches
+        # stays too
+        signed = signed_by((a, z), (a,), (z,))
+        verdict, records = self._rollover_records(
+            None,
+            None,
+            None,
+            keys,
+            [ds_for(a), OTHER_DS],
+            obs=observed(
+                server(**signed), ns2(status='no-answer', error='timeout')
+            ),
+        )
+        self.assertIsNone(verdict['planned_ds'])
+        self.assertEqual(
+            {ds_for(a).to_rdata_text(), OTHER_DS.to_rdata_text()},
+            values(records),
+        )
+        self.assertIn(
+            f'# kept, the parent has it: {OTHER_DS.to_rdata_text()}\n', records
+        )
+        # the enable flow: the DS to publish
+        verdict, records = self._rollover_records((a, z), (a,), (z,), keys, [])
+        self.assertIs(True, verdict['publish_ds'])
+        self.assertEqual({ds_for(a).to_rdata_text()}, values(records))
 
     @needs_cryptography
     def test_to_records_algorithm_rollover(self):
@@ -1826,13 +1952,10 @@ class TestCmdDnssecVerify(TestCase):
         )
         records = to_records(details, True, True)
         self.assertNotIn('can\'t be checked against', records)
-        self.assertEqual(
-            1,
-            records.count(
-                '# at parent, not in this record: '
-                f'{VERIFY_DS.to_rdata_text()}\n'
-            ),
-        )
+        # the record is the parent's DS RRset, the provider's SHA-384 DS
+        # isn't added
+        self.assertNotIn('# at parent, not in this record', records)
+        self.assertEqual(dict(VERIFY_DS), safe_load(records)['signed']['value'])
         # without --verify it's against the provider's data alone
         text = to_text(self._details_unverified_keys(keys), True)
         self.assertIn(
@@ -2061,6 +2184,17 @@ class TestCmdDnssecVerify(TestCase):
             )
             self.assertEqual(1, code)
             self.assertIn('Broken: ', out)
+
+        # an ordinary secure zone's record is the parent's DS RRset
+        code, out = self._main(
+            '--verify',
+            '--output-format',
+            'records',
+            'signed.tests.',
+            parent=[VERIFY_DS],
+        )
+        self.assertEqual(0, code)
+        self.assertEqual(dict(VERIFY_DS), safe_load(out)['signed']['value'])
 
         # a warning doesn't
         code, out = self._main(
