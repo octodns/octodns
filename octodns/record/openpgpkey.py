@@ -23,6 +23,25 @@ class OpenpgpkeyValueValidator(ValueValidator):
         return []
 
 
+class OpenpgpkeyValueNotEmptyValidator(ValueValidator):
+    '''
+    Checks that no OPENPGPKEY value is empty. RFC 7929 section 2.1 requires
+    each value to be a transferable public key, which can't be zero-length.
+
+    Records with no values, or only empty ones, are left to
+    ``OpenpgpkeyValueValidator`` so that they aren't reported twice.
+    '''
+
+    def validate(self, value_cls, data, _type):
+        if not any(data):
+            return []
+        return [
+            ValidationReason('empty value', validator_id=self.id)
+            for value in data
+            if not value
+        ]
+
+
 class OpenpgpkeyValue(str):
     '''
     OPENPGPKEY value - base64-encoded OpenPGP public key
@@ -33,7 +52,10 @@ class OpenpgpkeyValue(str):
     VALIDATORS = [
         OpenpgpkeyValueValidator(
             'openpgpkey-value-rfc', sets={'legacy', 'strict'}
-        )
+        ),
+        OpenpgpkeyValueNotEmptyValidator(
+            'openpgpkey-value-not-empty', sets={'strict'}
+        ),
     ]
 
     @classmethod
