@@ -166,7 +166,7 @@ class TestClampProcessor(TestCase):
 
         zone = Zone('unit.tests.', [])
         datas = {
-            # values that don't survive a round trip through Record.copy
+            # empty and quote-wrapped values, which Record.copy has to preserve
             'empty': {'type': 'TXT', 'ttl': 60, 'value': ''},
             'some-empty': {'type': 'TXT', 'ttl': 60, 'values': ['', 'foo']},
             'quoted': {'type': 'TXT', 'ttl': 60, 'value': '""foo""'},
