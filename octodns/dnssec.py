@@ -643,9 +643,9 @@ def ds_matches_key(zone_name, key, ds):
     :type ds: octodns.record.ds.DsValue
 
     :return: True if it does, False if it doesn't, None when that can't be
-             told: the DS's digest type can't be computed, or the key is
-             only known by its DS records, none of the DS's digest type,
-             and the DS has the key's tag and algorithm.
+             told: the DS has the key's tag and algorithm, and its digest
+             type can't be computed or the key is only known by its DS
+             records, none of the DS's digest type.
     :rtype: bool or None
     '''
     if key['dnskey'] is not None:

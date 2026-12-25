@@ -1803,8 +1803,16 @@ class TestCmdDnssecVerify(TestCase):
             text,
         )
         self.assertNotIn('can\'t be checked against', text)
-        self.assertNotIn(
-            'can\'t be checked against', to_records(details, True, True)
+        # the parent's SHA-256 DS is still shown, at the parent
+        self.assertIn(
+            f'signed.tests. IN DS {VERIFY_DS.to_rdata_text()} ; at parent\n',
+            text,
+        )
+        records = to_records(details, True, True)
+        self.assertNotIn('can\'t be checked against', records)
+        self.assertIn(
+            f'# at parent, not in this record: {VERIFY_DS.to_rdata_text()}\n',
+            records,
         )
         # without --verify it's against the provider's data alone
         text = to_text(self._details_unverified_keys(keys), True)

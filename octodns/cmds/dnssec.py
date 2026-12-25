@@ -200,6 +200,24 @@ def _unverified(zone, verify):
     ]
 
 
+def _linked(zone, verify, key=None):
+    # the parent's DS records the served keys link to one of the provider's
+    # keys, those of a key's tag and algorithm, under --verify
+    linked = zone['verdict']['linked_ds'] if verify else []
+    return [
+        ds
+        for ds in zone['parent_ds_unverified'] or []
+        if ds.to_rdata_text() in linked
+        and (
+            key is None
+            or (
+                ds.key_tag == key['key_tag']
+                and ds.algorithm == key['algorithm']
+            )
+        )
+    ]
+
+
 def _unverified_title(verify):
     if verify:
         return 'Parent DS records that can\'t be checked against these keys:'
@@ -290,7 +308,7 @@ def to_text(details, check_parent, verify=False):
                     lines.append(line)
                 # the parent's DS records for the key that aren't shown
                 # above, other digest types or a key without computed DS
-                for ds in key['parent_ds'] or []:
+                for ds in (key['parent_ds'] or []) + _linked(zone, verify, key):
                     if ds not in key['ds']:
                         lines.append(
                             f'      {zone_name} IN DS {ds.to_rdata_text()} '
@@ -457,7 +475,7 @@ def _zone_records(zone_name, zone, check_parent, verify=False):
             others = []
             for target in zone['targets'].values():
                 for key in target['keys']:
-                    for ds in key['parent_ds']:
+                    for ds in key['parent_ds'] + _linked(zone, verify, key):
                         if ds not in emitted and ds not in others:
                             others.append(ds)
             for ds in others:

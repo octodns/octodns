@@ -510,7 +510,9 @@ a DS line explains it:
 
 ``at parent``
   A DS that the parent publishes for this key, but that octoDNS didn't
-  compute, for example one with a different digest type.
+  compute, for example one with a different digest type. Under ``--verify``
+  also one that only matches the key through the served DNSKEY, when the
+  provider only reports the key by DS records of other digest types.
 
 ``don't publish, the target isn't signing``, ``don't publish, the target's signing state is unknown``, ``don't publish, a DNSSEC operation is in progress``, ``don't publish, DS withdrawal requested``, ``don't publish, the key is retired``, ``don't publish, the key isn't in the zone's DNSKEY set``, ``don't publish, RSASHA1 (algorithm 5) must not be used for a DS``, ``don't publish, RSASHA1-NSEC3-SHA1 (algorithm 7) must not be used for a DS``, ``don't publish, SHA-1 must not be used for a DS``, ``don't publish, digest type 3 isn't suitable for a DS``
   Don't publish this DS at the parent now. Only the first reason that applies
@@ -711,6 +713,7 @@ names its target.
 With ``--check-parent``, comments add what the parent lookup found: which of
 the record's DS records are ``published at parent`` or ``not published at
 parent``, the parent's DS records for a reported key that aren't in the record,
+under ``--verify`` with those it matches to one through the served DNSKEY,
 and the parent's DS records that match none of the keys or can't be checked
 against them. The record is the same either way:
 
@@ -1213,8 +1216,10 @@ The checks, by their ``id`` in the JSON output:
 ``parent-ds-keys``
   The parent's DS records against the provider's keys. ``problem`` when none
   match, a ``warning`` instead when they're all for key algorithms
-  validators don't support, they disregard them and the zone is insecure,
-  see ``chain``, ``warning`` when some don't, or can't be checked, for example a DS
+  validators don't support or of a digest type they can't use, it says
+  which, they disregard them and the zone is insecure, see ``chain``.
+  ``warning`` when some don't, or can't be checked, a DS that can't be
+  checked never counts as one that matches none, for example a DS
   of a digest type the provider only reports other DS records for. These
   compare against the provider's API, so when the served zone validates,
   ``chain`` and the signature checks pass, a mismatch is a ``warning``: the
@@ -1232,8 +1237,9 @@ The checks, by their ``id`` in the JSON output:
   ``warning`` for a DS for a retired or unpublished key while another points
   at a key in use, ``problem`` when they all point at such keys, a
   ``warning`` instead when the served zone validates, as for
-  ``parent-ds-keys``. Only made when a DS matches one of the provider's
-  keys. When the zone validates and no change is given it says why, see
+  ``parent-ds-keys``, or when another DS can't be checked against the
+  provider's keys and may point at one in use. Only made when a DS matches
+  one of the provider's keys. When the zone validates and no change is given it says why, see
   :ref:`Advice on DS records <advice-on-ds-records>`, or that the key the
   provider has in use doesn't sign the zone's keys yet.
 

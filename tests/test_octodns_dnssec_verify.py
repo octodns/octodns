@@ -61,6 +61,8 @@ KSK_SHA1 = DsValue(
 )
 ZSK_DS = ZSK.ds(ZONE)
 OTHER_DS = DsValue(DsValue.from_rdata_text(f'12345 13 2 {"ab" * 32}'))
+# a stale DS for another key tag of a digest type that can't be checked
+OBSOLETE_DS = DsValue(DsValue.from_rdata_text(f'12346 13 3 {"cd" * 32}'))
 GOST_DS = DsValue(DsValue.from_rdata_text(f'64661 13 3 {"cd" * 32}'))
 
 # within the signatures' validity period
@@ -4289,6 +4291,8 @@ class TestEvaluateProperties(TestCase):
             'k5': [ds_for(k5)],
             'a+k5': [ds_for(a), ds_for(k5)],
             'k5sha1': [sha1_ds(k5)],
+            'a+gost': [ds_for(a), OBSOLETE_DS],
+            'gost': [OBSOLETE_DS],
             'asha1+b': [sha1_ds(a), ds_for(b)],
         }
         providers = {
@@ -5244,6 +5248,18 @@ class TestEvaluateNarrowAdvice(TestCase):
             'aren\'t signed with algorithm 13 yet',
             checks['proposed-ds']['detail'],
         )
+        # with an obsolete DS of a digest type validators can't use too: it
+        # doesn't count as an algorithm 13 DS at the parent, 13's still
+        # waits, 8's stays, only the obsolete one goes
+        checks, verdict, listed = self.configured(
+            self.both((k8, z8, a, z), (k8, a), (z8,)),
+            parent_ds=[ds_for(k8), OBSOLETE_DS],
+            keys=provider,
+        )
+        self.assertEqual(
+            {((), (OBSOLETE_DS.to_rdata_text(),))}, self.advised(listed)
+        )
+        self.assertNotIn(ds_for(a).to_rdata_text(), verdict['publishable_ds'])
 
     def test_provider_ds_uncheckable_digest(self):
         # the provider only reports b by a DS of a digest type that can't
@@ -5465,3 +5481,107 @@ class TestEvaluateNarrowAdvice(TestCase):
             'can\'t be checked against the provider\'s keys',
             checks['parent-ds-keys']['summary'],
         )
+
+    def test_only_unusable_ds(self):
+        # only an obsolete DS validators can't use, the zone's insecure to
+        # them as with no DS: publishing the signing key's DS is the enable
+        # flow's step, then the obsolete one goes
+        a, z = self.a, self.z
+        checks, verdict, listed = self.configured(
+            self.both((a, z), (a,), (z,)),
+            parent_ds=[OBSOLETE_DS],
+            keys=[provider_key(a, 'active'), provider_key(z, 'active')],
+        )
+        # no DS can be checked, so it's not fully verified
+        self.assertEqual('unverified', verdict['status'])
+        self.assertIn(ds_for(a).to_rdata_text(), verdict['publishable_ds'])
+        self.assertEqual(
+            {((ds_for(a).to_rdata_text(),), (OBSOLETE_DS.to_rdata_text(),))},
+            self.advised(listed),
+        )
+        detail = checks['parent-ds-keys']['detail']
+        self.assertIn(
+            f'{OBSOLETE_DS.to_rdata_text()} uses a digest type validators, '
+            'and this check, can\'t use',
+            detail,
+        )
+        self.assertNotIn('key algorithms validators don\'t support', detail)
+        # with one for a key algorithm validators don't support, both said
+        dsa = DsValue(DsValue.from_rdata_text(f'12347 3 2 {"ab" * 32}'))
+        checks, verdict, _ = self.configured(
+            self.both((a, z), (a,), (z,)),
+            parent_ds=[OBSOLETE_DS, dsa],
+            keys=[provider_key(a, 'active'), provider_key(z, 'active')],
+        )
+        detail = checks['parent-ds-keys']['detail']
+        self.assertIn('uses a digest type validators', detail)
+        self.assertIn(
+            f'{dsa.to_rdata_text()} is for key algorithms validators don\'t '
+            'support',
+            detail,
+        )
+        # and the verdict
+        self.assertIn(
+            'are all for key algorithms validators don\'t support or of a '
+            'digest type they can\'t use',
+            verdict['summary'],
+        )
+
+    def test_unresolved_ds_with_a_mismatch(self):
+        # the provider reports a only by its SHA-384 DS, the parent has its
+        # SHA-256 one and an obsolete one: with the nameservers timing out
+        # a's can't be linked, that's no claim nothing matches, no problem
+        a, z = self.a, self.z
+        provider = [ds_only_key(a), provider_key(z, 'active')]
+        parent_ds = [ds_for(a), OBSOLETE_DS]
+        checks, verdict, listed = self.configured(
+            observed(
+                server(status='no-answer', error='timeout'),
+                ns2(status='no-answer', error='timeout'),
+            ),
+            parent_ds=parent_ds,
+            keys=provider,
+        )
+        self.assertNotEqual('broken', verdict['status'])
+        # nothing that makes the command exit with status 1
+        self.assertEqual(
+            [], [c['id'] for c in listed if c['status'] == 'problem']
+        )
+        check = checks['parent-ds-keys']
+        self.assertEqual('warning', check['status'])
+        self.assertIn(
+            f'{ds_for(a).to_rdata_text()} can\'t be checked against the '
+            'provider\'s keys',
+            check['detail'],
+        )
+        # with them answering it's secure, the obsolete DS goes
+        checks, verdict, listed = self.configured(
+            self.both((a, z), (a,), (z,)), parent_ds=parent_ds, keys=provider
+        )
+        self.assertEqual('secure', verdict['status'])
+        self.assertEqual(
+            {((), (OBSOLETE_DS.to_rdata_text(),))}, self.advised(listed)
+        )
+
+    def test_retired_and_unresolved_ds(self):
+        # a's retired, b's active, the parent has a's DS and one with b's
+        # tag and algorithm of a digest type that can't be checked, the
+        # nameservers time out: it may be b's, no problem from key state
+        a, b, z = self.a, self.b, self.z
+        tag = ds_for(b).key_tag
+        maybe = DsValue(DsValue.from_rdata_text(f'{tag} 13 3 {"cd" * 32}'))
+        checks, _, listed = self.configured(
+            observed(
+                server(status='no-answer', error='timeout'),
+                ns2(status='no-answer', error='timeout'),
+            ),
+            parent_ds=[ds_for(a), maybe],
+            keys=[
+                provider_key(a, 'retired'),
+                provider_key(b, 'active'),
+                provider_key(z, 'active'),
+            ],
+        )
+        check = checks['parent-ds-key-state']
+        self.assertEqual('warning', check['status'])
+        self.assertIn('it may point at a key in use', check['detail'])

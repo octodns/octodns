@@ -1859,7 +1859,9 @@ def _check_parent_ds_keys(zone, validates=False):
         else:
             unmatched.append(ds)
     checks = []
-    if unmatched and not matched and validates:
+    # every DS is known to match none of the provider's keys
+    none = unmatched and not matched and not unverified
+    if none and validates:
         checks.append(
             _check(
                 'parent-ds-keys',
@@ -1875,21 +1877,39 @@ def _check_parent_ds_keys(zone, validates=False):
                 ),
             )
         )
-    elif unmatched and not matched and not zone.anchor_ds:
+    elif none and not zone.anchor_ds:
         # validators disregard them, see the chain check
+        algorithms = [
+            ds
+            for ds in unmatched
+            if ds.algorithm not in _SUPPORTED_KEY_ALGORITHMS
+        ]
+        digests = [ds for ds in unmatched if ds not in algorithms]
+        why = []
+        if algorithms:
+            why.append(
+                f'{_list(ds.to_rdata_text() for ds in algorithms)} '
+                + ('is' if len(algorithms) == 1 else 'are')
+                + ' for key algorithms validators don\'t support'
+            )
+        if digests:
+            why.append(
+                f'{_list(ds.to_rdata_text() for ds in digests)} '
+                + ('uses' if len(digests) == 1 else 'use')
+                + ' a digest type validators, and this check, can\'t use'
+            )
         checks.append(
             _check(
                 'parent-ds-keys',
                 'warning',
                 'None of the parent\'s [[dss]] match a key the provider '
                 'reports',
-                f'{_list(ds.to_rdata_text() for ds in unmatched)}. They\'re '
-                'for key algorithms validators don\'t support, so validators '
-                'disregard them and treat the zone as [[insecure]], see the '
-                'chain check. ' + _planned(zone, unmatched),
+                f'{"; ".join(why)}. So validators disregard them and treat '
+                'the zone as [[insecure]], see the chain check. '
+                + _planned(zone, unmatched),
             )
         )
-    elif unmatched and not matched:
+    elif none:
         checks.append(
             _check(
                 'parent-ds-keys',
@@ -1925,6 +1945,13 @@ def _check_parent_ds_keys(zone, validates=False):
                     'configured signing target isn\'t the provider the zone is '
                     'delegated to. '
                 )
+                + (
+                    f'{_list(ds.to_rdata_text() for ds in unverified)} can\'t '
+                    'be checked against the provider\'s keys, see the '
+                    'parent-ds-digest check. '
+                    if unverified
+                    else ''
+                )
                 + _planned(zone, unmatched),
             )
         )
@@ -1951,11 +1978,13 @@ def _check_parent_ds_keys(zone, validates=False):
             )
         )
     if matched:
-        checks.append(_check_parent_ds_key_state(zone, matched, validates))
+        checks.append(
+            _check_parent_ds_key_state(zone, matched, validates, unverified)
+        )
     return checks
 
 
-def _check_parent_ds_key_state(zone, matched, validates=False):
+def _check_parent_ds_key_state(zone, matched, validates=False, unverified=()):
     retired = []
     unpublished = []
     good = False
@@ -2024,6 +2053,18 @@ def _check_parent_ds_key_state(zone, matched, validates=False):
                     )
                 )
             ),
+        )
+    if unverified:
+        # those may point at a key in use
+        return _check(
+            'parent-ds-key-state',
+            'warning',
+            'The parent has a [[ds]] for a key the provider is retiring or '
+            'doesn\'t publish',
+            detail
+            + f'{_list(ds.to_rdata_text() for ds in unverified)} can\'t be '
+            'checked against the provider\'s keys, it may point at a key in '
+            'use. ' + _planned(zone, old),
         )
     return _check(
         'parent-ds-key-state',
@@ -3085,8 +3126,8 @@ def _unsigned_algorithm(zone, ds):
     in its validity period of that algorithm. Its DS is only published once
     the zone's records are signed with it too, see RFC 6781 section 4.1.4.
     '''
-    if not zone.parent_ds or ds.algorithm in {
-        other.algorithm for other in zone.parent_ds
+    if not zone.anchor_ds or ds.algorithm in {
+        other.algorithm for other in zone.anchor_ds
     }:
         return []
     return [
@@ -3815,8 +3856,14 @@ def _verdict_summary(zone, checks):
         return (
             'insecure',
             'Insecure: the parent\'s [[dss]] are all for key algorithms '
-            'validators don\'t support, so they disregard them and treat the '
-            'zone as [[insecure]]. ' + _algorithm_verdict(zone, 'chain'),
+            'validators don\'t support'
+            + (
+                ' or of a digest type they can\'t use'
+                if len(zone.checkable_ds) < len(zone.parent_ds)
+                else ''
+            )
+            + ', so they disregard them and treat the zone as [[insecure]]. '
+            + _algorithm_verdict(zone, 'chain'),
         )
     if zone.has_ds:
         for id in ('dnskey-signature', 'soa-signature'):
