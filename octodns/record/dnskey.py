@@ -337,14 +337,15 @@ class DnskeyValue(EqualityTupleMixin, dict):
         :type ds: octodns.record.ds.DsValue
 
         :return: True if it refers to this key, False if it doesn't, None if
-                 its digest type can't be verified.
+                 it has the key's tag and algorithm and its digest type
+                 can't be verified.
         :rtype: bool or None
         '''
+        if ds.key_tag != self.key_tag or ds.algorithm != self.algorithm:
+            return False
         digest = self.MATCH_DS_DIGEST_TYPES.get(ds.digest_type)
         if digest is None:
             return None
-        if ds.key_tag != self.key_tag or ds.algorithm != self.algorithm:
-            return False
         return self._digest(zone_name, digest) == ds.digest.lower()
 
     def to_rdata_text(self):

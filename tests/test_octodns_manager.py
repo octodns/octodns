@@ -4521,15 +4521,16 @@ zones:
         # equal to one of the key's DS, whatever the digest type
         matched = [sha256, gost]
         # the key's tag and algorithm with a digest type it has no DS for,
-        # verifiable or not, and a digest type nothing can verify
-        unverified = [
-            ds(1000, 13, 1, 'dd' * 20),
-            ds(1000, 13, 4, 'ee' * 48),
+        # verifiable or not
+        unverified = [ds(1000, 13, 1, 'dd' * 20), ds(1000, 13, 4, 'ee' * 48)]
+        # the key's tag, algorithm and digest type with another digest,
+        # another key's tag with a different algorithm, and a digest type
+        # nothing can verify for no key's tag
+        unmatched = [
+            ds(1000, 13, 2, 'ab' * 32),
+            ds(2000, 13, 4, 'cd' * 48),
             ds(3000, 13, 3, 'ff' * 32),
         ]
-        # the key's tag, algorithm and digest type with another digest, and
-        # another key's tag with a different algorithm
-        unmatched = [ds(1000, 13, 2, 'ab' * 32), ds(2000, 13, 4, 'cd' * 48)]
         parent = [
             unmatched[0],
             sha256,
@@ -4538,7 +4539,7 @@ zones:
             gost,
             unverified[1],
             unmatched[1],
-            unverified[2],
+            unmatched[2],
         ]
         resolve_mock.return_value = [
             Rdata_from_text('IN', 'DS', ds.to_rdata_text()) for ds in parent
@@ -4639,13 +4640,13 @@ zones:
             for ds in (other, unverified)
         ]
 
-        # without any keys to check against a verifiable DS is unmatched, one
-        # that can't be verified is still unverified
+        # without any keys to check against every DS is unmatched, whether
+        # or not its digest type can be verified
         details = manager.dnssec_details(['dynamic.tests.'], check_parent=True)
         dynamic = details['dynamic.tests.']
         self.assertEqual([], dynamic['targets']['signer']['keys'])
-        self.assertEqual([other], dynamic['parent_ds_unmatched'])
-        self.assertEqual([unverified], dynamic['parent_ds_unverified'])
+        self.assertEqual([other, unverified], dynamic['parent_ds_unmatched'])
+        self.assertEqual([], dynamic['parent_ds_unverified'])
 
     @patch('octodns.manager.verify_zone')
     @patch('dns.resolver.resolve')

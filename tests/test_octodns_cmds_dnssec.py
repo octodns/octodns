@@ -243,7 +243,7 @@ class TestCmdDnssec(TestCase):
       DNSKEY 256 3 13 {KEY}
   Parent DS records matching none of these keys:
     signed.tests. IN DS {FOREIGN.to_rdata_text()}
-  Parent DS records that can't be checked against these keys:
+  Parent DS records that can't be checked against these keys from the provider's data alone:
     signed.tests. IN DS {UNVERIFIED.to_rdata_text()}
 
 Zone scoped.tests.
@@ -405,7 +405,7 @@ Publish a DS record at the parent only when its target is signing the zone, its 
         # the failed target may hold the key the parent's DS refers to
         self.assertNotIn('matching none of these keys', text)
         self.assertIn(
-            '''  Parent DS records that can't be checked against these keys:
+            '''  Parent DS records that can't be checked against these keys from the provider's data alone:
     signed.tests. IN DS ''',
             text,
         )
@@ -443,7 +443,7 @@ Publish a DS record at the parent only when its target is signing the zone, its 
       DNSKEY not available from the provider
       signed.tests. IN DS {SHA256.to_rdata_text()} ; published at parent
       signed.tests. IN DS {SHA384.to_rdata_text()} ; not published at parent
-  Parent DS records that can't be checked against these keys:
+  Parent DS records that can't be checked against these keys from the provider's data alone:
     signed.tests. IN DS {SHA1.to_rdata_text()}
 
 Publish a DS record at the parent only when its target is signing the zone, its key is active, and only that target's provider's nameservers are in the zone's delegation, since every nameserver there has to serve the signed zone.
@@ -1125,7 +1125,8 @@ dnssec:
 # at parent, not in this record: {DNSSEC_SHA1.to_rdata_text()}
 # Parent DS records matching none of these keys:
 #   {FOREIGN.to_rdata_text()}
-# Parent DS records that can't be checked against these keys:
+# Parent DS records that can't be checked against these keys from the provider's
+# data alone:
 #   {DNSSEC_UNVERIFIED.to_rdata_text()}
 dnssec:
   type: DS
@@ -1593,7 +1594,8 @@ class TestCmdDnssecVerify(TestCase):
         records = to_records(details, True, True)
         self.assertIn(
             f'# not included: {VERIFY_DS.to_rdata_text()} --verify found it '
-            'can\'t be published yet, see the checks above\n',
+            'can\'t vouch for the unsigned zone ns2.signed.tests. (10.3.0.2) '
+            'serve\n',
             records,
         )
         self.assertEqual({}, safe_load(records) or {})
@@ -1613,7 +1615,8 @@ class TestCmdDnssecVerify(TestCase):
         self.assertIn('# Nothing to publish.\n', records)
         self.assertIn(
             f'# not included: {VERIFY_DS.to_rdata_text()} --verify found it '
-            'can\'t be published yet, see the checks above\n',
+            'can\'t vouch for the unsigned zone ns2.signed.tests. (10.3.0.2) '
+            'serve\n',
             records,
         )
         self.assertEqual({}, safe_load(records) or {})
@@ -1635,7 +1638,8 @@ class TestCmdDnssecVerify(TestCase):
         records = to_records(details, True, True)
         self.assertIn(
             f'# not included: {VERIFY_DS.to_rdata_text()} --verify found it '
-            'can\'t be published yet, see the checks above\n',
+            'doesn\'t sign the DNSKEY records on ns1.signed.tests. '
+            '(10.3.0.1), ns2.signed.tests. (10.3.0.2)\n',
             records,
         )
         self.assertEqual({}, safe_load(records) or {})
@@ -1745,11 +1749,79 @@ class TestCmdDnssecVerify(TestCase):
             'yet on every\n# nameserver\n',
             records,
         )
+        held = (
+            f'# not included: {ds_for(a).to_rdata_text()} --verify found it '
+            'is for algorithm 13, the zone\'s records aren\'t signed with '
+            'algorithm 13 yet on '
+        )
+        self.assertIn(held, records)
+        # with the algorithm 8 key still active the zone's secure, 13's DS
+        # is held back with its reason, no check says it
+        verdict, records = self._rollover_records(
+            (k8, z8, a, z),
+            (k8, a),
+            (z8,),
+            [
+                provider_key(k8, 'active'),
+                provider_key(z8, 'active'),
+                provider_key(a, 'active'),
+                provider_key(z, 'active'),
+            ],
+            [ds_for(k8)],
+        )
+        self.assertEqual('secure', verdict['status'])
+        self.assertIn(held, records)
+        self.assertNotIn('see the checks above', records)
         self.assertIn(
             f'# not included: {ds_for(a).to_rdata_text()} --verify found it '
-            'can\'t be published yet, see the checks above\n',
+            'is for algorithm 13, the zone\'s records aren\'t signed with '
+            'algorithm 13 yet on ns1.signed.tests. (10.3.0.1), '
+            'ns2.signed.tests. (10.3.0.2)\n',
             records,
         )
+
+    @needs_cryptography
+    def test_to_text_ds_only_provider(self):
+        # the provider only reports the KSK by its SHA-384 DS, the parent
+        # has the SHA-256 one: the served key links them, it isn't listed as
+        # unchecked
+        keys = [
+            {'ds': [VERIFY_KSK.ds('signed.tests.', 4)], 'state': 'active'},
+            {'dnskey': VERIFY_ZSK.to_rdata_text(), 'state': 'active'},
+        ]
+        details = self._details([VERIFY_DS], keys=keys)
+        self.assertEqual(
+            [VERIFY_DS], details['signed.tests.']['parent_ds_unverified']
+        )
+        self.assertEqual(
+            [VERIFY_DS.to_rdata_text()],
+            details['signed.tests.']['verdict']['linked_ds'],
+        )
+        text = to_text(details, True, True)
+        self.assertIn(
+            'Every DS record at the parent matches a key the provider reports',
+            text,
+        )
+        self.assertNotIn('can\'t be checked against', text)
+        self.assertNotIn(
+            'can\'t be checked against', to_records(details, True, True)
+        )
+        # without --verify it's against the provider's data alone
+        text = to_text(self._details_unverified_keys(keys), True)
+        self.assertIn(
+            'Parent DS records that can\'t be checked against these keys '
+            'from the provider\'s data alone:',
+            text,
+        )
+
+    def _details_unverified_keys(self, keys):
+        manager = Manager(CONFIG)
+        manager.providers['signer'].dnssec_keys_data['signed.tests.'] = keys
+        servers, resolve = _verify_servers(
+            [VERIFY_DS], False, False, (DNSKEY_RRSIG_KSK, DNSKEY_RRSIG_ZSK)
+        )
+        with patch('dns.resolver.resolve', side_effect=resolve):
+            return manager.dnssec_details(['signed.tests.'], check_parent=True)
 
     def test_to_records_unchecked(self):
         # without cryptography --verify can't check the DS records, the ones

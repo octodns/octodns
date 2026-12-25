@@ -189,6 +189,26 @@ def to_json(details):
     return ret
 
 
+def _unverified(zone, verify):
+    # the parent's DS records that can't be checked against the provider's
+    # keys, under --verify less those the served keys link to one of them
+    linked = zone['verdict']['linked_ds'] if verify else []
+    return [
+        ds
+        for ds in zone['parent_ds_unverified'] or []
+        if ds.to_rdata_text() not in linked
+    ]
+
+
+def _unverified_title(verify):
+    if verify:
+        return 'Parent DS records that can\'t be checked against these keys:'
+    return (
+        'Parent DS records that can\'t be checked against these keys from '
+        'the provider\'s data alone:'
+    )
+
+
 def to_text(details, check_parent, verify=False):
     '''
     Render :meth:`octodns.manager.Manager.dnssec_details` output as text.
@@ -282,12 +302,9 @@ def to_text(details, check_parent, verify=False):
             lines.append('  Parent DS records matching none of these keys:')
             for ds in unmatched:
                 lines.append(f'    {zone_name} IN DS {ds.to_rdata_text()}')
-        unverified = zone['parent_ds_unverified']
+        unverified = _unverified(zone, verify)
         if unverified:
-            lines.append(
-                '  Parent DS records that can\'t be checked against these '
-                'keys:'
-            )
+            lines.append(f'  {_unverified_title(verify)}')
             for ds in unverified:
                 lines.append(f'    {zone_name} IN DS {ds.to_rdata_text()}')
         lines.append('')
@@ -365,11 +382,16 @@ def _zone_records(zone_name, zone, check_parent, verify=False):
                 ):
                     # under --verify only DS records it verified, or that are
                     # at the parent already, are emitted
+                    reason = zone['verdict']['held_ds'].get(ds.to_rdata_text())
                     blocker = (
-                        '--verify found it can\'t be published yet, see the '
-                        'checks above'
-                        if zone['verdict']['ds_checked']
-                        else '--verify couldn\'t check it'
+                        f'--verify found it {reason}'
+                        if reason
+                        else (
+                            '--verify found it can\'t be published yet, see '
+                            'the checks above'
+                            if zone['verdict']['ds_checked']
+                            else '--verify couldn\'t check it'
+                        )
                     )
                 if (
                     not blocker
@@ -447,11 +469,7 @@ def _zone_records(zone_name, zone, check_parent, verify=False):
                     zone['parent_ds_unmatched'],
                     'Parent DS records matching none of these keys:',
                 ),
-                (
-                    zone['parent_ds_unverified'],
-                    'Parent DS records that can\'t be checked against these '
-                    'keys:',
-                ),
+                (_unverified(zone, verify), _unverified_title(verify)),
             ):
                 if ds_list:
                     lines.extend(_comment(title))

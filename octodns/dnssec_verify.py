@@ -994,6 +994,8 @@ class _Zone(object):
         # the DS records that passed proposed-ds, None when they couldn't
         # be checked
         self.proposed = None
+        # the DS records proposed-ds held back, RDATA text to why
+        self.held = {}
 
     def served_keys(self, server):
         return self.served[id(server)]
@@ -1852,10 +1854,7 @@ def _check_parent_ds_keys(zone, validates=False):
         keys = [key for key, match in results if match]
         if keys:
             matched[ds.to_rdata_text()] = keys
-        elif (
-            any(match is None for _, match in results)
-            or ds.digest_type not in DnskeyValue.MATCH_DS_DIGEST_TYPES
-        ):
+        elif any(match is None for _, match in results):
             unverified.append(ds)
         else:
             unmatched.append(ds)
@@ -2744,6 +2743,15 @@ def _check_chain(zone):
         )
     ]
     old = [ds for ds in stale if ds not in prepublished]
+    # those only possibly for it, the same key tag and algorithm
+    possibly = [
+        ds
+        for ds in prepublished
+        if not any(
+            key['state'] == 'published' and zone.links(key, ds)
+            for key in zone.keys
+        )
+    ]
     if stale:
         return _check(
             'chain',
@@ -2780,17 +2788,27 @@ def _check_chain(zone):
                 if old
                 else '.'
             )
-            + (
-                f' {_list(ds.to_rdata_text() for ds in prepublished)} '
+            + ''.join(
+                f' {_list(ds.to_rdata_text() for ds in group)} '
                 + (
-                    'is for a key the provider has pre-published for a '
-                    'rollover, leave it at the parent.'
-                    if len(prepublished) == 1
-                    else 'are for keys the provider has pre-published for a '
-                    'rollover, leave them at the parent.'
+                    'may be for a key the provider has pre-published (same '
+                    'key tag and algorithm, the digest can\'t be compared), '
+                    + ('leave it' if len(group) == 1 else 'leave them')
+                    + ' at the parent.'
+                    if group is possibly
+                    else (
+                        'is for a key the provider has pre-published for a '
+                        'rollover, leave it at the parent.'
+                        if len(group) == 1
+                        else 'are for keys the provider has pre-published for a '
+                        'rollover, leave them at the parent.'
+                    )
                 )
-                if prepublished
-                else ''
+                for group in (
+                    [ds for ds in prepublished if ds not in possibly],
+                    possibly,
+                )
+                if group
             )
             + (' ' + _planned(zone, old) if old else '')
             + extra,
@@ -3162,9 +3180,9 @@ def _check_proposed_ds(zone):
         if {result for result, _ in reasons} == {'unverified'}:
             unchecked.append(f'{name} {reasons[0][1]}')
         elif reasons:
-            failed.append(
-                f'{name} {" and ".join(reason for _, reason in reasons)}'
-            )
+            reason = " and ".join(reason for _, reason in reasons)
+            failed.append(f'{name} {reason}')
+            zone.held[ds.to_rdata_text()] = reason
             waiting.add(
                 ds.algorithm
                 if [result for result, _ in reasons] == ['algorithm']
@@ -4044,6 +4062,12 @@ def evaluate(
         'publish_ds': publish_ds,
         'publishable_ds': publishable,
         'ds_checked': ds_checked,
+        'held_ds': zone.held if ds_checked else {},
+        'linked_ds': [
+            ds.to_rdata_text()
+            for ds in zone.parent_ds or []
+            if any(zone.links(key, ds) for key in zone.keys or [])
+        ],
     }
     for check in checks:
         check['summary'] = _gloss(check['summary'], seen)
@@ -4122,9 +4146,13 @@ def verify_zone(
              **publishable_ds**, a list of DS records, RDATA text, the
              zone would validate with alone on every nameserver, the
              provider's or, when it shows no keys, computed from the served
-             keys, and **ds_checked**, whether that could be checked; when
+             keys, **ds_checked**, whether that could be checked; when
              it couldn't, publishable_ds lists the provider's DS records
-             already at the parent. See the DNSSEC docs for every check.
+             already at the parent, **held_ds**, the DS records proposed-ds
+             checked and held back, RDATA text to why, and **linked_ds**, the
+             parent's DS records, RDATA text, that match one of the
+             provider's keys, directly or through the served key they
+             match. See the DNSSEC docs for every check.
     :rtype: tuple(list[dict], dict)
 
     :raises ValueError: When ``method`` isn't a known lookup method.

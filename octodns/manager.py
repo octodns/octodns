@@ -32,7 +32,7 @@ from .provider.base import BaseProvider, DnssecOperation
 from .provider.plan import DnssecDisableUnsafe, Plan
 from .provider.yaml import SplitYamlProvider, YamlProvider
 from .record import Create, Record, Update
-from .record.dnskey import DnskeyValue, parse_ds
+from .record.dnskey import parse_ds
 from .record.exception import RecordException
 from .record.validator import RecordValidator, ValueValidator
 from .secret.environ import EnvironSecrets
@@ -1902,11 +1902,11 @@ class Manager(object):
           is.
         - **parent_ds_unverified**: The entries of ``parent_ds`` that refer to
           none of the keys in ``targets`` but couldn't be fully checked: those
-          with a digest type that can't be verified, see
-          :meth:`octodns.record.dnskey.DnskeyValue.matches_ds`, those with
-          the key tag and algorithm of a key without a ``dnskey`` but a digest
-          type it has no DS for, and all of them when a target has an
-          ``error``, since its keys aren't known. None when ``parent_ds`` is.
+          with the key tag and algorithm of a key and a digest type that
+          can't be verified, see
+          :meth:`octodns.record.dnskey.DnskeyValue.matches_ds`, or, for a key
+          without a ``dnskey``, a digest type it has no DS for, and all of
+          them when a target has an ``error``, since its keys aren't known. None when ``parent_ds`` is.
         - **parent_zone**: The IDNA encoded name of the zone the DS records
           are published in: the closest enclosing zone in the config, after
           dynamic zone expansion, when there is one, otherwise the zone's
@@ -2109,10 +2109,9 @@ class Manager(object):
                 )
                 for ds in parent_ds:
                     matched = False
-                    verifiable = (
-                        complete
-                        and ds.digest_type in DnskeyValue.MATCH_DS_DIGEST_TYPES
-                    )
+                    # a DS whose digest type can't be checked still matches
+                    # no key with another key tag or algorithm
+                    verifiable = complete
                     for key in keys:
                         match = ds_matches_key(zone_name, key, ds)
                         if match is None:

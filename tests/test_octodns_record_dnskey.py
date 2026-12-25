@@ -403,6 +403,19 @@ class TestDnskeyValue(TestCase):
             False,
             zsk.matches_ds('dskey.example.com.', ds(f'60485 5 1 {"0" * 40}')),
         )
+        # a digest type that can't be checked: another key tag or algorithm
+        # is still no match, the right ones can't be told
+        self.assertIs(
+            False,
+            p256.matches_ds('example.net.', ds(f'55649 13 3 {"cd" * 32}')),
+        )
+        self.assertIs(
+            False,
+            p256.matches_ds('example.net.', ds(f'55648 12 3 {"cd" * 32}')),
+        )
+        self.assertIsNone(
+            p256.matches_ds('example.net.', ds(f'55648 13 3 {"cd" * 32}'))
+        )
         # different flags make a different key
         self.assertIs(
             False,

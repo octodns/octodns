@@ -955,7 +955,10 @@ class BaseProvider(BaseSource):
                 # check the provider's DS records, if any, against the key,
                 # the ones whose digest type can't be verified are skipped
                 for ds in provider_ds or []:
-                    if dnskey.matches_ds(zone.name, ds) is False:
+                    if (
+                        ds.digest_type in DnskeyValue.MATCH_DS_DIGEST_TYPES
+                        and dnskey.matches_ds(zone.name, ds) is False
+                    ):
                         raise ProviderException(
                             f"{prefix}, provider ds {ds.to_rdata_text()} doesn't match its dnskey"
                         )

@@ -470,7 +470,7 @@ Here's a trimmed report with ``--check-parent``:
          DNSKEY 256 3 13 GojIhhXUN/u4v54ZQqGSnyhWJwaubCvTmeexv7bR6edbkrSqQpF64cYbcB7wNcP+e+MAnLr+Wi9xMWyQLc8NAA==
      Parent DS records matching none of these keys:
        signed.tests. IN DS 12345 13 2 cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd
-     Parent DS records that can't be checked against these keys:
+     Parent DS records that can't be checked against these keys from the provider's data alone:
        signed.tests. IN DS 55648 13 3 efefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefef
 
    Zone scoped.tests.
@@ -563,8 +563,10 @@ Parent DS records matching none of these keys
   DS records at the parent that octoDNS verified and that refer to none of
   the reported keys, for example a DS left over from an earlier key.
 
-Parent DS records that can't be checked against these keys
-  DS records with a digest type that octoDNS can't verify. It can verify
+Parent DS records that can't be checked against these keys from the provider's data alone
+  DS records with a key's tag and algorithm and a digest type that octoDNS
+  can't verify, from what the provider reports; ``--verify`` also compares
+  them with the served keys and leaves out those it links to a key. It can verify
   SHA-1 (1), SHA-256 (2), and SHA-384 (4). For a key without a DNSKEY, a
   parent DS that matches the key's tag and algorithm but uses a digest type
   the provider reported no DS for also lands here.
@@ -722,7 +724,8 @@ against them. The record is the same either way:
    # at parent, not in this record: 55648 13 1 b4a76b6e9f14a3e13d16d495511c240227017063
    # Parent DS records matching none of these keys:
    #   12345 13 2 cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd
-   # Parent DS records that can't be checked against these keys:
+   # Parent DS records that can't be checked against these keys from the provider's
+   # data alone:
    #   55648 13 3 efefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefef
    dnssec:
      type: DS
@@ -1104,7 +1107,8 @@ The checks, by their ``id`` in the JSON output:
   types``. ``warning`` when some DS records lead to no key that signs on any
   nameserver, usually left over from an old key, or for a key the provider
   reports as ``published``, pre-published for a rollover, which is left
-  alone, or when the matching key
+  alone, said to be one that may be when only the key tag and algorithm
+  match, or when the matching key
   doesn't have the SEP flag, which resolvers accept but usually means the
   DS is for the ZSK. Only DS records of a digest type octoDNS can check,
   SHA-1, SHA-256 or SHA-384, are used, others are mentioned, as are DS
@@ -1432,16 +1436,22 @@ and it says not to, ``null`` when there's one already, and
 ``publishable_ds``, a list of the DS records ``proposed-ds`` verified,
 the provider's or, when it shows no keys, those computed from the served
 keys, whether or not there's a DS at the parent, and ``ds_checked``,
-whether they could be checked. When they couldn't, for example
+whether they could be checked, ``held_ds``, an object of the DS records
+``proposed-ds`` checked and held back, RDATA text, to why, empty when they
+couldn't be checked, and ``linked_ds``, the parent's DS records, RDATA
+text, that match one of the provider's keys directly or through the served
+key they match. When they couldn't be checked, for example
 cryptography isn't installed, a signature one of them leads to uses an
 algorithm this dnspython can't check, ``dnssec.enabled`` is ``false``, a DNSSEC
 operation is in progress or the parent lookup failed, ``publishable_ds``
 lists the provider's DS records already at the parent, publishing those
 changes nothing. ``--output-format records`` only emits the provider's DS
-records in that list, the others are held back with ``--verify found it
-can't be published yet, see the checks above``, the zone wouldn't validate
-with it on every nameserver or its records aren't signed with its
-algorithm yet, or ``--verify couldn't check it``. The verdict is ``null`` without ``--verify``. With ``--output-format
+records in that list, the others are held back with ``--verify found it``
+and the reason from ``held_ds``, else ``--verify found it can't be
+published yet, see the checks above`` or ``--verify couldn't check it``.
+Under ``--verify`` the parent DS records that can't be checked against
+the provider's keys leave out those in ``linked_ds``, without it their
+heading says the check is against the provider's data alone. The verdict is ``null`` without ``--verify``. With ``--output-format
 records`` the verdict and the summaries of any problems and warnings are
 comments at the top of the zone's block:
 

@@ -5318,7 +5318,14 @@ class TestEvaluateNarrowAdvice(TestCase):
             keys=provider,
         )
         self.assertEqual(set(), self.advised(listed))
-        self.assertNotIn('left over', checks['chain']['detail'])
+        detail = checks['chain']['detail']
+        self.assertNotIn('left over', detail)
+        self.assertIn(
+            f'{ds_for(b).to_rdata_text()} may be for a key the provider has '
+            'pre-published (same key tag and algorithm, the digest can\'t be '
+            'compared), leave it at the parent.',
+            detail,
+        )
 
     def test_unverified_algorithm_rollover(self):
         # two algorithm 8 KSKs and an algorithm 13 one sign the keys, only
@@ -5428,4 +5435,33 @@ class TestEvaluateNarrowAdvice(TestCase):
         self.assertEqual('info', check['status'])
         self.assertIn(
             'some DS records can\'t be published yet', check['summary']
+        )
+
+    def test_obsolete_uncheckable_ds(self):
+        # a working DS and an obsolete one of a digest type that can't be
+        # checked, for another key tag and algorithm: it's no key of the
+        # provider's, it's removed
+        a, z = self.a, self.z
+        obsolete = DsValue(DsValue.from_rdata_text(f'12346 12 3 {"cd" * 32}'))
+        provider = [provider_key(a, 'active'), provider_key(z, 'active')]
+        obs = self.both((a, z), (a,), (z,))
+        checks, _, listed = self.configured(
+            obs, parent_ds=[ds_for(a), obsolete], keys=provider
+        )
+        self.assertEqual(
+            {((), (obsolete.to_rdata_text(),))}, self.advised(listed)
+        )
+        self.assertIn(
+            'match no key the provider reports',
+            checks['parent-ds-keys']['summary'],
+        )
+        # with a's key tag and algorithm it can't be told, it's unchecked
+        tag = ds_for(a).key_tag
+        same = DsValue(DsValue.from_rdata_text(f'{tag} 13 3 {"cd" * 32}'))
+        checks, _, _ = self.configured(
+            obs, parent_ds=[ds_for(a), same], keys=provider
+        )
+        self.assertIn(
+            'can\'t be checked against the provider\'s keys',
+            checks['parent-ds-keys']['summary'],
         )
