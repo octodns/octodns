@@ -107,6 +107,11 @@ where zones share config, but not records.::
       targets:
         - ns1
 
+octoDNS plans an alias zone with the source zone's records as populated by the
+sources, before any processors run on them. The processors then run once on the
+alias zone itself, so processors that depend on the zone name or collect state,
+such as auto-arpa, treat the alias as its own zone.
+
 General Configuration Concepts
 ------------------------------
 
@@ -279,75 +284,77 @@ Validators active in ``legacy`` only (will be superseded in ``strict``):
 
 Validators active in ``strict`` only (stricter replacements):
 
-+----------------------------+-------------------------------------------------------+
-| id                         | description                                           |
-+============================+=======================================================+
-| ``srv-name-rfc``           | SRV name strict per RFC 2782 + RFC 6335 §5.1;         |
-|                            | replaces ``srv-name``                                 |
-+----------------------------+-------------------------------------------------------+
-| ``srv-value-rfc``          | SRV rdata strict per RFC 2782 (range, null target);   |
-|                            | replaces ``srv-value``                                |
-+----------------------------+-------------------------------------------------------+
-| ``uri-name-rfc``           | URI name strict per RFC 7553 §4.1 (RFC 6335 and       |
-|                            | RFC 6117 labels); replaces ``uri-name``               |
-+----------------------------+-------------------------------------------------------+
-| ``mx-value-rfc``           | MX preference in [0, 65535]; null MX rules per        |
-|                            | RFC 7505; replaces ``mx-value``                       |
-+----------------------------+-------------------------------------------------------+
-| ``caa-value-rfc``          | CAA flags restricted to 0/128 (RFC 8659 §4.1);        |
-|                            | tag must match ``[a-zA-Z0-9]+``; replaces             |
-|                            | ``caa-value``                                         |
-+----------------------------+-------------------------------------------------------+
-| ``tlsa-value-rfc``         | TLSA fields uint8 [0, 255]; certificate_association   |
-|                            | _data must be hex; SHA-256/SHA-512 length enforced    |
-|                            | (RFC 6698); replaces ``tlsa-value``                   |
-+----------------------------+-------------------------------------------------------+
-| ``ds-value-rfc``           | DS key_tag uint16, algorithm/digest_type uint8;       |
-|                            | digest must be hex; SHA-1/SHA-256/SHA-384 length      |
-|                            | enforced (RFC 4034/4509/6605); replaces ``ds-value``  |
-+----------------------------+-------------------------------------------------------+
-| ``naptr-value-rfc``        | NAPTR order/preference uint16; flags S/A/U/P only;    |
-|                            | replacement must be FQDN or "." (RFC 3403);           |
-|                            | replaces ``naptr-value``                              |
-+----------------------------+-------------------------------------------------------+
-| ``sshfp-value-rfc``        | SSHFP algorithm/fingerprint_type uint8 [0, 255];      |
-|                            | fingerprint must be hex; SHA-1/SHA-256 length         |
-|                            | enforced (RFC 4255/6594); replaces ``sshfp-value``    |
-+----------------------------+-------------------------------------------------------+
-| ``uri-value-rfc``          | URI priority/weight uint16 [0, 65535] (RFC 7553 §4);  |
-|                            | replaces ``uri-value``                                |
-+----------------------------+-------------------------------------------------------+
-| ``root-cname``             | CNAME must not be at the zone apex                    |
-+----------------------------+-------------------------------------------------------+
-| ``no-cname-loop``          | CNAME chains within the zone must not loop            |
-+----------------------------+-------------------------------------------------------+
-| ``dname-coexistence``      | DNAME must not coexist with CNAME at any node, or     |
-|                            | with NS at a non-apex node. Also warns about occluded |
-|                            | subordinate records.                                  |
-+----------------------------+-------------------------------------------------------+
-| ``mx-target-not-cname``    | MX target must not be a CNAME                         |
-+----------------------------+-------------------------------------------------------+
-| ``ns-target-not-cname``    | NS target must not be a CNAME                         |
-+----------------------------+-------------------------------------------------------+
-| ``srv-target-not-cname``   | SRV target must not be a CNAME                        |
-+----------------------------+-------------------------------------------------------+
-| ``glue-for-in-zone-ns``    | In-zone NS targets must have A/AAAA glue records;     |
-|                            | skipped by ``octodns-validate`` for zones with        |
-|                            | non-YAML sources                                      |
-+----------------------------+-------------------------------------------------------+
-| ``ns-delegation-occlusion``| Records must not exist below an NS delegation (or at  |
-|                            | one, other than NS/DS); glue A/AAAA is exempt         |
-+----------------------------+-------------------------------------------------------+
-| ``ds-at-delegation``       | DS records only at delegation points (non-apex name   |
-|                            | with an NS record); skipped by ``octodns-validate``   |
-|                            | for zones with non-YAML sources                       |
-+----------------------------+-------------------------------------------------------+
-| ``target-value-not-ip``    | CNAME/ALIAS/DNAME/PTR target must not be an IP        |
-+----------------------------+-------------------------------------------------------+
-| ``targets-value-not-ip``   | NS targets must not be an IP                          |
-+----------------------------+-------------------------------------------------------+
-| ``spf-record-type``        | SPF record type is deprecated in favor of TXT         |
-+----------------------------+-------------------------------------------------------+
++--------------------------------+-------------------------------------------------------+
+| id                             | description                                           |
++================================+=======================================================+
+| ``srv-name-rfc``               | SRV name strict per RFC 2782 + RFC 6335 §5.1;         |
+|                                | replaces ``srv-name``                                 |
++--------------------------------+-------------------------------------------------------+
+| ``srv-value-rfc``              | SRV rdata strict per RFC 2782 (range, null target);   |
+|                                | replaces ``srv-value``                                |
++--------------------------------+-------------------------------------------------------+
+| ``uri-name-rfc``               | URI name strict per RFC 7553 §4.1 (RFC 6335 and       |
+|                                | RFC 6117 labels); replaces ``uri-name``               |
++--------------------------------+-------------------------------------------------------+
+| ``mx-value-rfc``               | MX preference in [0, 65535]; null MX rules per        |
+|                                | RFC 7505; replaces ``mx-value``                       |
++--------------------------------+-------------------------------------------------------+
+| ``caa-value-rfc``              | CAA flags restricted to 0/128 (RFC 8659 §4.1);        |
+|                                | tag must match ``[a-zA-Z0-9]+``; replaces             |
+|                                | ``caa-value``                                         |
++--------------------------------+-------------------------------------------------------+
+| ``tlsa-value-rfc``             | TLSA fields uint8 [0, 255]; certificate_association   |
+|                                | _data must be hex; SHA-256/SHA-512 length enforced    |
+|                                | (RFC 6698); replaces ``tlsa-value``                   |
++--------------------------------+-------------------------------------------------------+
+| ``ds-value-rfc``               | DS key_tag uint16, algorithm/digest_type uint8;       |
+|                                | digest must be hex; SHA-1/SHA-256/SHA-384 length      |
+|                                | enforced (RFC 4034/4509/6605); replaces ``ds-value``  |
++--------------------------------+-------------------------------------------------------+
+| ``naptr-value-rfc``            | NAPTR order/preference uint16; flags S/A/U/P only;    |
+|                                | replacement must be FQDN or "." (RFC 3403);           |
+|                                | replaces ``naptr-value``                              |
++--------------------------------+-------------------------------------------------------+
+| ``sshfp-value-rfc``            | SSHFP algorithm/fingerprint_type uint8 [0, 255];      |
+|                                | fingerprint must be hex; SHA-1/SHA-256 length         |
+|                                | enforced (RFC 4255/6594); replaces ``sshfp-value``    |
++--------------------------------+-------------------------------------------------------+
+| ``uri-value-rfc``              | URI priority/weight uint16 [0, 65535] (RFC 7553 §4);  |
+|                                | replaces ``uri-value``                                |
++--------------------------------+-------------------------------------------------------+
+| ``root-cname``                 | CNAME must not be at the zone apex                    |
++--------------------------------+-------------------------------------------------------+
+| ``no-cname-loop``              | CNAME chains within the zone must not loop            |
++--------------------------------+-------------------------------------------------------+
+| ``dname-coexistence``          | DNAME must not coexist with CNAME at any node, or     |
+|                                | with NS at a non-apex node. Also warns about occluded |
+|                                | subordinate records.                                  |
++--------------------------------+-------------------------------------------------------+
+| ``mx-target-not-cname``        | MX target must not be a CNAME                         |
++--------------------------------+-------------------------------------------------------+
+| ``ns-target-not-cname``        | NS target must not be a CNAME                         |
++--------------------------------+-------------------------------------------------------+
+| ``srv-target-not-cname``       | SRV target must not be a CNAME                        |
++--------------------------------+-------------------------------------------------------+
+| ``glue-for-in-zone-ns``        | In-zone NS targets must have A/AAAA glue records;     |
+|                                | skipped by ``octodns-validate`` for zones with        |
+|                                | non-YAML sources                                      |
++--------------------------------+-------------------------------------------------------+
+| ``ns-delegation-occlusion``    | Records must not exist below an NS delegation (or at  |
+|                                | one, other than NS/DS); glue A/AAAA is exempt         |
++--------------------------------+-------------------------------------------------------+
+| ``ds-at-delegation``           | DS records only at delegation points (non-apex name   |
+|                                | with an NS record); skipped by ``octodns-validate``   |
+|                                | for zones with non-YAML sources                       |
++--------------------------------+-------------------------------------------------------+
+| ``target-value-not-ip``        | CNAME/ALIAS/DNAME/PTR target must not be an IP        |
++--------------------------------+-------------------------------------------------------+
+| ``targets-value-not-ip``       | NS targets must not be an IP                          |
++--------------------------------+-------------------------------------------------------+
+| ``spf-record-type``            | SPF record type is deprecated in favor of TXT         |
++--------------------------------+-------------------------------------------------------+
+| ``openpgpkey-value-not-empty`` | OPENPGPKEY values must not be empty (RFC 7929 §2.1)   |
++--------------------------------+-------------------------------------------------------+
 
 Alias zones copy record values unchanged, so in-bailiwick glue in the source
 zone (``ns1.sub.unit.tests.``) becomes ``ns1.sub.alias.tests.`` in the alias

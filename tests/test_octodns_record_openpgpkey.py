@@ -78,6 +78,44 @@ class TestRecordOpenpgpkey(TestCase):
             )
         self.assertEqual(['missing value(s)'], ctx.exception.reasons)
 
+    def test_validation_empty_values(self):
+        def data(*values):
+            return {'type': 'OPENPGPKEY', 'ttl': 600, 'values': list(values)}
+
+        self.addCleanup(Record.enable_validators, ['legacy'])
+
+        # legacy only rejects records without any non-empty values
+        Record.enable_validators(['legacy'])
+        record = Record.new(self.zone, '', data('', 'mQENBF'))
+        self.assertEqual(['', 'mQENBF'], record.values)
+
+        Record.enable_validators(['strict'])
+        for values, expected in (
+            (('mQENBF',), []),
+            (('mQENBF', 'mQINBF'), []),
+            # each empty value is reported, wherever it is
+            (('', 'mQENBF'), ['empty value']),
+            (('mQENBF', ''), ['empty value']),
+            (('mQENBF', None), ['empty value']),
+            (('', 'mQENBF', ''), ['empty value', 'empty value']),
+            # no values and all empty are only reported once
+            ((), ['missing value(s)']),
+            (('',), ['missing value(s)']),
+            (('', ''), ['missing value(s)']),
+        ):
+            with self.subTest(values=values):
+                if expected:
+                    with self.assertRaises(ValidationError) as ctx:
+                        Record.new(self.zone, '', data(*values))
+                    self.assertEqual(expected, ctx.exception.reasons)
+                else:
+                    record = Record.new(self.zone, '', data(*values))
+                    self.assertEqual(sorted(values), record.values)
+
+        # lenient still loads it
+        record = Record.new(self.zone, '', data('', 'mQENBF'), lenient=True)
+        self.assertEqual(['', 'mQENBF'], record.values)
+
     def test_changes(self):
         target = SimpleProvider()
 
