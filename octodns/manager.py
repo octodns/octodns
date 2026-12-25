@@ -838,7 +838,7 @@ class Manager(object):
 
         # Return the zone as it's the desired state, or the pre-processor
         # snapshot when one was requested for use by alias zones
-        return plans, zone if populated is None else populated
+        return plans, populated or zone
 
     def _get_sources(self, decoded_zone_name, config, eligible_sources):
         try:
