@@ -64,6 +64,34 @@ class TestRecordChunked(TestCase):
         ):
             self.assertEqual([expected], _ChunkedValue.process([value]))
 
+    def test_chunked_data_empty_values(self):
+        zone = Zone('unit.tests.', [])
+        for _type in ('SPF', 'TXT'):
+            for values, expected in (
+                ([''], {'ttl': 60, 'value': ''}),
+                (['', 'foo'], {'ttl': 60, 'values': ['', 'foo']}),
+                (['', ''], {'ttl': 60, 'values': ['', '']}),
+                (['foo'], {'ttl': 60, 'value': 'foo'}),
+                (['bar', 'foo'], {'ttl': 60, 'values': ['bar', 'foo']}),
+            ):
+                record = Record.new(
+                    zone, 'a', {'type': _type, 'ttl': 60, 'values': values}
+                )
+                self.assertEqual(expected, record.data)
+                # strict, so would raise if the data wasn't valid
+                reloaded = Record.new(zone, 'a', {'type': _type, **record.data})
+                self.assertEqual(values, reloaded.values)
+                self.assertEqual(values, record.copy(lenient=False).values)
+
+            # no values at all is still no values
+            record = Record.new(
+                zone,
+                'a',
+                {'type': _type, 'ttl': 60, 'values': []},
+                lenient=True,
+            )
+            self.assertEqual({'ttl': 60, 'values': []}, record.data)
+
     def test_chunked_value_rrs(self):
         for value in (
             '',

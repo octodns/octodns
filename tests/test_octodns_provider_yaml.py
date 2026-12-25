@@ -606,6 +606,30 @@ www:
                 ['missing value(s)', 'missing value(s)'], ctx.exception.reasons
             )
 
+    def test_txt_empty_values_round_trip(self):
+        zone = Zone('unit.tests.', [])
+        expected = {'empty': [''], 'some-empty': ['', 'foo']}
+        for name, values in expected.items():
+            zone.add_record(
+                Record.new(
+                    zone, name, {'type': 'TXT', 'ttl': 60, 'values': values}
+                )
+            )
+        for escaped_semicolons in (True, False):
+            with TemporaryDirectory() as td:
+                target = YamlProvider(
+                    'target', td.dirname, escaped_semicolons=escaped_semicolons
+                )
+                target.apply(target.plan(zone))
+
+                reloaded = Zone('unit.tests.', [])
+                target.populate(reloaded)
+                self.assertEqual(
+                    expected, {r.name: r.values for r in reloaded.records}
+                )
+                # nothing left to change
+                self.assertIsNone(target.plan(zone))
+
     def test_escaped_semicolons_deprecation(self):
         import warnings
 
