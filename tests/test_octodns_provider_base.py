@@ -1622,14 +1622,17 @@ class TestBaseProvider(TestCase):
         ]
         self.assertEqual(expected, provider.dnssec_keys(zone))
 
-        # unverifiable digest types are ignored, whatever they say, and the
-        # provider's DS records aren't reported
+        # unverifiable digest types are ignored, whatever they say, another
+        # key tag or algorithm included, and the provider's DS records aren't
+        # reported
         for digest_type in (3, 5):
             provider.dnssec_keys_data['example.net.'] = [
                 {
                     'dnskey': ksk,
                     'ds': [
                         f'1 8 {digest_type} abcd',
+                        f'1 13 {digest_type} abcd',
+                        f'55648 8 {digest_type} abcd',
                         f'55648 13 {digest_type} abcd',
                     ],
                 }
@@ -1932,6 +1935,50 @@ class TestBaseProvider(TestCase):
         with self.assertLogs('DnssecProvider', level='INFO') as logs:
             self.assertEqual([ds], provider._dnssec_log_ds(zone))
         self.assertEqual([self._dnssec_ds_log(self.DNSSEC_KSK_DS)], logs.output)
+
+        # keys of RSASHA1 (5) and RSASHA1-NSEC3-SHA1 (7) still have their DS
+        # logged, then a warning each, other algorithms, a retired key and a
+        # key with nothing logged don't get one
+        rsasha1 = f'1000 5 2 {"ab" * 32}'
+        nsec3 = f'2000 7 2 {"ab" * 32}'
+        rsasha256 = f'3000 8 2 {"ab" * 32}'
+        provider.dnssec_keys_data['example.net.'] = [
+            {'ds': [rsasha1]},
+            {'ds': [nsec3], 'state': 'active'},
+            {'ds': [rsasha256]},
+            {'ds': [self.DNSSEC_KSK_DS]},
+            {'ds': [f'4000 5 2 {"ab" * 32}'], 'state': 'retired'},
+            {'ds': [f'5000 7 1 {"ab" * 20}']},
+        ]
+        with self.assertLogs('DnssecProvider', level='INFO') as logs:
+            self.assertEqual(
+                [
+                    DsValue(DsValue.from_rdata_text(v))
+                    for v in (rsasha1, nsec3, rsasha256)
+                ]
+                + [ds],
+                provider._dnssec_log_ds(zone),
+            )
+        self.assertEqual(
+            [
+                'WARNING:DnssecProvider:test only reports DS records with '
+                "digest types that shouldn't be published for example.net. "
+                'key 5000: 1',
+                self._dnssec_ds_log(rsasha1),
+                self._dnssec_ds_log(nsec3),
+                self._dnssec_ds_log(rsasha256),
+                self._dnssec_ds_log(self.DNSSEC_KSK_DS),
+                'WARNING:DnssecProvider:DS for example.net., key tag 1000 '
+                'uses RSASHA1 (algorithm 5), which RFC 9905 says not to '
+                'publish DS records for; move the zone to a current '
+                'algorithm such as 13',
+                'WARNING:DnssecProvider:DS for example.net., key tag 2000 '
+                'uses RSASHA1-NSEC3-SHA1 (algorithm 7), which RFC 9905 says '
+                'not to publish DS records for; move the zone to a current '
+                'algorithm such as 13',
+            ],
+            logs.output,
+        )
 
         # nothing left after skipping them is the same as no keys yet
         for state in ('published', 'retired', 'unpublished'):

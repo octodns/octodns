@@ -300,6 +300,12 @@ Enabling DNSSEC on a zone
    If the provider hasn't generated the keys yet, it logs that they aren't
    available yet instead.
 
+   RFC 9905 says DS records must not be created for keys using RSASHA1
+   (algorithm 5) or RSASHA1-NSEC3-SHA1 (algorithm 7). octoDNS still logs and
+   reports their DS records, but adds a warning for each such key, in the log
+   and in ``octodns-dnssec``'s text and records output. Move the zone to a
+   current algorithm, such as 13, before publishing a DS.
+
 #. Wait for the provider to finish. Run this until the target shows
    ``Signing: yes`` and ``In progress: no``, and lists a DS record for one of
    its keys that has no "don't publish" or "isn't active" annotation. See
@@ -478,11 +484,14 @@ With ``--check-parent``, two more sections can follow a zone's targets:
 
 Parent DS records matching none of these keys
   DS records at the parent that octoDNS verified and that refer to none of
-  the reported keys, for example a DS left over from an earlier key.
+  the reported keys, for example a DS left over from an earlier key. A DS
+  with a key tag and algorithm no reported key has lands here whatever its
+  digest type.
 
 Parent DS records that can't be checked against these keys
-  DS records with a digest type that octoDNS can't verify. It can verify
-  SHA-1 (1), SHA-256 (2), and SHA-384 (4). For a key without a DNSKEY, a
+  DS records with the key tag and algorithm of a reported key and a digest
+  type that octoDNS can't verify. It can verify SHA-1 (1), SHA-256 (2), and
+  SHA-384 (4). For a key without a DNSKEY, a
   parent DS that matches the key's tag and algorithm but uses a digest type
   the provider reported no DS for also lands here.
 

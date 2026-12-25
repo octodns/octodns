@@ -194,6 +194,12 @@ def to_text(details, check_parent):
                     if comment:
                         line += f' ; {"; ".join(comment)}'
                     lines.append(line)
+                if key['ds']:
+                    warning = DnskeyValue.ds_algorithm_warning(
+                        key['key_tag'], key['algorithm']
+                    )
+                    if warning:
+                        lines.append(f'      WARNING: {warning}')
                 # the parent's DS records for the key that aren't shown
                 # above, other digest types or a key without computed DS
                 for ds in key['parent_ds'] or []:
@@ -308,6 +314,16 @@ def _zone_records(zone_name, zone, check_parent):
         notes.insert(0, 'Nothing to publish.')
     for note in notes:
         lines.extend(_comment(note))
+    # the DS records are still in the record, keys of an algorithm they
+    # shouldn't be published for get a warning, once each
+    warnings = []
+    for key, _ in publish:
+        warning = DnskeyValue.ds_algorithm_warning(
+            key['key_tag'], key['algorithm']
+        )
+        if warning and warning not in warnings:
+            warnings.append(warning)
+            lines.extend(_comment(f'WARNING: {warning}'))
     lines.extend(held)
 
     if check_parent:
@@ -374,7 +390,11 @@ def to_records(details, check_parent):
     Each zone gets comments saying where its DS records come from, followed
     by a record holding the DS records that are fine to publish, see
     :func:`publish_blocker`. Every other DS is listed in a comment with its
-    reason, a zone with none to publish gets only comments. With
+    reason, a zone with none to publish gets only comments. A key of a
+    signing algorithm RFC 9905 says DS records must not be created for gets
+    a warning comment, see
+    :meth:`octodns.record.dnskey.DnskeyValue.ds_algorithm_warning`, its DS
+    records are still in the record. With
     ``check_parent`` the parent lookup's findings are added as comments, the
     record is the same either way. Zones are separated by a blank line.
     '''

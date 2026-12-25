@@ -411,8 +411,8 @@ class TestDnskeyValue(TestCase):
 
         self.assertEqual([1, 2, 4], sorted(DnskeyValue.MATCH_DS_DIGEST_TYPES))
 
-        # digest types that can't be computed can't be verified, whatever the
-        # rest says
+        # digest types that can't be computed can't be verified for the key's
+        # tag and algorithm, another key tag or algorithm is still no match
         for digest_type in (0, 3, 5, 6, 255):
             self.assertIsNone(
                 p256.matches_ds(
@@ -420,10 +420,44 @@ class TestDnskeyValue(TestCase):
                     ds(f'55648 13 {digest_type} {RFC6605_P256_DS}'),
                 )
             )
+            self.assertIs(
+                False,
+                p256.matches_ds(
+                    'example.net.',
+                    ds(f'55649 13 {digest_type} {RFC6605_P256_DS}'),
+                ),
+            )
+            self.assertIs(
+                False,
+                p256.matches_ds(
+                    'example.net.',
+                    ds(f'55648 8 {digest_type} {RFC6605_P256_DS}'),
+                ),
+            )
 
         # ds() still refuses SHA-1
         with self.assertRaises(ValueError):
             zsk.ds('dskey.example.com.', 1)
+
+    def test_ds_algorithm_warning(self):
+        self.assertEqual(
+            {5: 'RSASHA1', 7: 'RSASHA1-NSEC3-SHA1'},
+            DnskeyValue.NO_DS_ALGORITHMS,
+        )
+        self.assertEqual(
+            'key tag 60485 uses RSASHA1 (algorithm 5), which RFC 9905 says '
+            'not to publish DS records for; move the zone to a current '
+            'algorithm such as 13',
+            DnskeyValue.ds_algorithm_warning(60485, 5),
+        )
+        self.assertEqual(
+            'key tag 1234 uses RSASHA1-NSEC3-SHA1 (algorithm 7), which RFC '
+            '9905 says not to publish DS records for; move the zone to a '
+            'current algorithm such as 13',
+            DnskeyValue.ds_algorithm_warning(1234, 7),
+        )
+        for algorithm in (8, 13, 14, 15):
+            self.assertIsNone(DnskeyValue.ds_algorithm_warning(1, algorithm))
 
 
 class TestParseDs(TestCase):
