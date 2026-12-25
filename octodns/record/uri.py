@@ -186,11 +186,18 @@ class UriValue(EqualityTupleMixin, dict):
         return [cls(v) for v in values]
 
     def __init__(self, value):
+        # unlike the target of other types this is a URI, not a name, and most
+        # of it, e.g. the path, is case-sensitive. Only encode the labels that
+        # need it since idna_encode lowercases what it's given
+        target = '.'.join(
+            p if p.isascii() else idna_encode(p)
+            for p in value['target'].split('.')
+        )
         super().__init__(
             {
                 'priority': int(value['priority']),
                 'weight': int(value['weight']),
-                'target': idna_encode(value['target']),
+                'target': target,
             }
         )
 

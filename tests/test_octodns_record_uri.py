@@ -154,6 +154,36 @@ class TestRecordUri(TestCase):
         )
         self.assertEqual(rdata, record.values[0].rdata_text)
 
+    def test_target_case(self):
+        zone = Zone('unit.tests.', [])
+
+        # case is preserved, paths etc. are case-sensitive
+        target = 'krb5srv:m:kkdcp:https://KDC.unit.tests/KdcProxy'
+        record = Record.new(
+            zone,
+            '_kerberos',
+            {
+                'type': 'URI',
+                'ttl': 32,
+                'value': {'priority': 1, 'weight': 2, 'target': target},
+            },
+        )
+        self.assertEqual(target, record.values[0].target)
+        self.assertEqual(target, record.data['value']['target'])
+        self.assertEqual([f'1 2 "{target}"'], record.to_rrset().rdatas)
+
+        # utf-8 labels are still idna encoded, without touching the others
+        value = UriValue(
+            {
+                'priority': 1,
+                'weight': 2,
+                'target': 'https://www.Déjà.unit.tests/Some/Path',
+            }
+        )
+        self.assertEqual(
+            'https://www.xn--dj-kia8a.unit.tests/Some/Path', value.target
+        )
+
     def test_uri_value(self):
         a = UriValue({'priority': 0, 'weight': 0, 'target': 'tel:123-123-1234'})
         b = UriValue({'priority': 1, 'weight': 0, 'target': 'tel:123-123-1234'})
