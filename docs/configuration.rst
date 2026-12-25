@@ -285,7 +285,7 @@ Validators active in ``strict`` only (stricter replacements):
 | ``srv-name-rfc``               | SRV name strict per RFC 2782 + RFC 6335 §5.1;         |
 |                                | replaces ``srv-name``                                 |
 +--------------------------------+-------------------------------------------------------+
-| ``srv-value-rfc``              | SRV rdata strict per RFC 2782 (range, null target);   |
+| ``srv-value-rfc``              | SRV rdata strict per RFC 2782 (fields, null target);  |
 |                                | replaces ``srv-value``                                |
 +--------------------------------+-------------------------------------------------------+
 | ``uri-name-rfc``               | URI name strict per RFC 7553 §4.1 (RFC 6335 and       |

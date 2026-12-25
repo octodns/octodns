@@ -166,40 +166,48 @@ class SrvValueRfcValidator(ValueValidator):
     '''
     Strict SRV rdata validator per RFC 2782.
 
-    - ``priority``, ``weight``, and ``port`` must each be in the
-      0-65535 range.
+    - ``priority``, ``weight``, and ``port`` must each be present, an
+      integer, and in the 0-65535 range.
+    - ``target`` must be present and either ``"."`` or a valid FQDN.
     - When ``target`` is ``"."``, ``priority``, ``weight``, and
       ``port`` must all be ``0`` (RFC 2782 "service not available"
       convention).
     - When ``target`` is not ``"."``, ``port`` must be greater than
       0 (port 0 is IANA-reserved).
 
-    Assumes the base ``SrvValueValidator`` has already caught missing
-    or non-integer fields; entries that fail those checks are skipped
-    here to avoid duplicated reasons. Enabled as part of the ``rfc``
+    Replaces ``SrvValueValidator``. Enabled as part of the ``strict``
     validator set::
 
       manager:
         enabled:
-          - rfc
+          - strict
     '''
-
-    @staticmethod
-    def _as_int(value, field):
-        try:
-            return int(value[field])
-        except (KeyError, ValueError, TypeError):
-            return None
 
     def validate(self, value_cls, data, _type):
         reasons = []
         for value in data:
-            fields = {
-                name: self._as_int(value, name)
-                for name in ('priority', 'weight', 'port')
-            }
-            for name, v in fields.items():
-                if v is not None and not 0 <= v <= 65535:
+            # fields that are missing or aren't integers are left out, there's
+            # nothing further to check about them
+            fields = {}
+            for name in ('priority', 'weight', 'port'):
+                if name not in value:
+                    reasons.append(
+                        ValidationReason(
+                            f'missing {name}', validator_id=self.id
+                        )
+                    )
+                    continue
+                try:
+                    v = fields[name] = int(value[name])
+                except (ValueError, TypeError):
+                    reasons.append(
+                        ValidationReason(
+                            f'invalid {name} "{value[name]}"',
+                            validator_id=self.id,
+                        )
+                    )
+                    continue
+                if not 0 <= v <= 65535:
                     reasons.append(
                         ValidationReason(
                             f'{name} "{v}" out of range 0-65535',
@@ -207,16 +215,19 @@ class SrvValueRfcValidator(ValueValidator):
                         )
                     )
             target = value.get('target')
+            reasons += _check_target_format(
+                target, _type, 'target', validator_id=self.id
+            )
             if target == '.':
                 for name, v in fields.items():
-                    if v is not None and v != 0:
+                    if v != 0:
                         reasons.append(
                             ValidationReason(
                                 f'{name} must be 0 when target is "."',
                                 validator_id=self.id,
                             )
                         )
-            elif target and fields['port'] == 0:
+            elif target and fields.get('port') == 0:
                 reasons.append(
                     ValidationReason(
                         'port 0 is reserved; must be > 0 when target is not "."',
