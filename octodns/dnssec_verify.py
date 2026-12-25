@@ -234,6 +234,20 @@ def _unproven(zone):
     unsigned = [
         server
         for server in zone.signed
+        if 'valid' not in zone.signers[id(server)].values()
+    ]
+    if unsigned:
+        return (
+            f'On {_list(_label(server) for server in unsigned)} the DNSKEY '
+            'records have no valid signature within its validity period, see '
+            'the dnskey-signature and signature-validity checks, so no DS '
+            'can be shown to work. Don\'t change the DS records at the '
+            'parent until the provider signs them again, then run --verify '
+            'again.'
+        )
+    unsigned = [
+        server
+        for server in zone.signed
         if any(
             value.sep and _eligible_key(value)
             for value in zone.served_keys(server).values()
@@ -970,7 +984,8 @@ class _Zone(object):
         # ``valid``, ``possible`` or None
         self.soa = {}
         # server id to the algorithms of its SOA record's signatures in
-        # their validity period that checked out
+        # their validity period, to ``valid`` when one checked out,
+        # ``possible`` when one couldn't be checked
         self.soa_algorithms = {}
         self.current = {}
         self.assessed = []
@@ -1017,11 +1032,15 @@ class _Zone(object):
                 if signs is not None:
                     signers[text] = signs
             self.signers[id(server)] = signers
-            self.soa_algorithms[id(server)] = {
-                rrsig.algorithm
-                for rrsig, result in results['soa']
-                if not _outside(rrsig, now) and result == 'valid'
-            }
+            algorithms = {}
+            for rrsig, result in results['soa']:
+                if _outside(rrsig, now):
+                    continue
+                if result == 'valid':
+                    algorithms[rrsig.algorithm] = 'valid'
+                elif result in (None, 'unsupported'):
+                    algorithms.setdefault(rrsig.algorithm, 'possible')
+            self.soa_algorithms[id(server)] = algorithms
             for policy in _POLICIES:
                 algorithms = _policy_algorithms(policy)
                 found = [
@@ -1126,13 +1145,28 @@ class _Zone(object):
                 serves.append(server)
         return signs, serves
 
+    def links(self, key, ds):
+        '''
+        Whether a DS is for one of the provider's keys, see
+        :func:`octodns.dnssec.ds_matches_key`, or through the served key it
+        matches, see :meth:`reports`, when their digest types differ. None
+        when that can't be told.
+        '''
+        match = ds_matches_key(self.zone_name, key, ds)
+        if match:
+            return True
+        for value in self.all_served().values():
+            if self.matches(value, ds):
+                return self.reports(key, value)
+        return match
+
     def in_use(self, ds):
-        # the keys the provider still has in use a DS points at
+        # the keys the provider still has in use a DS points at, or may
         return [
             key
             for key in self.keys or []
             if key['state'] not in ('retired', 'unpublished')
-            and ds_matches_key(self.zone_name, key, ds)
+            and self.links(key, ds) is not False
         ]
 
     def wanted(self):
@@ -1145,17 +1179,10 @@ class _Zone(object):
         ret = [ds for ds in self.anchor_ds if not self.anchoring(ds)[0]]
         if self.keys:
             for ds in self.parent_ds:
-                keys = [
-                    key
-                    for key in self.keys
-                    if ds_matches_key(self.zone_name, key, ds)
-                ]
+                keys = [key for key in self.keys if self.links(key, ds)]
                 if (
                     not keys
-                    and all(
-                        ds_matches_key(self.zone_name, key, ds) is False
-                        for key in self.keys
-                    )
+                    and all(self.links(key, ds) is False for key in self.keys)
                     and ds.digest_type in DnskeyValue.MATCH_DS_DIGEST_TYPES
                 ) or (
                     keys
@@ -1208,10 +1235,7 @@ class _Zone(object):
         ] + list(add)
         for ds in remove:
             for key in self.in_use(ds):
-                if not any(
-                    ds_matches_key(self.zone_name, key, other)
-                    for other in after
-                ):
+                if not any(self.links(key, other) for other in after):
                     return None
         return self.validators(after)
 
@@ -1824,9 +1848,7 @@ def _check_parent_ds_keys(zone, validates=False):
     unmatched = []
     unverified = []
     for ds in zone.parent_ds:
-        results = [
-            (key, ds_matches_key(zone.zone_name, key, ds)) for key in zone.keys
-        ]
+        results = [(key, zone.links(key, ds)) for key in zone.keys]
         keys = [key for key, match in results if match]
         if keys:
             matched[ds.to_rdata_text()] = keys
@@ -2502,10 +2524,7 @@ def _provider_mismatch(zone):
         return True
     return any(
         ds.digest_type in DnskeyValue.MATCH_DS_DIGEST_TYPES
-        and all(
-            ds_matches_key(zone.zone_name, key, ds) is False
-            for key in zone.keys
-        )
+        and all(zone.links(key, ds) is False for key in zone.keys)
         for ds in zone.parent_ds or []
     )
 
@@ -2720,8 +2739,7 @@ def _check_chain(zone):
         ds
         for ds in stale
         if any(
-            key['state'] == 'published'
-            and ds_matches_key(zone.zone_name, key, ds)
+            key['state'] == 'published' and zone.links(key, ds) is not False
             for key in zone.keys or []
         )
     ]
@@ -3015,12 +3033,21 @@ def _alone(zone, ds):
         ]
         if worst:
             found.setdefault(worst[0], []).append(_label(server))
+    unsigned = _unsigned_algorithm(zone, ds)
+    # a signature of the algorithm that couldn't be checked may be valid
+    for server in [
+        server
+        for server in unsigned
+        if zone.soa_algorithms[id(server)].get(ds.algorithm) == 'possible'
+    ]:
+        unsigned.remove(server)
+        if not any(_label(server) in servers for servers in found.values()):
+            found.setdefault('unverified', []).append(_label(server))
     ret = [
         (result, _ALONE[result].format(_list(found[result])))
         for result in _ALONE
         if result in found
     ]
-    unsigned = _unsigned_algorithm(zone, ds)
     if unsigned:
         ret.append(
             (
@@ -3047,7 +3074,7 @@ def _unsigned_algorithm(zone, ds):
     return [
         server
         for server in zone.signed
-        if ds.algorithm not in zone.soa_algorithms[id(server)]
+        if zone.soa_algorithms[id(server)].get(ds.algorithm) != 'valid'
     ]
 
 
@@ -3127,13 +3154,21 @@ def _check_proposed_ds(zone):
     tags = []
     failed = []
     unchecked = []
+    # the algorithms of the DS records held back only until the zone's
+    # records are signed with them, None once one's held back otherwise
+    waiting = set()
     for name, ds in candidates:
         reasons = _alone(zone, ds)
-        if [result for result, _ in reasons] == ['unverified']:
+        if {result for result, _ in reasons} == {'unverified'}:
             unchecked.append(f'{name} {reasons[0][1]}')
         elif reasons:
             failed.append(
                 f'{name} {" and ".join(reason for _, reason in reasons)}'
+            )
+            waiting.add(
+                ds.algorithm
+                if [result for result, _ in reasons] == ['algorithm']
+                else None
             )
         else:
             passed.append(ds)
@@ -3162,6 +3197,41 @@ def _check_proposed_ds(zone):
         # those
         return None, publishable, True
     label = 'key tag' if len(tags) == 1 else 'key tags'
+    algorithms = (
+        _list(str(algorithm) for algorithm in sorted(waiting))
+        if None not in waiting
+        else None
+    )
+    if not passed and algorithms:
+        return (
+            _check(
+                'proposed-ds',
+                'warning',
+                f'The zone\'s records aren\'t signed with algorithm '
+                f'{algorithms} yet on every nameserver',
+                f'{"; ".join(failed)}. Keep the DS records at the parent as '
+                'they are until the provider signs the zone\'s records with '
+                f'algorithm {algorithms} on every nameserver, then run '
+                '--verify again.',
+            ),
+            publishable,
+            True,
+        )
+    if not passed and len(waiting) > 1:
+        # some only wait for the zone's records to be signed
+        return (
+            _check(
+                'proposed-ds',
+                'warning',
+                'Some DS records can\'t be published yet',
+                f'{"; ".join(failed)}. Publishing one of these now could '
+                'make the zone [[bogus]]. Keep the DS records at the parent as '
+                'they are until what each needs is in place, then run '
+                '--verify again.',
+            ),
+            publishable,
+            True,
+        )
     if not passed:
         # different nameservers serving different key signing keys look like
         # more than one signer
@@ -3214,9 +3284,18 @@ def _check_proposed_ds(zone):
                 'The DS records to publish point at keys that sign the zone\'s '
                 f'keys, {label} {_list(tags)}, '
                 + (
-                    'some of the provider\'s don\'t'
-                    if zone.keys
-                    else 'some of the served key signing keys don\'t'
+                    'the zone\'s records aren\'t signed with algorithm '
+                    f'{algorithms} yet on every nameserver'
+                    if algorithms
+                    else (
+                        'some DS records can\'t be published yet'
+                        if len(waiting) > 1
+                        else (
+                            'some of the provider\'s don\'t'
+                            if zone.keys
+                            else 'some of the served key signing keys don\'t'
+                        )
+                    )
                 ),
                 f'{"; ".join(failed)}. Those are left out of what --verify says '
                 'to publish.',

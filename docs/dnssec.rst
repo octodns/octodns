@@ -1026,7 +1026,12 @@ The checks, by their ``id`` in the JSON output:
   <how-validation-is-simulated>`: a nameserver serving the zone unsigned
   fails every DS. In an algorithm rollover, a DS for a key algorithm no DS
   at the parent has also needs the SOA record signed with that algorithm
-  on every nameserver, see RFC 6781 section 4.1.4. ``ok`` when they pass, ``info`` when some don't, those are
+  on every nameserver, see RFC 6781 section 4.1.4; when that's all that
+  holds DS records back the summary says the zone's records aren't signed
+  with the algorithm yet, and to wait until they are, and when some are held
+  back for other reasons it reads ``Some DS records can't be published
+  yet``. A signature of that algorithm that couldn't be checked counts as
+  one that couldn't be checked, not as a missing one. ``ok`` when they pass, ``info`` when some don't, those are
   left out of ``--output-format records``, and ``warning`` when none does,
   or there's no DS record to publish: publishing one would make the zone
   bogus. When any of the provider's DS records, one at the parent already
@@ -1286,7 +1291,11 @@ Advice on DS records
     zone no worse on every nameserver for every validator policy. A DS that
     points at a key the provider still has in use is only removed when
     another DS for that key stays. A DS for a key the provider reports as
-    ``published`` is in use that way, pre-published for a rollover.
+    ``published`` is in use that way, pre-published for a rollover. A DS is
+    linked to one of the provider's keys directly or through the served key
+    it matches, so their digest types can differ; one that can't be linked
+    either way but has the tag and algorithm of a key the provider only
+    reports by other digest types may be in use and isn't removed.
   - A single-key rollover or repair: publishing one new DS, for a key with
     the SEP flag whose signature over the DNSKEY records checked out on
     every nameserver, not of a SHA-1 algorithm, that the provider has in
@@ -1326,7 +1335,8 @@ Advice on DS records
   zone unsigned, none answered enough, the nameservers disagree, a key
   change may still be reaching them, the fix needs more than one new DS at
   once, a signature couldn't be checked, the SOA record has no valid
-  signature, only a zone signing key signs the DNSKEY records, the zone's
+  signature, the DNSKEY records have no valid signature, only a zone
+  signing key signs them, the zone's
   records aren't signed with a new key's algorithm yet, or, when the
   dnskey-provider or parent-ds-keys check finds them apart, the provider's
   key list and what's served don't line up.
@@ -1428,9 +1438,10 @@ algorithm this dnspython can't check, ``dnssec.enabled`` is ``false``, a DNSSEC
 operation is in progress or the parent lookup failed, ``publishable_ds``
 lists the provider's DS records already at the parent, publishing those
 changes nothing. ``--output-format records`` only emits the provider's DS
-records in that list, the others are held back with ``--verify found the
-zone wouldn't validate with it on every nameserver`` or ``--verify
-couldn't check it``. The verdict is ``null`` without ``--verify``. With ``--output-format
+records in that list, the others are held back with ``--verify found it
+can't be published yet, see the checks above``, the zone wouldn't validate
+with it on every nameserver or its records aren't signed with its
+algorithm yet, or ``--verify couldn't check it``. The verdict is ``null`` without ``--verify``. With ``--output-format
 records`` the verdict and the summaries of any problems and warnings are
 comments at the top of the zone's block:
 

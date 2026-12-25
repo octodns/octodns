@@ -366,8 +366,8 @@ def _zone_records(zone_name, zone, check_parent, verify=False):
                     # under --verify only DS records it verified, or that are
                     # at the parent already, are emitted
                     blocker = (
-                        '--verify found the zone wouldn\'t validate with it on '
-                        'every nameserver'
+                        '--verify found it can\'t be published yet, see the '
+                        'checks above'
                         if zone['verdict']['ds_checked']
                         else '--verify couldn\'t check it'
                     )

@@ -1592,8 +1592,8 @@ class TestCmdDnssecVerify(TestCase):
         self.assertIs(True, verdict['ds_checked'])
         records = to_records(details, True, True)
         self.assertIn(
-            f'# not included: {VERIFY_DS.to_rdata_text()} --verify found the '
-            'zone wouldn\'t validate with it on every nameserver\n',
+            f'# not included: {VERIFY_DS.to_rdata_text()} --verify found it '
+            'can\'t be published yet, see the checks above\n',
             records,
         )
         self.assertEqual({}, safe_load(records) or {})
@@ -1612,8 +1612,8 @@ class TestCmdDnssecVerify(TestCase):
         )
         self.assertIn('# Nothing to publish.\n', records)
         self.assertIn(
-            f'# not included: {VERIFY_DS.to_rdata_text()} --verify found the '
-            'zone wouldn\'t validate with it on every nameserver\n',
+            f'# not included: {VERIFY_DS.to_rdata_text()} --verify found it '
+            'can\'t be published yet, see the checks above\n',
             records,
         )
         self.assertEqual({}, safe_load(records) or {})
@@ -1634,11 +1634,122 @@ class TestCmdDnssecVerify(TestCase):
         self.assertEqual([], verdict['publishable_ds'])
         records = to_records(details, True, True)
         self.assertIn(
-            f'# not included: {VERIFY_DS.to_rdata_text()} --verify found the '
-            'zone wouldn\'t validate with it on every nameserver\n',
+            f'# not included: {VERIFY_DS.to_rdata_text()} --verify found it '
+            'can\'t be published yet, see the checks above\n',
             records,
         )
         self.assertEqual({}, safe_load(records) or {})
+
+    def _rollover_records(
+        self,
+        served,
+        dnskey_signers,
+        soa_signers,
+        keys,
+        parent_ds,
+        unsupported=(),
+    ):
+        # the records output for a zone signed as given, see
+        # test_octodns_dnssec_verify, the target reporting keys
+        from test_octodns_dnssec_verify import (
+            ZONE,
+            ns2,
+            observed,
+            server,
+            signed_by,
+        )
+
+        from octodns import dnssec_verify
+
+        kwargs = signed_by(served, dnskey_signers, soa_signers)
+        real = dnssec_verify._validate
+
+        def validate(dnssec, rrset_, rrsig, keys_, now):
+            if rrsig.key_tag in unsupported:
+                return 'unsupported'
+            return real(dnssec, rrset_, rrsig, keys_, now)
+
+        with patch('octodns.dnssec_verify._validate', validate):
+            checks, verdict = dnssec_verify.evaluate(
+                ZONE,
+                observed(server(**kwargs), ns2(**kwargs)),
+                parent_ds=parent_ds,
+                keys=keys,
+                signing=True,
+                configured=True,
+                enabled=True,
+                in_progress=False,
+                now=VERIFY_NOW,
+            )
+        details = self._details([VERIFY_DS])
+        zone = details[ZONE]
+        zone['targets']['signer']['keys'] = [
+            {**key, 'parent_ds': [ds for ds in key['ds'] if ds in parent_ds]}
+            for key in keys
+        ]
+        zone['verdict'] = verdict
+        zone['checks'] = checks
+        return verdict, to_records(details, True, True)
+
+    @needs_cryptography
+    def test_to_records_algorithm_rollover(self):
+        from test_octodns_dnssec_verify import ds_for, make_key, provider_key
+
+        k8, k8b, z8 = make_key(8), make_key(8), make_key(8, flags=256)
+        a, z = make_key(), make_key(flags=256)
+        keys = [
+            provider_key(k8, 'active'),
+            provider_key(k8b, 'active'),
+            provider_key(z8, 'active'),
+            provider_key(a, 'active'),
+            provider_key(z, 'active'),
+        ]
+        served = (k8, k8b, z8, a, z)
+        # algorithm 13's signatures can't be checked: only the DS at the
+        # parent is emitted, the others couldn't be checked
+        verdict, records = self._rollover_records(
+            served,
+            (k8, k8b, a),
+            (z8, z),
+            keys,
+            [ds_for(k8)],
+            unsupported={ds_for(a).key_tag, ds_for(z).key_tag},
+        )
+        self.assertIs(False, verdict['ds_checked'])
+        for held in (k8b, a):
+            self.assertIn(
+                f'# not included: {ds_for(held).to_rdata_text()} --verify '
+                'couldn\'t check it\n',
+                records,
+            )
+        self.assertEqual(
+            ds_for(k8).digest, safe_load(records)['signed']['value']['digest']
+        )
+        # the zone's records aren't signed with algorithm 13 yet: that's
+        # the warning, 13's DS is held back
+        verdict, records = self._rollover_records(
+            (k8, z8, a, z),
+            (k8, a),
+            (z8,),
+            [
+                provider_key(k8, 'retired'),
+                provider_key(z8, 'active'),
+                provider_key(a, 'active'),
+                provider_key(z, 'active'),
+            ],
+            [ds_for(k8)],
+        )
+        self.assertIs(True, verdict['ds_checked'])
+        self.assertIn(
+            '# Warning: The zone\'s records aren\'t signed with algorithm 13 '
+            'yet on every\n# nameserver\n',
+            records,
+        )
+        self.assertIn(
+            f'# not included: {ds_for(a).to_rdata_text()} --verify found it '
+            'can\'t be published yet, see the checks above\n',
+            records,
+        )
 
     def test_to_records_unchecked(self):
         # without cryptography --verify can't check the DS records, the ones
