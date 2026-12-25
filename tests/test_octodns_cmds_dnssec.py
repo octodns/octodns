@@ -1584,6 +1584,57 @@ class TestCmdDnssecVerify(TestCase):
         )
 
     @needs_cryptography
+    def test_to_records_target_error(self):
+        # the provider's state asks for the DS to be withdrawn, then its keys
+        # can't be fetched: nothing new is published, the record is the
+        # parent's DS RRset as it is
+        import helpers
+
+        def said(details):
+            zone = details['signed.tests.']
+            return ' '.join(
+                [zone['verdict']['summary']]
+                + [check['detail'] or '' for check in zone['checks']]
+            ).lower()
+
+        state = {'signing': True, 'ds_withdrawal_requested': True}
+        reason = 'the provider\'s keys/state couldn\'t be read: signer'
+        with patch.object(
+            helpers.DnssecProvider,
+            '_dnssec_keys',
+            side_effect=TimeoutError('timed out'),
+        ):
+            details = self._details([UNVERIFIED], state=state)
+            empty = self._details([], state=state)
+        verdict = details['signed.tests.']['verdict']
+        self.assertIsNone(verdict['planned_ds'])
+        self.assertEqual([], verdict['publishable_ds'])
+        self.assertIn(reason, said(details))
+        records = to_records(details, True, True)
+        self.assertEqual(
+            {'signed': {'type': 'DS', 'value': UNVERIFIED}},
+            {
+                name: {**record, 'value': DsValue(record['value'])}
+                for name, record in safe_load(records).items()
+            },
+        )
+        # no DS at the parent: none to publish
+        verdict = empty['signed.tests.']['verdict']
+        self.assertIs(False, verdict['publish_ds'])
+        self.assertIsNone(verdict['planned_ds'])
+        self.assertEqual([], verdict['publishable_ds'])
+        self.assertIn(reason, said(empty))
+        self.assertEqual(
+            'skipped',
+            next(
+                check['status']
+                for check in empty['signed.tests.']['checks']
+                if check['id'] == 'proposed-ds'
+            ),
+        )
+        self.assertIsNone(safe_load(to_records(empty, True, True)))
+
+    @needs_cryptography
     def test_to_records_unsigned_server(self):
         # a nameserver serves the zone unsigned, no DS can vouch for it, and
         # no change is given: the record is the parent's DS RRset as it is
@@ -1822,6 +1873,36 @@ class TestCmdDnssecVerify(TestCase):
         verdict, records = self._rollover_records((a, z), (a,), (z,), keys, [])
         self.assertIs(True, verdict['publish_ds'])
         self.assertEqual({ds_for(a).to_rdata_text()}, values(records))
+        # the provider shows no keys, b's DS may be placed ahead of a switch
+        # to b: it's kept, its removal conditional
+        caveat = (
+            f'# kept: remove it only if no key rollover that needs it is '
+            f'under way: {ds_for(b).to_rdata_text()}\n'
+        )
+        verdict, records = self._rollover_records(
+            (a, z), (a,), (z,), [], [ds_for(a), ds_for(b)]
+        )
+        self.assertEqual(
+            {ds_for(a).to_rdata_text(), ds_for(b).to_rdata_text()},
+            values(records),
+        )
+        self.assertIn(caveat, records)
+        self.assertNotIn('left out', records)
+        # the two-step change: a's added, b's kept, its removal conditional
+        verdict, records = self._rollover_records(
+            (a, z), (a,), (z,), [], [ds_for(b)]
+        )
+        self.assertEqual(
+            {ds_for(a).to_rdata_text(), ds_for(b).to_rdata_text()},
+            values(records),
+        )
+        self.assertIn(
+            f'# kept: once the new DS is visible at the parent, remove it '
+            f'only if no key rollover that needs it is under way: '
+            f'{ds_for(b).to_rdata_text()}\n',
+            records,
+        )
+        self.assertNotIn('# remove once', records)
 
     @needs_cryptography
     def test_to_records_algorithm_rollover(self):

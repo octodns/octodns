@@ -470,11 +470,24 @@ def _zone_records(zone_name, zone, check_parent, verify=False):
         }
         publish = kept
         emitted = [ds for _, ds in publish]
+        # without the provider's keys removals are conditional, the record
+        # keeps them
+        conditional = verdict['conditional_removals']
+        when = (
+            'once the new DS is visible at the parent, '
+            if set(texts) - set(parent_texts)
+            else ''
+        )
         for ds in zone['parent_ds']:
             text = ds.to_rdata_text()
             if text not in texts:
                 pending.append(
                     f'# left out, --verify\'s plan removes it: {text}'
+                )
+            elif text in conditional:
+                pending.append(
+                    f'# kept: {when}remove it only if no key rollover that '
+                    f'needs it is under way: {text}'
                 )
             elif ds not in emitted:
                 pending.append(f'# kept, the parent has it: {text}')

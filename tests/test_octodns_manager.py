@@ -4688,6 +4688,7 @@ zones:
             configured=True,
             in_progress=False,
             ds_blocker=None,
+            unreadable=None,
         )
 
         def verified(zone_name, **state):
@@ -4725,6 +4726,7 @@ zones:
             kwargs = verified('signed.tests.', signing=True)
         self.assertIsNone(kwargs['keys'])
         self.assertIsNone(kwargs['signing'])
+        self.assertEqual(['signer'], kwargs['unreadable'])
         self.assertIsNone(kwargs['parent_ds'])
         self.assertEqual(
             'All nameservers failed to answer the query.',

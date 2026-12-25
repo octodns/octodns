@@ -1511,7 +1511,15 @@ records <advice-on-ds-records>`: the parent's DS records plus the DS it
 publishes, or, for a change that only removes, less those it removes.
 ``null`` when there's no change to make now, or no DS at the parent.
 ``planned_removals`` lists the DS records to remove once the new one is
-visible, after which ``--verify`` is to be run again.
+visible, after which ``--verify`` is to be run again. When the provider's
+keys aren't known, a DS that looks unused may be placed ahead of a key
+rollover, so the change's removals, now or after its next step, are
+conditional: ``conditional_removals`` lists them, ``planned_ds`` keeps
+them and ``planned_removals`` doesn't list them. When a signing target's
+keys or state couldn't be read, the checks give no change to make and
+nothing new to publish: ``planned_ds`` is ``null``, ``publishable_ds``
+lists only DS records already at the parent, ``publish_ds`` isn't
+``true``, and the checks say the provider's keys/state couldn't be read.
 
 ``--output-format records`` writes a complete DS RRset, so under
 ``--verify`` it never leaves out a DS that's at the parent unless the
@@ -1522,8 +1530,11 @@ holds the provider's DS records in ``publishable_ds``, only when
 records. A publish then remove change gives the intermediate set, both
 the old and new DS records, with a comment naming those to remove once the
 new one is visible; a DS removed by a change that only removes is left out
-with a comment; any other parent DS, the provider's or not, is kept with
-``kept, the parent has it``. The provider's other DS records are held back
+with a comment; a conditional removal is kept with ``kept: remove it only
+if no key rollover that needs it is under way``, after ``once the new DS is
+visible at the parent`` when the change publishes one first; any other
+parent DS, the provider's or not, is kept with ``kept, the parent has
+it``. The provider's other DS records are held back
 with ``--verify found it`` and the reason from ``held_ds``, else ``--verify
 found it can't be published yet, see the checks above``, ``--verify
 couldn't check it`` or ``--verify gives no change that adds it now``.

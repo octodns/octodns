@@ -81,6 +81,15 @@ _WAIT_DS = (
 _REMOVAL_OK = ('DS withdrawal requested', 'the target isn\'t signing')
 
 
+def _blocker_says(zone, sep=' '):
+    '''
+    What holds DS changes back, see ``_Zone.ds_blocker``, as a clause.
+    '''
+    if zone.unreadable:
+        return zone.ds_blocker
+    return f'the provider\'s state says{sep}{zone.ds_blocker}'
+
+
 def _ds_advice(zone, advice, remove=False, emergency=False, alternative=None):
     '''
     Every instruction to publish, replace or remove a DS record at the
@@ -121,10 +130,10 @@ def _ds_advice(zone, advice, remove=False, emergency=False, alternative=None):
         if emergency:
             hold += ' Removing the DS at the parent is what resolves it.'
     elif zone.ds_blocker:
+        says = _blocker_says(zone)
         hold = (
-            f'The provider\'s state says {zone.ds_blocker}: don\'t change DS '
-            'records at the parent until that\'s resolved, then run --verify '
-            'again.'
+            f'{says[0].upper()}{says[1:]}: don\'t change DS records at the '
+            'parent until that\'s resolved, then run --verify again.'
         ) + (way_out if emergency else '')
     else:
         return advice
@@ -931,10 +940,20 @@ class _Zone(object):
         in_progress=None,
         configured=False,
         ds_blocker=None,
+        unreadable=None,
     ):
         self.zone_name = zone_name
-        # why the provider's state says not to publish a DS record
-        self.ds_blocker = ds_blocker
+        # the signing targets whose keys or state couldn't be read, nothing
+        # new is published and DS records aren't changed then
+        self.unreadable = unreadable
+        # why the provider's state says not to publish a DS record, or that
+        # it couldn't be read
+        self.ds_blocker = (
+            'the provider\'s keys/state couldn\'t be read: '
+            f'{_list(unreadable)}'
+            if unreadable
+            else ds_blocker
+        )
         # the provider's state comes from octoDNS's config
         self.configured = configured
         self.observed = observed
@@ -1763,8 +1782,7 @@ def _check_parent_ds(zone, parent_ds_error, method):
             no_ds,
             'Until the parent publishes a DS record for one of the zone\'s '
             'keys, resolvers treat the zone as [[insecure]]. Don\'t publish a '
-            'DS record, the provider\'s state says: '
-            f'{zone.ds_blocker}.',
+            f'DS record, {_blocker_says(zone, ": ")}.',
         )
     if zone.signed or zone.signing:
         if zone.keys_hidden and zone.proposed:
@@ -4125,8 +4143,7 @@ def _verdict_summary(zone, checks):
             )
         elif zone.ds_blocker:
             next_step = (
-                'Don\'t publish a DS record, the provider\'s state says: '
-                f'{zone.ds_blocker}.'
+                f'Don\'t publish a DS record, {_blocker_says(zone, ": ")}.'
             )
         elif blockers:
             return (
@@ -4218,6 +4235,7 @@ def evaluate(
     now=None,
     in_progress=None,
     ds_blocker=None,
+    unreadable=None,
 ):
     '''
     Run the checks on what :func:`observe` saw, see :func:`verify_zone`
@@ -4246,10 +4264,25 @@ def evaluate(
         in_progress=in_progress,
         configured=configured,
         ds_blocker=ds_blocker,
+        unreadable=unreadable,
     )
     dnssec = _load_dnssec() if zone.signed else None
     zone.prepare(dnssec, now)
     proposed, publishable, ds_checked = _check_proposed_ds(zone)
+    if unreadable:
+        # with a signing target's keys or state unknown nothing new is
+        # publishable
+        at_parent = {ds.to_rdata_text() for ds in parent_ds or []}
+        publishable = [text for text in publishable if text in at_parent]
+        if proposed and proposed['status'] == 'ok':
+            proposed = _check(
+                'proposed-ds',
+                'skipped',
+                'No DS record to publish was checked',
+                f'{_blocker_says(zone)[0].upper()}'
+                f'{_blocker_says(zone)[1:]}. Run --verify again once they '
+                'can be.',
+            )
     zone.proposed = publishable if ds_checked else None
 
     checks = [
@@ -4282,13 +4315,19 @@ def evaluate(
     checks = [check for check in checks if check is not None]
     status, summary, publish_ds = _verdict(zone, checks)
     # the parent's DS RRset after the change's next step, see _action, and
-    # what's to be removed after that
+    # what's to be removed after that. Without the provider's keys a removal
+    # is only made if no key rollover that needs the DS is under way, see
+    # _plan_advice, so the set keeps it and it's listed as conditional
     action = _action(zone) if zone.parent_ds else None
     planned_ds = None
     planned_removals = []
+    conditional_removals = []
     if action:
         add, remove = action
-        if add:
+        if not zone.keys:
+            planned = list(zone.parent_ds) + list(add)
+            conditional_removals = [ds.to_rdata_text() for ds in remove]
+        elif add:
             planned = list(zone.parent_ds) + list(add)
             planned_removals = [ds.to_rdata_text() for ds in remove]
         else:
@@ -4311,6 +4350,7 @@ def evaluate(
         'held_ds': zone.held if ds_checked else {},
         'planned_ds': planned_ds,
         'planned_removals': planned_removals,
+        'conditional_removals': conditional_removals,
         'linked_ds': {
             ds.to_rdata_text(): [
                 other.to_rdata_text()
@@ -4340,6 +4380,7 @@ def verify_zone(
     now=None,
     in_progress=None,
     ds_blocker=None,
+    unreadable=None,
 ):
     '''
     Check a zone's DNSSEC setup with live DNS queries, see :func:`observe`,
@@ -4385,6 +4426,10 @@ def verify_zone(
                        :meth:`octodns.provider.base.BaseProvider.dnssec_ds_blocker`,
                        None when it doesn't.
     :type ds_blocker: str or None
+    :param unreadable: The signing targets whose keys or state couldn't be
+                       read. With any, the checks give no change to make and
+                       nothing new to publish, they say why instead.
+    :type unreadable: list[str] or None
 
     :return: The checks and the verdict. Each check is a dict with **id**,
              a stable identifier, **status**, one of ``problem``,
@@ -4408,8 +4453,13 @@ def verify_zone(
              match, each to the DS records, RDATA text, of the provider's
              keys it matches, **planned_ds**, the parent's DS RRset, RDATA
              text, after the next step of the change the checks give, None
-             when there's none to make now or no DS at the parent, and
-             **planned_removals**, the DS records to remove after that step.
+             when there's none to make now or no DS at the parent,
+             **planned_removals**, the DS records to remove after that step,
+             and **conditional_removals**, when the provider's keys aren't
+             known, the DS records the change would remove, now or after
+             that step, only if no key rollover that needs them is under
+             way: planned_ds keeps them and planned_removals doesn't list
+             them.
              See the DNSSEC docs for every check.
     :rtype: tuple(list[dict], dict)
 
@@ -4446,4 +4496,5 @@ def verify_zone(
         now=now,
         in_progress=in_progress,
         ds_blocker=ds_blocker,
+        unreadable=unreadable,
     )

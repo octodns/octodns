@@ -4462,23 +4462,39 @@ class TestEvaluateProperties(TestCase):
             # (l) the record is the parent's DS RRset, plus the plan's
             # addition, less its removals when it adds nothing, and that
             # leaves the zone no worse, the servers that weren't checked
-            # included
+            # included. Without the provider's keys removals are conditional
+            # and the record keeps every DS the parent has
             rendered = (
                 verdict['planned_ds']
                 if verdict['planned_ds'] is not None
                 else sorted(present)
             )
+            hidden_keys = not providers[provider]
+            if hidden_keys:
+                self.assertTrue(present <= set(rendered), case)
+                self.assertEqual([], verdict['planned_removals'], case)
+            else:
+                self.assertEqual([], verdict['conditional_removals'], case)
             if verdict['planned_ds'] is not None:
                 self.assertEqual(1, len(plans), case)
                 adds, removes = next(iter(plans))
                 self.assertEqual(
-                    sorted(present | adds if adds else present - removes),
+                    sorted(
+                        present | adds
+                        if adds or hidden_keys
+                        else present - removes
+                    ),
                     sorted(rendered),
                     case,
                 )
                 self.assertEqual(
-                    sorted(removes if adds else ()),
+                    sorted(removes if adds and not hidden_keys else ()),
                     sorted(verdict['planned_removals']),
+                    case,
+                )
+                self.assertEqual(
+                    sorted(removes if hidden_keys else ()),
+                    sorted(verdict['conditional_removals']),
                     case,
                 )
             if parent_ds:
@@ -5200,6 +5216,73 @@ class TestEvaluateNarrowAdvice(TestCase):
             'there.',
             checks['chain']['detail'],
         )
+
+    def test_conditional_removals(self):
+        # without the provider's keys a removal is only made if no rollover
+        # needs the DS, so the parent's DS RRset after the step keeps it
+        a, b, z = self.a, self.b, self.z
+
+        def texts(dss):
+            return [ds.to_rdata_text() for ds in dss]
+
+        def values(texts_):
+            return [DsValue(DsValue.from_rdata_text(t)) for t in texts_]
+
+        def secure(ds_set, obs):
+            return all(
+                result == 'secure'
+                for results in _oracle(ds_set, obs).values()
+                for result in results
+            )
+
+        now = self.both((a, z), (a,), (z,))
+        # after the scheduled switch to b
+        switched = self.both((b, z), (b,), (z,))
+        for keys in (None, []):
+            # b's DS placed ahead of a switch to it
+            _, verdict, _ = self.configured(
+                now, parent_ds=[ds_for(a), ds_for(b)], keys=keys
+            )
+            self.assertEqual(
+                texts([ds_for(a), ds_for(b)]), verdict['planned_ds']
+            )
+            self.assertEqual([], verdict['planned_removals'])
+            self.assertEqual(
+                texts([ds_for(b)]), verdict['conditional_removals']
+            )
+            planned = values(verdict['planned_ds'])
+            self.assertTrue(secure(planned, now))
+            self.assertTrue(secure(planned, switched))
+            # had b's been left out the switch would break the zone
+            self.assertFalse(secure([ds_for(a)], switched))
+            # the two-step change, a's added, b's removal conditional
+            _, verdict, _ = self.configured(
+                now, parent_ds=[ds_for(b)], keys=keys
+            )
+            self.assertEqual(
+                texts([ds_for(b), ds_for(a)]), verdict['planned_ds']
+            )
+            self.assertEqual([], verdict['planned_removals'])
+            self.assertEqual(
+                texts([ds_for(b)]), verdict['conditional_removals']
+            )
+            planned = values(verdict['planned_ds'])
+            self.assertTrue(secure(planned, now))
+            self.assertTrue(secure(planned, switched))
+        # with the provider's keys the removals are made
+        provider = [provider_key(a, 'active'), provider_key(z, 'active')]
+        _, verdict, _ = self.configured(
+            now, parent_ds=[ds_for(a), ds_for(b)], keys=provider
+        )
+        self.assertEqual(texts([ds_for(a)]), verdict['planned_ds'])
+        self.assertEqual([], verdict['planned_removals'])
+        self.assertEqual([], verdict['conditional_removals'])
+        _, verdict, _ = self.configured(
+            now, parent_ds=[ds_for(b)], keys=provider
+        )
+        self.assertEqual(texts([ds_for(b), ds_for(a)]), verdict['planned_ds'])
+        self.assertEqual(texts([ds_for(b)]), verdict['planned_removals'])
+        self.assertEqual([], verdict['conditional_removals'])
 
     def test_expired_soa_with_stale_ds(self):
         # the keys line up, the SOA's signature has expired and the parent's

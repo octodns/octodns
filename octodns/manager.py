@@ -2148,14 +2148,20 @@ class Manager(object):
         '''
         Add the live checks and verdict to a zone's :meth:`dnssec_details`
         entry, with the provider's keys and state when every target's are
-        known.
+        known. When any target's couldn't be read the checks give no change
+        to make and nothing new to publish.
         '''
         targets = details['targets'].values()
+        unreadable = [
+            target_id
+            for target_id, target in details['targets'].items()
+            if target['error']
+        ]
         keys = None
         signing = None
         in_progress = None
         ds_blocker = None
-        if targets and not any(target['error'] for target in targets):
+        if targets and not unreadable:
             keys = [key for target in targets for key in target['keys']]
             signing = self._dnssec_any(targets, 'signing')
             in_progress = self._dnssec_any(targets, 'in_progress')
@@ -2183,6 +2189,7 @@ class Manager(object):
             configured=True,
             in_progress=in_progress,
             ds_blocker=ds_blocker,
+            unreadable=unreadable or None,
         )
 
     @staticmethod
