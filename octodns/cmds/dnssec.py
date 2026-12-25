@@ -194,12 +194,6 @@ def to_text(details, check_parent):
                     if comment:
                         line += f' ; {"; ".join(comment)}'
                     lines.append(line)
-                if key['ds']:
-                    warning = DnskeyValue.ds_algorithm_warning(
-                        key['key_tag'], key['algorithm']
-                    )
-                    if warning:
-                        lines.append(f'      WARNING: {warning}')
                 # the parent's DS records for the key that aren't shown
                 # above, other digest types or a key without computed DS
                 for ds in key['parent_ds'] or []:
@@ -208,6 +202,13 @@ def to_text(details, check_parent):
                             f'      {zone_name} IN DS {ds.to_rdata_text()} '
                             '; at parent'
                         )
+                # after every DS shown for the key, the parent's included
+                if key['ds'] or key['parent_ds']:
+                    warning = DnskeyValue.ds_algorithm_warning(
+                        key['key_tag'], key['algorithm']
+                    )
+                    if warning:
+                        lines.append(f'      WARNING: {warning}')
 
         unmatched = zone['parent_ds_unmatched']
         if unmatched:

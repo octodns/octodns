@@ -4541,12 +4541,15 @@ zones:
         # verifiable or not
         unverified = [ds(1000, 13, 1, 'dd' * 20), ds(1000, 13, 4, 'ee' * 48)]
         # the key's tag, algorithm and digest type with another digest,
-        # another key's tag with a different algorithm, and a digest type
-        # nothing can verify for no key's tag
+        # another key's tag with a different algorithm, a digest type
+        # nothing can verify for no key's tag, and the key's tag, algorithm
+        # and unverifiable digest type with another digest than the DS the
+        # provider reported, compared directly
         unmatched = [
             ds(1000, 13, 2, 'ab' * 32),
             ds(2000, 13, 4, 'cd' * 48),
             ds(3000, 13, 3, 'ff' * 32),
+            ds(1000, 13, 3, 'fe' * 32),
         ]
         parent = [
             unmatched[0],
@@ -4557,6 +4560,7 @@ zones:
             unverified[1],
             unmatched[1],
             unmatched[2],
+            unmatched[3],
         ]
         resolve_mock.return_value = [
             Rdata_from_text('IN', 'DS', ds.to_rdata_text()) for ds in parent

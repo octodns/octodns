@@ -1898,14 +1898,17 @@ class Manager(object):
           is.
         - **parent_ds_unverified**: The entries of ``parent_ds`` that refer to
           none of the keys in ``targets`` but couldn't be fully checked: those
-          with the key tag and algorithm of a key and a digest type that
-          can't be verified, see
+          with the key tag and algorithm of a key with a ``dnskey`` and a
+          digest type that can't be verified, see
           :meth:`octodns.record.dnskey.DnskeyValue.matches_ds`, those with
           the key tag and algorithm of a key without a ``dnskey`` but a digest
           type it has no DS for, and all of them when a target has an
-          ``error``, since its keys aren't known. A DS with a digest type that
-          can't be verified and no key's tag and algorithm is in
-          ``parent_ds_unmatched``. None when ``parent_ds`` is.
+          ``error``, since its keys aren't known. A key without a ``dnskey``
+          is compared by its DS records directly, whatever their digest type,
+          so a DS with its tag, algorithm and a digest type it has a DS for
+          but another digest is in ``parent_ds_unmatched``. So is a DS with a
+          digest type that can't be verified and no key's tag and algorithm.
+          None when ``parent_ds`` is.
         - **parent_zone**: The IDNA encoded name of the zone the DS records
           are published in: the closest enclosing zone in the config, after
           dynamic zone expansion, when there is one, otherwise the zone's

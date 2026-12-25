@@ -489,11 +489,14 @@ Parent DS records matching none of these keys
   digest type.
 
 Parent DS records that can't be checked against these keys
-  DS records with the key tag and algorithm of a reported key and a digest
-  type that octoDNS can't verify. It can verify SHA-1 (1), SHA-256 (2), and
-  SHA-384 (4). For a key without a DNSKEY, a
-  parent DS that matches the key's tag and algorithm but uses a digest type
-  the provider reported no DS for also lands here.
+  DS records with the key tag and algorithm of a reported key that octoDNS
+  can't check against it. For a key with a DNSKEY, that's a DS with a digest
+  type octoDNS can't compute: it can compute SHA-1 (1), SHA-256 (2), and
+  SHA-384 (4). For a key without a DNSKEY, octoDNS compares the parent's DS
+  with the DS records the provider reported, whatever their digest type, so
+  a parent DS lands here only when the provider reported no DS of its digest
+  type. One with a digest type the provider did report and a different
+  digest matches none of the keys.
 
 JSON output
 ...........

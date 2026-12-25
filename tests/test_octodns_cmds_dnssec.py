@@ -499,6 +499,28 @@ Publish a DS record at the parent only when its target is signing the zone, its 
             to_text(details, False),
         )
 
+        # a key whose only DS shown is the parent's, e.g. a ZSK, gets the
+        # warning after it, a key with no DS shown gets none
+        parent_only = self._details([], keys=keys, check_parent=False)
+        shown = parent_only['signed.tests.']['targets']['signer']['keys']
+        shown[0]['ds'] = []
+        shown[0]['parent_ds'] = [rsasha1]
+        shown[1]['ds'] = []
+        shown[1]['parent_ds'] = []
+        text = to_text(parent_only, False)
+        self.assertIn(
+            f"""    Key ksk, key tag 1000, algorithm 5, state unknown
+      DNSKEY not available from the provider
+      signed.tests. IN DS {rsasha1.to_rdata_text()} ; at parent
+      WARNING: key tag 1000 uses RSASHA1 (algorithm 5), which RFC 9905 says not to publish DS records for; move the zone to a current algorithm such as 13
+    Key ksk, key tag 2000, algorithm 7, state unknown
+      DNSKEY not available from the provider
+    Key ksk, key tag 3000, algorithm 8, state unknown
+""",
+            text,
+        )
+        self.assertEqual(1, text.count('WARNING'))
+
         # the JSON output is unchanged, the DS records are all there
         data = to_json(details)
         self.assertEqual(
