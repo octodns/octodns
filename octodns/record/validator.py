@@ -442,3 +442,28 @@ class ValueValidator:
         punctuation should be stable across releases.
         '''
         return []
+
+
+class ValuesRequiredValidator(ValueValidator):
+    '''
+    Checks that a record has at least one value. The per-value validators
+    iterate over the values, so they have nothing to report when there are
+    none.
+
+    Enabled as part of the ``strict`` validator set::
+
+      manager:
+        enabled:
+          - strict
+    '''
+
+    def validate(self, value_cls, data, _type):
+        if not data:
+            return [ValidationReason('missing value(s)', validator_id=self.id)]
+        return []
+
+
+# Shared by the value types whose own validators only check individual values
+values_required_validator = ValuesRequiredValidator(
+    'values-required', sets={'strict'}
+)

@@ -19,7 +19,12 @@ from .target import (
     _check_target_not_ip,
     _check_target_trailing_dot,
 )
-from .validator import RecordValidator, ValidationReason, ValueValidator
+from .validator import (
+    RecordValidator,
+    ValidationReason,
+    ValueValidator,
+    values_required_validator,
+)
 
 
 class SrvNameValidator(RecordValidator):
@@ -267,6 +272,7 @@ class SrvValueNotIpValidator(ValueValidator):
 
 class SrvValue(EqualityTupleMixin, dict):
     VALIDATORS = [
+        values_required_validator,
         SrvValueValidator('srv-value', sets={'legacy'}),
         SrvValueRfcValidator('srv-value-rfc', sets={'strict'}),
         SrvValueNotIpValidator(
