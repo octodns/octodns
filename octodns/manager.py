@@ -16,7 +16,7 @@ from sys import stdout
 
 from . import __version__
 from .deprecation import deprecated
-from .idna import IdnaDict, idna_decode, idna_encode
+from .idna import IdnaDict, idna_decode, idna_encode, idna_lower
 from .merge import REGISTRY as merger_registry
 from .merge.base import BaseMerger
 from .processor.arpa import AutoArpa
@@ -208,7 +208,7 @@ class Manager(object):
             # always decode, it makes sure that any idna in the name is valid
             decoded = idna_decode(encoded)
             existing = configured_zones.setdefault(encoded, name)
-            if existing.lower() != name.lower():
+            if idna_lower(existing) != idna_lower(name):
                 raise ManagerException(
                     f'"{decoded}" configured both in utf-8 and idna "{encoded}"'
                 )

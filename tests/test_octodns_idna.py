@@ -4,7 +4,13 @@
 
 from unittest import TestCase
 
-from octodns.idna import IdnaDict, IdnaError, idna_decode, idna_encode
+from octodns.idna import (
+    IdnaDict,
+    IdnaError,
+    idna_decode,
+    idna_encode,
+    idna_lower,
+)
 
 
 class TestIdna(TestCase):
@@ -51,6 +57,36 @@ class TestIdna(TestCase):
     def test_case_insensitivity(self):
         self.assertEqual('zajęzyk.pl.', idna_decode('XN--ZAJZYK-Y4A.PL.'))
         self.assertEqual('xn--zajzyk-y4a.pl.', idna_encode('ZajęzyK.Pl.'))
+
+    def test_sigma(self):
+        # uppercase sigma is always σ, no matter what's around it
+        for name, expected in (
+            ('ΑΣ', 'xn--mxa0b'),
+            ('ΑΣ.', 'xn--mxa0b.'),
+            ('ΑΣ.gr.', 'xn--mxa0b.gr.'),
+            ('ΑΣ.foo', 'xn--mxa0b.foo'),
+            ('foo.ΑΣ', 'foo.xn--mxa0b'),
+            ('ΑΣ.1.gr.', 'xn--mxa0b.1.gr.'),
+            ('*.ΑΣ', '*.xn--mxa0b'),
+            ('_foo.ΑΣ', '_foo.xn--mxa0b'),
+            # followed by something other than a letter
+            ('ΑΣ-1.gr.', idna_encode('ασ-1.gr.')),
+        ):
+            self.assertEqual(expected, idna_encode(name), name)
+            # already utf8, should end up as the same name
+            self.assertEqual(idna_decode(expected), idna_decode(name), name)
+
+        # lowercase is as-is, σ and ς are different names
+        self.assertIdna('ασ', 'xn--mxa0b')
+        self.assertIdna('ας', 'xn--mxa8a')
+        self.assertIdna('ας.gr.', 'xn--mxa8a.gr.')
+        self.assertIdna('foo.ας', 'foo.xn--mxa8a')
+
+    def test_lower(self):
+        self.assertEqual('', idna_lower(''))
+        self.assertEqual('*._foo.unit.tests.', idna_lower('*._Foo.Unit.TESTS.'))
+        self.assertEqual('déjà.ασ', idna_lower('DÉJÀ.ΑΣ'))
+        self.assertEqual('ας', idna_lower('Ας'))
 
     def test_repeated_encode_decoded(self):
         self.assertEqual(
@@ -119,6 +155,16 @@ class TestIdnaDict(TestCase):
 
         # smoke test of repr
         d.__repr__()
+
+    def test_sigma(self):
+        d = IdnaDict({'ΑΣ': 42, 'ας': 43})
+        self.assertEqual(2, len(d))
+        self.assertEqual(42, d['ΑΣ'])
+        self.assertEqual(42, d['ασ'])
+        self.assertEqual(42, d['xn--mxa0b'])
+        self.assertEqual(43, d['ας'])
+        self.assertEqual(43, d['xn--mxa8a'])
+        self.assertEqual(['ασ', 'ας'], list(d.decoded_keys()))
 
     def test_keys(self):
         d = IdnaDict(self.normal)
