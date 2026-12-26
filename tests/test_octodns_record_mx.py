@@ -211,6 +211,19 @@ class TestRecordMx(TestCase):
             )
         self.assertEqual(['invalid preference "nope"'], ctx.exception.reasons)
 
+        # invalid preference given as the legacy priority
+        with self.assertRaises(ValidationError) as ctx:
+            Record.new(
+                self.zone,
+                '',
+                {
+                    'type': 'MX',
+                    'ttl': 600,
+                    'value': {'priority': 'nope', 'value': 'foo.bar.com.'},
+                },
+            )
+        self.assertEqual(['invalid preference "nope"'], ctx.exception.reasons)
+
         # missing exchange
         with self.assertRaises(ValidationError) as ctx:
             Record.new(

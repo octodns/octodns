@@ -53,7 +53,7 @@ class UriValueValidator(ValueValidator):
                 reasons.append(
                     ValidationReason('missing priority', validator_id=self.id)
                 )
-            except ValueError:
+            except (ValueError, TypeError):
                 reasons.append(
                     ValidationReason(
                         f'invalid priority "{value["priority"]}"',
@@ -66,7 +66,7 @@ class UriValueValidator(ValueValidator):
                 reasons.append(
                     ValidationReason('missing weight', validator_id=self.id)
                 )
-            except ValueError:
+            except (ValueError, TypeError):
                 reasons.append(
                     ValidationReason(
                         f'invalid weight "{value["weight"]}"',
@@ -132,7 +132,7 @@ class UriValueRfcValidator(ValueValidator):
                                 validator_id=self.id,
                             )
                         )
-            if 'target' not in value:
+            if value.get('target') is None:
                 reasons.append(
                     ValidationReason('missing target', validator_id=self.id)
                 )

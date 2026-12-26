@@ -30,21 +30,19 @@ class MxValueValidator(ValueValidator):
     def validate(self, value_cls, data, _type):
         reasons = []
         for value in data:
-            try:
+            if 'preference' in value or 'priority' in value:
+                raw = value.get('preference', value.get('priority'))
                 try:
-                    int(value['preference'])
-                except KeyError:
-                    int(value['priority'])
-            except KeyError:
+                    int(raw)
+                except (ValueError, TypeError):
+                    reasons.append(
+                        ValidationReason(
+                            f'invalid preference "{raw}"', validator_id=self.id
+                        )
+                    )
+            else:
                 reasons.append(
                     ValidationReason('missing preference', validator_id=self.id)
-                )
-            except ValueError:
-                reasons.append(
-                    ValidationReason(
-                        f'invalid preference "{value["preference"]}"',
-                        validator_id=self.id,
-                    )
                 )
             exchange = None
             try:
