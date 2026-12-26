@@ -402,3 +402,57 @@ class TestSpfDnsLookupProcessor(TestCase):
         with self.assertRaises(SpfDnsLookupException):
             processor.process_source_zone(zone, None)
         resolver_mock.assert_called_with('example.com', 'TXT')
+
+    @patch('dns.resolver.resolve')
+    def test_processor_with_qualifiers(self, resolver_mock):
+        processor = SpfDnsLookupProcessor('test')
+
+        def build_zone(value):
+            zone = Zone('unit.tests.', [])
+            zone.add_record(
+                Record.new(
+                    zone, '', {'type': 'TXT', 'ttl': 86400, 'value': value}
+                )
+            )
+            return zone
+
+        txt_value_mock = MagicMock()
+        for qualifier in ('+', '-', '~', '?'):
+            # 10 lookups is fine
+            mechanisms = f'{qualifier}a {qualifier}mx:example.com ' * 5
+            zone = build_zone(f'v=spf1 {mechanisms}~all')
+            self.assertEqual(zone, processor.process_source_zone(zone, None))
+
+            # 11 is too many
+            zone = build_zone(
+                f'v=spf1 {mechanisms}{qualifier}exists:example.com ~all'
+            )
+            with self.assertRaises(SpfDnsLookupException):
+                processor.process_source_zone(zone, None)
+
+            # ptr is deprecated
+            zone = build_zone(f'v=spf1 {qualifier}ptr ~all')
+            with self.assertRaises(SpfValueException):
+                processor.process_source_zone(zone, None)
+
+            # includes are followed
+            zone = build_zone(f'v=spf1 {qualifier}include:example.com ~all')
+            resolver_mock.reset_mock()
+            txt_value_mock.to_text.return_value = f'"v=spf1 {mechanisms}-all"'
+            resolver_mock.return_value = [txt_value_mock]
+            with self.assertRaises(SpfDnsLookupException):
+                processor.process_source_zone(zone, None)
+            resolver_mock.assert_called_once_with('example.com', 'TXT')
+
+    def test_all_is_not_a_lookup(self):
+        processor = SpfDnsLookupProcessor('test')
+        record = Record.new(
+            Zone('unit.tests.', []),
+            '',
+            {'type': 'TXT', 'ttl': 86400, 'value': 'v=spf1 a mx all'},
+        )
+
+        for term in ('all', '+all', '-all', '~all', '?all'):
+            self.assertEqual(
+                2, processor._check_dns_lookups(record, [f'v=spf1 a mx {term}'])
+            )
