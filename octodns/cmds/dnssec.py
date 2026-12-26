@@ -327,7 +327,7 @@ def _zone_records(zone_name, zone, check_parent):
     if several and emitted:
         if unread:
             disagreement = (
-                'not every target\'s DNSSEC details could be had, so they '
+                'not every target\'s DNSSEC details could be read, so they '
                 'can\'t be checked for the same DS records'
             )
         elif any(ds in emitted for ds in blocked):

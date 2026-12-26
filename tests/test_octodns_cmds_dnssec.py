@@ -1119,7 +1119,7 @@ dnssec:
         # a target that couldn't be read
         records = output(broken=broken)
         self.assertIn(
-            '# No record: not every target\'s DNSSEC details could be had, so '
+            '# No record: not every target\'s DNSSEC details could be read, so '
             'they can\'t be\n'
             '# checked for the same DS records. octoDNS doesn\'t support '
             'signing a zone at\n'

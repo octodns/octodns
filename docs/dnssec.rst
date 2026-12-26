@@ -620,7 +620,7 @@ its reason, using the same wording as the text output:
        key_tag: 55648
 
 A zone with nothing to publish gets comments only, in its parent's group,
-saying why: no signing targets, a target whose details couldn't be had, with
+saying why: no signing targets, a target whose details couldn't be read, with
 the error, a target with no keys yet, a target whose keys have no DS record,
 or the reason for each DS:
 
@@ -646,7 +646,7 @@ a note naming it, also when another target has DS records:
    # SEP flag, key-signing keys, get one).
 
 With several signing targets, a zone only gets a record when every target's
-details could be had and they all report the same DS records to publish, with
+details could be read and they all report the same DS records to publish, with
 no target holding any of them back, for example targets that share the same
 keys. The comments then name each target and its keys, and each DS that isn't
 included names its target:
@@ -673,7 +673,7 @@ target, then any other notes and the DS records that aren't included:
    # would publish, target signer: 55648 13 2 f619e7c118ec7241ec4090fa707c359cd14df10ef187ea97f674c166bd1832f7
    # would publish, target third: 4000 13 2 4444444444444444444444444444444444444444444444444444444444444444
 
-The other reasons are that not every target's details could be had, or that
+The other reasons are that not every target's details could be read, or that
 a target holds back a DS record that another target would publish, for
 example a shared key that one target reports as only published.
 
