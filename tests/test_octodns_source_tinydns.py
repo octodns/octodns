@@ -371,6 +371,31 @@ class TestTinyDnsFileSource(TestCase):
         changes = expected.changes(got, SimpleProvider())
         self.assertEqual([], changes)
 
+    def test_first_ttl_wins_by_line_order(self):
+        with TemporaryDirectory() as td:
+            with open(join(td.dirname, 'data'), 'w') as fh:
+                # the unrelated + line sorts its group ahead of the = group,
+                # but a's first line is still the = line with ttl 42
+                fh.write('''+b.example.com:10.0.0.9:60
+=a.example.com:10.0.0.1:42
++a.example.com:10.0.0.2:300
++c.example.com:10.0.0.9:60
+=dot.example.com.:10.0.0.1:42
++dot.example.com:10.0.0.2:300
+''')
+            source = TinyDnsFileSource('test', td.dirname)
+            got = Zone('example.com.', [])
+            source.populate(got)
+
+        self.assertEqual(
+            {'a': 42, 'b': 60, 'c': 60, 'dot': 42},
+            {r.name: r.ttl for r in got.records},
+        )
+        for name in ('a', 'dot'):
+            self.assertEqual(
+                {'10.0.0.1', '10.0.0.2'}, set(got.get_type(name, 'A').values)
+            )
+
     def test_omitted_ttl(self):
         # ttl is optional, but its colon is required when there's a timestamp
         # and/or lo after it

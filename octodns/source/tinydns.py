@@ -13,6 +13,12 @@ from ..record import Record
 from .base import BaseSource
 
 
+class _Line(list):
+    def __init__(self, values, position):
+        super().__init__(values)
+        self.position = position
+
+
 def _unique(values):
     try:
         # this will work if they're simple strings
@@ -49,6 +55,29 @@ class TinyDnsBaseSource(BaseSource):
                 return int(ttl)
         # and if we don't use the default
         return self.default_ttl
+
+    TTL_FIELD = {
+        '=': 2,
+        '+': 2,
+        '^': 2,
+        '.': 3,
+        'C': 2,
+        '@': 4,
+        '&': 3,
+        "'": 2,
+        '3': 2,
+        'S': 6,
+        ':': 3,
+        '6': 2,
+    }
+
+    def _ttl_line_position(self, lines, index):
+        # Find the original line position of the ttl _ttl_for would pick
+        return next(
+            getattr(line, 'position', None)
+            for line in lines
+            if len(line) > index and line[index]
+        )
 
     def _records_for_at(self, zone, name, lines, arpa=False):
         # @fqdn:ip:x:dist:ttl:timestamp:lo
@@ -378,20 +407,22 @@ class TinyDnsBaseSource(BaseSource):
 
     def _process_lines(self, zone, lines):
         data = defaultdict(lambda: defaultdict(list))
-        for line in lines:
+        for position, line in enumerate(lines):
             symbol = line[0]
 
             # Skip type, remove trailing comments, and omit newline
             line = line[1:].split('#', 1)[0]
             # Split on :'s including :: and strip leading/trailing ws
             line = [p.strip() for p in line.split(':')]
-            data[symbol][line[0]].append(line)
+            # Remember the source line position for TTL selection
+            data[symbol][line[0]].append(_Line(line, position))
 
         return data
 
     def _process_symbols(self, zone, symbols, arpa):
         types = defaultdict(lambda: defaultdict(list))
         ttls = defaultdict(dict)
+        ttl_positions = defaultdict(dict)
         for symbol, names in symbols.items():
             records_for = self.SYMBOL_MAP.get(symbol, None)
             if not records_for:
@@ -402,16 +433,32 @@ class TinyDnsBaseSource(BaseSource):
                 continue
 
             for name, lines in names.items():
-                for _type, name, ttl, values in records_for(
+                by_type = None
+                if symbol == ':':
+                    by_type = defaultdict(list)
+                    for line in lines:
+                        by_type[line[1].upper()].append(line)
+                for _type, fqdn, ttl, values in records_for(
                     self, zone, name, lines, arpa=arpa
                 ):
                     # remove the zone name
-                    name = zone.hostname_from_fqdn(name)
-                    types[_type][name].extend(values)
+                    hostname = zone.hostname_from_fqdn(fqdn)
+                    types[_type][hostname].extend(values)
                     # first non-default wins, if we never see anything we'll
                     # just use the default below
-                    if ttl != self.default_ttl and name not in ttls[_type]:
-                        ttls[_type][name] = ttl
+                    if ttl != self.default_ttl:
+                        source_lines = (
+                            by_type[_type] if by_type is not None else lines
+                        )
+                        position = self._ttl_line_position(
+                            source_lines, self.TTL_FIELD[symbol]
+                        )
+                        current = ttl_positions[_type].get(hostname)
+                        if current is None or (
+                            position is not None and position < current
+                        ):
+                            ttl_positions[_type][hostname] = position
+                            ttls[_type][hostname] = ttl
 
         return types, ttls
 
