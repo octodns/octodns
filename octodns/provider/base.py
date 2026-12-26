@@ -488,8 +488,7 @@ class BaseProvider(BaseSource):
         ``SUPPORTS_DNSSEC`` set and the zone's ``dnssec.enabled`` is
         configured, so it costs one extra lookup per zone per plan only when
         DNSSEC is configured. It isn't called for providers left out of the
-        zone's ``dnssec.targets``. :meth:`_dnssec_log_ds` also calls it after
-        :attr:`DnssecOperation.ENABLE <octodns.provider.base.DnssecOperation.ENABLE>` is applied, and it's called when the zone's
+        zone's ``dnssec.targets``. It's also called when the zone's
         DNSSEC details are reported, see
         :meth:`octodns.manager.Manager.dnssec_details`.
 
@@ -781,7 +780,7 @@ class BaseProvider(BaseSource):
           None, only when every key reported is in the zone's DNSKEY RRset.
           A key that isn't, or that the provider can't say is, must not be
           reported without a state: use ``unpublished``, or don't report
-          the key, or its DS will be logged for publishing.
+          the key, or its DS will be reported for publishing.
           When the API only says a key is inactive and can't tell a
           pre-published key from a leftover one, use ``retired``.
 
@@ -804,9 +803,8 @@ class BaseProvider(BaseSource):
         :func:`octodns.record.dnskey.parse_ds`. DS records with a digest type
         other than SHA-256 or SHA-384, see
         :attr:`octodns.record.dnskey.DnskeyValue.DS_DIGEST_TYPES`, are
-        accepted, but :meth:`_dnssec_log_ds` doesn't log them for publishing,
-        RFC 8624 section 3.3 says SHA-1 and GOST must not be used for
-        delegation. A key with only such DS records gets a warning instead.
+        accepted, but ``octodns-dnssec`` says not to publish them, RFC 8624
+        section 3.3 says SHA-1 and GOST must not be used for delegation.
 
         No other keys are allowed. In particular providers don't supply key
         tags, :meth:`dnssec_keys` takes them from the DNSKEY or DS.
@@ -955,7 +953,10 @@ class BaseProvider(BaseSource):
                 # check the provider's DS records, if any, against the key,
                 # the ones whose digest type can't be verified are skipped
                 for ds in provider_ds or []:
-                    if dnskey.matches_ds(zone.name, ds) is False:
+                    if (
+                        ds.digest_type in DnskeyValue.MATCH_DS_DIGEST_TYPES
+                        and dnskey.matches_ds(zone.name, ds) is False
+                    ):
                         raise ProviderException(
                             f"{prefix}, provider ds {ds.to_rdata_text()} doesn't match its dnskey"
                         )
@@ -1011,106 +1012,6 @@ class BaseProvider(BaseSource):
         if state['ds_withdrawal_requested']:
             return 'DS withdrawal requested'
         return None
-
-    def _dnssec_log_ds(self, zone):
-        '''
-        Log the DS records for a zone's DNSSEC keys, for publishing at the
-        parent.
-
-        Intended to be called by providers from :meth:`_apply` after carrying
-        out :attr:`DnssecOperation.ENABLE <octodns.provider.base.DnssecOperation.ENABLE>`. It first gets the zone's state from
-        :meth:`_dnssec_state`. Unless the zone is signing, with no DNSSEC
-        operation in progress and no DS withdrawal requested, see
-        :meth:`dnssec_ds_blocker`, no DS records are logged, just one INFO
-        line saying why they aren't ready to publish and to run
-        ``octodns-dnssec`` later to get them.
-
-        Otherwise it logs one INFO line per DS record from :meth:`dnssec_keys`
-        of a key that's ``active`` or in an unknown state, as DS RDATA
-        presentation text. ``published``, ``retired`` and ``unpublished``
-        keys are skipped, see :meth:`_dnssec_keys`. DS records whose digest
-        type isn't in
-        :attr:`octodns.record.dnskey.DnskeyValue.DS_DIGEST_TYPES`, SHA-256
-        and SHA-384, only possible for keys reported only by their DS, are
-        skipped too, e.g. RFC 8624 section 3.3 says SHA-1 and GOST must not be
-        used for delegation. A key with no DS records of those digest types
-        gets a warning naming the ones it has instead. When there are no DS
-        records to publish and no such warning, e.g. the provider is still
-        generating keys, it logs that instead.
-
-        Each INFO line says to publish the DS only once the provider's
-        nameservers are the only ones in the zone's delegation, since every
-        nameserver there has to serve the signed zone.
-
-        This is best effort and never raises. If looking up the state or keys
-        fails a warning is logged and nothing else happens, the apply has
-        already succeeded.
-
-        :param zone: The zone DNSSEC was enabled for.
-        :type zone: octodns.zone.Zone
-
-        :return: The DS values logged, empty if there were none or the
-                 lookup failed.
-        :rtype: list[octodns.record.ds.DsValue]
-        '''
-        try:
-            state = self._dnssec_normalize_state(zone, self._dnssec_state(zone))
-            blocker = self.dnssec_ds_blocker(state)
-            if blocker:
-                self.log.info(
-                    'DS records for %s are not ready to publish at the parent, %s; run octodns-dnssec later to get them',
-                    zone.decoded_name,
-                    blocker,
-                )
-                return []
-            keys = self.dnssec_keys(zone)
-        except Exception as e:
-            self.log.warning(
-                'unable to get DNSSEC state or keys for %s, DS records not logged: %s',
-                zone.decoded_name,
-                e,
-            )
-            return []
-        dss = []
-        warned = False
-        for key in keys:
-            if (
-                key['state'] not in (DnssecKeyState.ACTIVE, None)
-                or not key['ds']
-            ):
-                continue
-            key_dss = [
-                ds
-                for ds in key['ds']
-                if ds.digest_type in DnskeyValue.DS_DIGEST_TYPES
-            ]
-            if not key_dss:
-                warned = True
-                self.log.warning(
-                    "%s only reports DS records with digest types that shouldn't be published for %s key %d: %s",
-                    self.id,
-                    zone.decoded_name,
-                    key['key_tag'],
-                    ', '.join(
-                        str(t)
-                        for t in sorted({ds.digest_type for ds in key['ds']})
-                    ),
-                )
-            dss.extend(key_dss)
-        if not dss and not warned:
-            self.log.info(
-                'DNSSEC keys for %s are not available yet, its DS records can be retrieved later',
-                zone.decoded_name,
-            )
-            return []
-        for ds in dss:
-            self.log.info(
-                "DS for %s, publish at the parent only once %s's nameservers are the only ones in the zone's delegation: %s",
-                zone.decoded_name,
-                self.id,
-                ds.to_rdata_text(),
-            )
-        return dss
 
     def supports_warn_or_except(self, msg, fallback):
         '''
@@ -1282,6 +1183,13 @@ class BaseProvider(BaseSource):
         provider's backend. If ``apply_disabled`` is True, this method does
         nothing and returns 0.
 
+        When the plan's DNSSEC operations, see
+        :attr:`Plan.dnssec_meta <octodns.provider.plan.Plan.dnssec_meta>`,
+        include :attr:`DnssecOperation.ENABLE <octodns.provider.base.DnssecOperation.ENABLE>` and :meth:`_apply` returns
+        without raising, it logs one INFO line pointing at
+        ``octodns-dnssec --output-format records`` for the DS records to
+        publish at the parent. Providers don't log DS records themselves.
+
         :param plan: The plan containing changes to apply.
         :type plan: octodns.provider.plan.Plan
 
@@ -1300,6 +1208,20 @@ class BaseProvider(BaseSource):
         num_changes = len(plan.changes)
         self.log.info('apply: making %d changes to %s', num_changes, zone_name)
         self._apply(plan)
+        dnssec_meta = plan.dnssec_meta
+        if (
+            self.SUPPORTS_DNSSEC
+            and dnssec_meta
+            and DnssecOperation.ENABLE in dnssec_meta['dnssec']['operations']
+        ):
+            self.log.info(
+                "apply: applied a DNSSEC enable for %s, once it's signing run "
+                'octodns-dnssec --output-format records for the DS records to '
+                "publish at the parent, only once %s's nameservers are the "
+                "only ones in the zone's delegation",
+                zone_name,
+                self.id,
+            )
         return len(plan.changes)
 
     def _apply(self, plan):

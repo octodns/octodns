@@ -1235,13 +1235,6 @@ class TestBaseProvider(TestCase):
         'b4c8c1fe2e7477127b27115656ad6256f424625bf5c1e2770ce6d6e37df61d17'
     )
 
-    def _dnssec_ds_log(self, ds):
-        return (
-            'INFO:DnssecProvider:DS for example.net., publish at the parent '
-            "only once test's nameservers are the only ones in the zone's "
-            f'delegation: {ds}'
-        )
-
     def _dnssec_key(self, flags, public_key=None):
         return DnskeyValue(
             {
@@ -1622,14 +1615,17 @@ class TestBaseProvider(TestCase):
         ]
         self.assertEqual(expected, provider.dnssec_keys(zone))
 
-        # unverifiable digest types are ignored, whatever they say, and the
-        # provider's DS records aren't reported
+        # unverifiable digest types are ignored, whatever they say, another
+        # key tag or algorithm included, and the provider's DS records aren't
+        # reported
         for digest_type in (3, 5):
             provider.dnssec_keys_data['example.net.'] = [
                 {
                     'dnskey': ksk,
                     'ds': [
                         f'1 8 {digest_type} abcd',
+                        f'1 13 {digest_type} abcd',
+                        f'55648 8 {digest_type} abcd',
                         f'55648 13 {digest_type} abcd',
                     ],
                 }
@@ -1807,196 +1803,6 @@ class TestBaseProvider(TestCase):
                 str(ctx.exception),
             )
 
-    def test_dnssec_log_ds(self):
-        zone = Zone('example.net.', [])
-        ds = DsValue(DsValue.from_rdata_text(self.DNSSEC_KSK_DS))
-
-        # SEP keys are logged, others aren't
-        provider = DnssecProvider(
-            'test',
-            dnssec_keys={
-                'example.net.': [
-                    {'dnskey': self._dnssec_key(256)},
-                    {'dnskey': self._dnssec_key(257)},
-                ]
-            },
-            dnssec_state={'example.net.': {'signing': True}},
-        )
-        with self.assertLogs('DnssecProvider', level='INFO') as logs:
-            self.assertEqual([ds], provider._dnssec_log_ds(zone))
-        self.assertEqual([self._dnssec_ds_log(self.DNSSEC_KSK_DS)], logs.output)
-
-        # only active and unknown-state keys' DS are logged, published,
-        # retired and unpublished keys' aren't
-        other = self._dnssec_key(
-            257, 'AQOeiiR0GOMYkDshWoSKz9XzfwJr1AYtsmx3TGkJaNXVbfi/2pHm822a'
-        )
-        unpublished = self._dnssec_key(
-            257, 'AQOeiiR0GOMYkDshWoSKz9XzfwJr1AYtsmx3TGkJaNXVbfi/2pHm822b'
-        )
-        for state in ('active', None):
-            provider.dnssec_keys_data['example.net.'] = [
-                {'dnskey': self._dnssec_key(257), 'state': state},
-                {'dnskey': other, 'state': 'published'},
-                {'dnskey': self._dnssec_key(385), 'state': 'retired'},
-                {'dnskey': unpublished, 'state': 'unpublished'},
-            ]
-            with self.assertLogs('DnssecProvider', level='INFO') as logs:
-                self.assertEqual([ds], provider._dnssec_log_ds(zone))
-            self.assertEqual(
-                [self._dnssec_ds_log(self.DNSSEC_KSK_DS)], logs.output
-            )
-
-        # a DS-only key's DS is logged the same way
-        for state in ('active', None):
-            provider.dnssec_keys_data['example.net.'] = [
-                {'ds': [self.DNSSEC_KSK_DS], 'state': state},
-                {'ds': [f'1 13 2 {"ab" * 32}'], 'state': 'published'},
-                {'ds': [f'2 13 2 {"ab" * 32}'], 'state': 'retired'},
-                {'ds': [f'3 13 2 {"ab" * 32}'], 'state': 'unpublished'},
-            ]
-            with self.assertLogs('DnssecProvider', level='INFO') as logs:
-                self.assertEqual([ds], provider._dnssec_log_ds(zone))
-            self.assertEqual(
-                [self._dnssec_ds_log(self.DNSSEC_KSK_DS)], logs.output
-            )
-
-        # a DS-only key's DS with a digest type other than SHA-256 or SHA-384,
-        # here SHA-1, isn't logged, a key with only such DS records gets a
-        # warning instead
-        sha1 = f'55648 13 1 {"cd" * 20}'
-        sha1_other = f'60000 13 1 {"ef" * 20}'
-        provider.dnssec_keys_data['example.net.'] = [
-            {'ds': [sha1, self.DNSSEC_KSK_DS]},
-            {'ds': [sha1_other], 'state': 'active'},
-            {'ds': [f'60001 13 1 {"ef" * 20}'], 'state': 'retired'},
-        ]
-        with self.assertLogs('DnssecProvider', level='INFO') as logs:
-            self.assertEqual([ds], provider._dnssec_log_ds(zone))
-        self.assertEqual(
-            [
-                'WARNING:DnssecProvider:test only reports DS records with '
-                "digest types that shouldn't be published for example.net. "
-                'key 60000: 1',
-                self._dnssec_ds_log(self.DNSSEC_KSK_DS),
-            ],
-            logs.output,
-        )
-        # dnssec_keys still reports them
-        self.assertEqual(
-            [
-                [DsValue(DsValue.from_rdata_text(sha1)), ds],
-                [DsValue(DsValue.from_rdata_text(sha1_other))],
-                [DsValue(DsValue.from_rdata_text(f'60001 13 1 {"ef" * 20}'))],
-            ],
-            [k['ds'] for k in provider.dnssec_keys(zone)],
-        )
-        # only SHA-1, nothing is logged for publishing
-        provider.dnssec_keys_data['example.net.'] = [{'ds': [sha1]}]
-        with self.assertLogs('DnssecProvider', level='INFO') as logs:
-            self.assertEqual([], provider._dnssec_log_ds(zone))
-        self.assertEqual(
-            [
-                'WARNING:DnssecProvider:test only reports DS records with '
-                "digest types that shouldn't be published for example.net. "
-                'key 55648: 1'
-            ],
-            logs.output,
-        )
-
-        # other digest types outside SHA-256 and SHA-384, GOST (3) and an
-        # unassigned one, aren't logged either, the warning names them all
-        provider.dnssec_keys_data['example.net.'] = [
-            {
-                'ds': [
-                    f'55648 13 3 {"cd" * 32}',
-                    f'55648 13 99 {"cd" * 32}',
-                    sha1,
-                ]
-            }
-        ]
-        with self.assertLogs('DnssecProvider', level='INFO') as logs:
-            self.assertEqual([], provider._dnssec_log_ds(zone))
-        self.assertEqual(
-            [
-                'WARNING:DnssecProvider:test only reports DS records with '
-                "digest types that shouldn't be published for example.net. "
-                'key 55648: 1, 3, 99'
-            ],
-            logs.output,
-        )
-        # alongside a SHA-256 DS only the SHA-256 one is logged
-        provider.dnssec_keys_data['example.net.'] = [
-            {'ds': [f'55648 13 3 {"cd" * 32}', self.DNSSEC_KSK_DS]}
-        ]
-        with self.assertLogs('DnssecProvider', level='INFO') as logs:
-            self.assertEqual([ds], provider._dnssec_log_ds(zone))
-        self.assertEqual([self._dnssec_ds_log(self.DNSSEC_KSK_DS)], logs.output)
-
-        # nothing left after skipping them is the same as no keys yet
-        for state in ('published', 'retired', 'unpublished'):
-            provider.dnssec_keys_data['example.net.'] = [
-                {'dnskey': self._dnssec_key(257), 'state': state}
-            ]
-            with self.assertLogs('DnssecProvider', level='INFO') as logs:
-                self.assertEqual([], provider._dnssec_log_ds(zone))
-            self.assertEqual(
-                [
-                    'INFO:DnssecProvider:DNSSEC keys for example.net. are not '
-                    'available yet, its DS records can be retrieved later'
-                ],
-                logs.output,
-            )
-
-        # no keys yet
-        provider = DnssecProvider(
-            'test', dnssec_state={'example.net.': {'signing': True}}
-        )
-        with self.assertLogs('DnssecProvider', level='INFO') as logs:
-            self.assertEqual([], provider._dnssec_log_ds(zone))
-        self.assertEqual(
-            [
-                'INFO:DnssecProvider:DNSSEC keys for example.net. are not '
-                'available yet, its DS records can be retrieved later'
-            ],
-            logs.output,
-        )
-
-        # lookup failures are logged, never raised
-        provider.dnssec_keys_data['example.net.'] = [{'nope': 1}]
-        with self.assertLogs('DnssecProvider', level='INFO') as logs:
-            self.assertEqual([], provider._dnssec_log_ds(zone))
-        self.assertEqual(
-            [
-                'WARNING:DnssecProvider:unable to get DNSSEC state or keys for '
-                'example.net., DS records not logged: test: invalid DNSSEC '
-                'key for example.net., unknown keys: nope'
-            ],
-            logs.output,
-        )
-        # as are state lookup failures
-        provider.dnssec_state['example.net.'] = {'enabled': True}
-        with self.assertLogs('DnssecProvider', level='INFO') as logs:
-            self.assertEqual([], provider._dnssec_log_ds(zone))
-        self.assertEqual(
-            [
-                'WARNING:DnssecProvider:unable to get DNSSEC state or keys for '
-                'example.net., DS records not logged: test: invalid DNSSEC '
-                'state for example.net., unknown keys: enabled'
-            ],
-            logs.output,
-        )
-        with self.assertLogs('HelperProvider', level='INFO') as logs:
-            self.assertEqual([], HelperProvider()._dnssec_log_ds(zone))
-        self.assertEqual(
-            [
-                'WARNING:HelperProvider:unable to get DNSSEC state or keys for '
-                'example.net., DS records not logged: Abstract base class, '
-                '_dnssec_state method missing'
-            ],
-            logs.output,
-        )
-
     def test_dnssec_ds_blocker(self):
         zone = Zone('example.net.', [])
 
@@ -2033,56 +1839,15 @@ class TestBaseProvider(TestCase):
             ),
         )
 
-    def test_dnssec_log_ds_not_ready(self):
-        zone = Zone('example.net.', [])
-        keys = [{'dnskey': self._dnssec_key(257), 'state': 'active'}]
-
-        for state, why in (
-            ({'signing': False}, "the target isn't signing"),
-            ({'signing': None}, "the target's signing state is unknown"),
-            (
-                {'signing': True, 'in_progress': True},
-                'a DNSSEC operation is in progress',
-            ),
-            (
-                {'signing': True, 'ds_withdrawal_requested': True},
-                'DS withdrawal requested',
-            ),
-        ):
-            # with keys, e.g. a provider that reports its KSK as active
-            # regardless, or none, nothing is logged for publishing
-            for dnssec_keys in ({'example.net.': keys}, None):
-                provider = DnssecProvider(
-                    'test',
-                    dnssec_keys=dnssec_keys,
-                    dnssec_state={'example.net.': state},
-                )
-                with self.assertLogs('DnssecProvider', level='INFO') as logs:
-                    self.assertEqual([], provider._dnssec_log_ds(zone))
-                self.assertEqual(
-                    [
-                        'INFO:DnssecProvider:DS records for example.net. are '
-                        f'not ready to publish at the parent, {why}; run '
-                        'octodns-dnssec later to get them'
-                    ],
-                    logs.output,
-                )
-
-        # the keys aren't looked up, a provider without them doesn't warn
-        provider = HelperProvider()
-        provider._dnssec_state = lambda zone: {'signing': False}
-        with self.assertLogs('HelperProvider', level='INFO') as logs:
-            self.assertEqual([], provider._dnssec_log_ds(zone))
-        self.assertEqual(
-            [
-                'INFO:HelperProvider:DS records for example.net. are not '
-                "ready to publish at the parent, the target isn't signing; run "
-                'octodns-dnssec later to get them'
-            ],
-            logs.output,
+    def _dnssec_enabled_log(self):
+        return (
+            'INFO:DnssecProvider:apply: applied a DNSSEC enable for example.net., '
+            "once it's signing run octodns-dnssec --output-format records "
+            'for the DS records to publish at the parent, only once '
+            "test's nameservers are the only ones in the zone's delegation"
         )
 
-    def test_apply_dnssec_enable_logs_ds(self):
+    def test_apply_dnssec_enable_logs_pointer(self):
         provider = DnssecProvider(
             'test',
             dnssec_keys={
@@ -2094,11 +1859,78 @@ class TestBaseProvider(TestCase):
         self.assertEqual(['enable'], plan.meta['dnssec']['operations'])
         with self.assertLogs('DnssecProvider', level='INFO') as logs:
             provider.apply(plan)
-        self.assertIn(self._dnssec_ds_log(self.DNSSEC_KSK_DS), logs.output)
+        # once, after the apply, no DS records
         self.assertEqual(
-            [DsValue(DsValue.from_rdata_text(self.DNSSEC_KSK_DS))],
-            provider.dnssec_logged_ds,
+            [
+                'INFO:DnssecProvider:apply: making 0 changes to example.net.',
+                self._dnssec_enabled_log(),
+            ],
+            logs.output,
         )
+        self.assertEqual([('example.net.', 'enable')], provider.dnssec_applied)
+        # signing now, the next sync has nothing to apply
+        self.assertIsNone(provider.plan(zone))
+
+    def test_apply_dnssec_no_enable_no_pointer(self):
+        making = 'INFO:DnssecProvider:apply: making {} changes to example.net.'
+
+        # a disable, stop signing
+        provider = DnssecProvider(
+            'test', dnssec_state={'example.net.': {'signing': True}}
+        )
+        zone = Zone('example.net.', [], dnssec={'enabled': False})
+        plan = provider.plan(zone)
+        self.assertEqual(['stop_signing'], plan.meta['dnssec']['operations'])
+        with self.assertLogs('DnssecProvider', level='INFO') as logs:
+            provider.apply(plan)
+        self.assertEqual([making.format(0)], logs.output)
+        self.assertEqual(
+            [('example.net.', 'stop_signing')], provider.dnssec_applied
+        )
+
+        # record changes on a signed zone, no DNSSEC operations
+        zone = Zone('example.net.', [], dnssec={'enabled': True})
+        zone.add_record(
+            Record.new(
+                zone, 'www', {'type': 'A', 'ttl': 30, 'value': '1.2.3.4'}
+            )
+        )
+        provider = DnssecProvider(
+            'test', dnssec_state={'example.net.': {'signing': True}}
+        )
+        plan = provider.plan(zone)
+        self.assertIsNone(plan.dnssec_meta)
+        with self.assertLogs('DnssecProvider', level='INFO') as logs:
+            provider.apply(plan)
+        self.assertEqual([making.format(1)], logs.output)
+
+        # an enable planned but apply disabled, nothing is applied
+        zone = Zone('example.net.', [], dnssec={'enabled': True})
+        provider = DnssecProvider('test', apply_disabled=True)
+        plan = provider.plan(zone)
+        self.assertEqual(['enable'], plan.meta['dnssec']['operations'])
+        with self.assertLogs('DnssecProvider', level='INFO') as logs:
+            self.assertEqual(0, provider.apply(plan))
+        self.assertEqual(['INFO:DnssecProvider:apply: disabled'], logs.output)
+        self.assertEqual([], provider.dnssec_applied)
+
+        # _apply fails, nothing is logged after it
+        provider = DnssecProvider('test')
+        plan = provider.plan(zone)
+        provider._apply = MagicMock(side_effect=ProviderException('boom'))
+        with self.assertLogs('DnssecProvider', level='INFO') as logs:
+            with self.assertRaises(ProviderException):
+                provider.apply(plan)
+        self.assertEqual([making.format(0)], logs.output)
+
+        # a provider without SUPPORTS_DNSSEC, even with an enable in the
+        # plan's meta
+        provider = DnssecProvider('test')
+        plan = provider.plan(zone)
+        provider.SUPPORTS_DNSSEC = False
+        with self.assertLogs('DnssecProvider', level='INFO') as logs:
+            provider.apply(plan)
+        self.assertEqual([making.format(0)], logs.output)
 
     def _dnssec_ops(self, provider, enabled, **state):
         zone = Zone('unit.tests.', [])

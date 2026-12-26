@@ -4574,7 +4574,24 @@ zones:
                 'digest': 'ef' * 32,
             }
         )
-        parent = [published, sha384, sha1, other, bad_sha1, unverified]
+        # a digest type that can't be verified, but no key's tag
+        other_gost = DsValue(
+            {
+                'key_tag': 12345,
+                'algorithm': 13,
+                'digest_type': 3,
+                'digest': 'ef' * 32,
+            }
+        )
+        parent = [
+            published,
+            sha384,
+            sha1,
+            other,
+            bad_sha1,
+            unverified,
+            other_gost,
+        ]
 
         def resolve(zone_name, _type):
             self.assertEqual('DS', _type)
@@ -4629,7 +4646,9 @@ zones:
         for ds in signed['parent_ds']:
             self.assertIsInstance(ds, DsValue)
         self.assertIsNone(signed['parent_ds_error'])
-        self.assertEqual([other, bad_sha1], signed['parent_ds_unmatched'])
+        self.assertEqual(
+            [other, bad_sha1, other_gost], signed['parent_ds_unmatched']
+        )
         self.assertEqual([unverified], signed['parent_ds_unverified'])
         ksk_entry, zsk_entry = signed['targets']['signer']['keys']
         # every verifiable digest type that refers to the KSK, in the
@@ -4726,15 +4745,19 @@ zones:
         # equal to one of the key's DS, whatever the digest type
         matched = [sha256, gost]
         # the key's tag and algorithm with a digest type it has no DS for,
-        # verifiable or not, and a digest type nothing can verify
-        unverified = [
-            ds(1000, 13, 1, 'dd' * 20),
-            ds(1000, 13, 4, 'ee' * 48),
+        # verifiable or not
+        unverified = [ds(1000, 13, 1, 'dd' * 20), ds(1000, 13, 4, 'ee' * 48)]
+        # the key's tag, algorithm and digest type with another digest,
+        # another key's tag with a different algorithm, a digest type
+        # nothing can verify for no key's tag, and the key's tag, algorithm
+        # and unverifiable digest type with another digest than the DS the
+        # provider reported, compared directly
+        unmatched = [
+            ds(1000, 13, 2, 'ab' * 32),
+            ds(2000, 13, 4, 'cd' * 48),
             ds(3000, 13, 3, 'ff' * 32),
+            ds(1000, 13, 3, 'fe' * 32),
         ]
-        # the key's tag, algorithm and digest type with another digest, and
-        # another key's tag with a different algorithm
-        unmatched = [ds(1000, 13, 2, 'ab' * 32), ds(2000, 13, 4, 'cd' * 48)]
         parent = [
             unmatched[0],
             sha256,
@@ -4743,7 +4766,8 @@ zones:
             gost,
             unverified[1],
             unmatched[1],
-            unverified[2],
+            unmatched[2],
+            unmatched[3],
         ]
         resolve_mock.return_value = [
             Rdata_from_text('IN', 'DS', ds.to_rdata_text()) for ds in parent
@@ -4844,13 +4868,13 @@ zones:
             for ds in (other, unverified)
         ]
 
-        # without any keys to check against a verifiable DS is unmatched, one
-        # that can't be verified is still unverified
+        # without any keys to check against every DS is unmatched, whether
+        # or not its digest type can be verified
         details = manager.dnssec_details(['dynamic.tests.'], check_parent=True)
         dynamic = details['dynamic.tests.']
         self.assertEqual([], dynamic['targets']['signer']['keys'])
-        self.assertEqual([other], dynamic['parent_ds_unmatched'])
-        self.assertEqual([unverified], dynamic['parent_ds_unverified'])
+        self.assertEqual([other, unverified], dynamic['parent_ds_unmatched'])
+        self.assertEqual([], dynamic['parent_ds_unverified'])
 
     def _dnssec_sync_with_processor(self, processor, existing_records):
         manager = Manager(get_config_filename('zone-dnssec-sync.yaml'))
