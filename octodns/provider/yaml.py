@@ -10,7 +10,7 @@ Core provider for records configured in yaml files on disk::
 
     # The location of yaml config files. By default records are defined in a
     # file named for the zone in this directory, the zone file, e.g.
-    # something.com.yaml.
+    # something.com.yaml. It must be lowercase, see "File Names" below.
     # (required)
     directory: ./config
 
@@ -72,6 +72,20 @@ Core provider for records configured in yaml files on disk::
 
   When using this provider as a target any existing comments or formatting in
   the zone files will be lost when changes are applyed.
+
+File Names
+----------
+
+The names of zone files, and of the directories used with `split_extension`,
+must be lowercase, e.g. ``something.com.yaml`` and not ``Something.com.yaml``.
+Zone names are always lowercase, even when they're configured with capitals, and
+the provider only looks for that name, in its UTF-8 or IDNA form.
+
+On a case-sensitive filesystem, the Linux default, names with capitals aren't
+found and loading the zone fails with ``no YAMLs found``. When
+`ignore_missing_zones` is enabled the zone is treated as empty instead, without
+an error. Names with capitals may load on a case-insensitive filesystem, the
+macOS and Windows default, but the same config will then fail elsewhere.
 
 Split Details
 -------------
@@ -409,7 +423,9 @@ class YamlProvider(BaseProvider):
             sources.append(join(self.directory, self.shared_filename))
 
         if not sources and not target and not self.ignore_missing_zones:
-            raise ProviderException(f'no YAMLs found for {zone.decoded_name}')
+            raise ProviderException(
+                f'no YAMLs found for {zone.decoded_name}, zone file and directory names must be lowercase'
+            )
 
         # deterministically order our sources
         sources.sort()
