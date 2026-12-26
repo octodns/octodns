@@ -2,9 +2,10 @@
 #
 #
 
+from os.path import join
 from unittest import TestCase
 
-from helpers import SimpleProvider
+from helpers import SimpleProvider, TemporaryDirectory
 
 from octodns.record import Record
 from octodns.source.tinydns import TinyDnsFileSource
@@ -338,3 +339,34 @@ class TestTinyDnsFileSource(TestCase):
         self.source.populate(got)
         # we don't see one www.sub.example.com. record b/c it's in a sub
         self.assertEqual(29, len(got.records))
+
+    def test_first_ttl_wins_across_groups(self):
+        with TemporaryDirectory() as td:
+            with open(join(td.dirname, 'data'), 'w') as fh:
+                fh.write('''+same.example.com:10.0.0.1:42
++same.example.com:10.0.0.2:300
++mixed.example.com:10.0.0.1:42
+=mixed.example.com:10.0.0.2:300
++dot.example.com:10.0.0.1:42
++dot.example.com.:10.0.0.2:300
+''')
+            source = TinyDnsFileSource('test', td.dirname)
+            got = Zone('example.com.', [])
+            source.populate(got)
+
+        expected = Zone('example.com.', [])
+        for name in ('same', 'mixed', 'dot'):
+            expected.add_record(
+                Record.new(
+                    expected,
+                    name,
+                    {
+                        'type': 'A',
+                        'ttl': 42,
+                        'values': ['10.0.0.1', '10.0.0.2'],
+                    },
+                )
+            )
+
+        changes = expected.changes(got, SimpleProvider())
+        self.assertEqual([], changes)

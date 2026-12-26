@@ -407,7 +407,7 @@ class TinyDnsBaseSource(BaseSource):
                     types[_type][name].extend(values)
                     # first non-default wins, if we never see anything we'll
                     # just use the default below
-                    if ttl != self.default_ttl:
+                    if ttl != self.default_ttl and name not in ttls[_type]:
                         ttls[_type][name] = ttl
 
         return types, ttls
