@@ -8,7 +8,7 @@ from copy import deepcopy
 from logging import getLogger
 
 from ..deprecation import deprecated
-from ..idna import idna_decode, idna_encode
+from ..idna import idna_decode, idna_encode, idna_lower
 from ..record import Create, Delete
 from .exception import ValidationError, ZoneException
 from .validator import ZoneValidatorRegistry
@@ -447,7 +447,7 @@ class Zone(object):
             return self._idna_name_re.sub('', idna_encode(fqdn))
         except UnicodeEncodeError:
             # it has utf8 chars
-            return self._utf8_name_re.sub('', fqdn)
+            return self._utf8_name_re.sub('', idna_lower(fqdn))
 
     def owns(self, _type, fqdn):
         '''
@@ -469,8 +469,11 @@ class Zone(object):
         .. important::
            - NS records at sub-zone boundaries are owned by the parent zone
            - All other records under sub-zones are not owned by the parent
-           - FQDNs are automatically normalized (trailing dot added if missing)
+           - FQDNs are automatically normalized (lowercased, trailing dot added
+             if missing)
         '''
+        # names are case-insensitive, ours is always lowercase
+        fqdn = idna_lower(fqdn)
         if fqdn[-1] != '.':
             fqdn = f'{fqdn}.'
 
