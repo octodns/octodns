@@ -578,7 +578,8 @@ zone is the closest enclosing zone in the config, after dynamic zone configs
 are expanded, so ``a.b.example.com.`` gets the name ``a.b`` when
 ``example.com.`` is configured and ``b.example.com.`` isn't. When no enclosing
 zone is configured, the parent zone is the zone's immediate parent, ``.`` for
-a top-level domain, and the group's comment ends ``not in this config``. An
+a top-level domain, and the comment naming the parent zone, the group's first
+line after ``---``, ends ``not in this config``. An
 internationalized name is written in its UTF-8 form, as ``YamlProvider``
 writes record names.
 
@@ -644,37 +645,30 @@ a note naming it, also when another target has DS records:
    # Target signer: reported 1 key(s), none with a DS record (only keys with the
    # SEP flag, key-signing keys, get one).
 
-With several signing targets, a zone only gets a record when every target's
-details could be read and they all report the same DS records to publish, with
-no target holding any of them back, for example targets that share the same
-keys. The comments then name each target and its keys, and each DS that isn't
-included names its target:
+A zone with several signing targets never gets a record, even when the
+targets report the same DS records: matching DS records don't show that the
+targets serve the same signed zone, for example targets that share a KSK but
+have their own ZSKs. octoDNS doesn't support signing a zone at several
+providers, and a sync of such a zone fails, see `Overview and scope`_. The
+zone gets comments only: a ``No record`` comment saying so, each target's DS
+records that would be fine to publish, naming the target, then the other notes
+and the DS records that aren't included, each naming its target. It gets the
+``No record`` comment, not ``Nothing to publish``, even when no target has a
+DS to publish:
 
 .. code-block:: yaml
 
    # DS records for dnssec.example.com.
-   # From target signer, key tag 55648; target second, key tag 55648. Publish only
-   # once the nameservers of signer and second are the only ones in the zone's
-   # delegation.
-
-Otherwise the zone gets comments only. octoDNS doesn't support signing a zone
-at several independent providers, so a ``No record`` comment says why there's
-no record and to name the one signing provider in the zone's
-``dnssec.targets``. Each target's DS records to publish follow, naming the
-target, then any other notes and the DS records that aren't included:
-
-.. code-block:: yaml
-
-   # DS records for dnssec.example.com.
-   # No record: the targets report different DS records. octoDNS doesn't support
-   # signing a zone at several independent providers, name the one signing provider
-   # in the zone's dnssec.targets.
+   # No record: the zone has several signing targets. octoDNS doesn't support
+   # signing a zone at several providers, name the one signing provider in the
+   # zone's dnssec.targets.
    # would publish, target signer: 55648 13 2 f619e7c118ec7241ec4090fa707c359cd14df10ef187ea97f674c166bd1832f7
-   # would publish, target third: 4000 13 2 4444444444444444444444444444444444444444444444444444444444444444
+   # would publish, target second: 55648 13 2 f619e7c118ec7241ec4090fa707c359cd14df10ef187ea97f674c166bd1832f7
+   # not included, target third: 4000 13 2 4444444444444444444444444444444444444444444444444444444444444444 don't publish, the target isn't signing
 
-The other reasons are that not every target's details could be read, or that
-a target holds back a DS record that another target would publish, for
-example a shared key that one target reports as only published.
+With ``--check-parent``, a zone with no record, whether it has several targets
+or nothing to publish, lists the parent's DS records for its keys that no
+target would publish as ``at parent, no target would publish it``.
 
 With ``--check-parent``, comments add what the parent lookup found: which of
 the record's DS records are ``published at parent`` or ``not published at
@@ -733,10 +727,16 @@ holds both records:
          - ns1.example.net.
          - ns2.example.net.
 
-If the entry already holds a DS record, replace that record's ``value`` or
-``values`` with the new ones, rather than adding a second DS record. Only paste
-a whole group, with its ``---``, as the file of a parent zone that has no other
-records.
+If the entry already holds a DS record, edit that one record in place rather
+than adding a second entry or a second DS record. The output lists only the
+DS records that are fine to publish now, so a DS at the parent that's missing
+from it isn't a recommendation to remove it: during a key rollover the parent
+can still need the DS of a key that the output holds back, such as a
+pre-published key or the old key. Add the output's values to the record's
+existing ``value`` or ``values``, and only remove an old value as the
+provider's key rollover timing says, once the old key is no longer in use.
+Only paste a whole group, with its ``---``, as the file of a parent zone that
+has no other records.
 
 Exit status
 ...........
