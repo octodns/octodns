@@ -390,7 +390,8 @@ class TinyDnsBaseSource(BaseSource):
             line = line[1:].split('#', 1)[0]
             # Split on :'s including :: and strip leading/trailing ws
             line = [p.strip() for p in line.split(':')]
-            data[symbol][line[0]].append(line)
+            # names are case-insensitive, group them that way
+            data[symbol][line[0].lower()].append(line)
 
         return data
 

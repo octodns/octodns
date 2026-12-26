@@ -418,6 +418,27 @@ class TestTinyDnsFileSource(TestCase):
             got,
         )
 
+    def test_mixed_case_names_grouped(self):
+        # lines for the same name are handled together, whatever their case
+        with TemporaryDirectory() as td:
+            with open(join(td.dirname, 'data'), 'w') as fh:
+                fh.write('''Ccname.example.com:first.example.com
+Ccname.Example.COM:second.example.com
+CCNAME.example.com:third.example.com
++www.example.com:192.0.2.1:300
++www.Example.COM:192.0.2.2:600
+''')
+            source = TinyDnsFileSource('test', td.dirname)
+            zone = Zone('example.com.', [])
+            source.populate(zone)
+
+        records = {r.name: r for r in zone.records}
+        self.assertEqual({'cname', 'www'}, set(records))
+        # first one wins
+        self.assertEqual('first.example.com.', records['cname'].value)
+        self.assertEqual(['192.0.2.1', '192.0.2.2'], records['www'].values)
+        self.assertEqual(300, records['www'].ttl)
+
     def test_ignores_subs(self):
         got = Zone('example.com.', ['sub'])
         self.source.populate(got)
