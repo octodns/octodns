@@ -169,7 +169,7 @@ def parent_ds(zone_name, method='resolver'):
     except KeyError:
         raise ValueError(f'Unknown DS lookup method: {method}')
     log.info(
-        'parent_ds: zone=%s, method=%s, making a live DNS query for its DS records as a safety check before DNSSEC signing stops',
+        'parent_ds: zone=%s, method=%s, making a live DNS query for its DS records',
         idna_decode(zone_name),
         method,
     )

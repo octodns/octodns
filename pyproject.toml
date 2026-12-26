@@ -44,6 +44,7 @@ Issues = "https://github.com/octodns/octodns/issues"
 
 [project.scripts]
 octodns-compare = "octodns.cmds.compare:main"
+octodns-dnssec = "octodns.cmds.dnssec:main"
 octodns-dump = "octodns.cmds.dump:main"
 octodns-report = "octodns.cmds.report:main"
 octodns-schema = "octodns.cmds.schema:main"

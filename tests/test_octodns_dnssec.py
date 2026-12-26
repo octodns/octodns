@@ -205,8 +205,7 @@ class TestParentDs(TestCase):
             resolve_mock.assert_called_once_with('unit.tests.', 'DS')
             self.assertEqual(
                 'INFO:Dnssec:parent_ds: zone=unit.tests., method=resolver, '
-                'making a live DNS query for its DS records as a safety check '
-                'before DNSSEC signing stops',
+                'making a live DNS query for its DS records',
                 logs.output[0],
             )
             self.assertIn(
