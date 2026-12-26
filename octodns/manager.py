@@ -201,18 +201,20 @@ class Manager(object):
         self.plan_outputs = self._config_plan_outputs(plan_outputs_config)
 
     def _config_zones(self, zones):
-        # record the set of configured zones we have as they are
-        configured_zones = set([z.lower() for z in zones.keys()])
-        # walk the configured zones
-        for name in configured_zones:
-            if 'xn--' not in name:
-                continue
-            # this is an IDNA format zone name
-            decoded = idna_decode(name)
-            # do we also have a config for its utf-8
-            if decoded in configured_zones:
+        # the names as they are configured, by the name IdnaDict will use
+        configured_zones = {}
+        for name in zones.keys():
+            encoded = idna_encode(name)
+            # always decode, it makes sure that any idna in the name is valid
+            decoded = idna_decode(encoded)
+            existing = configured_zones.setdefault(encoded, name)
+            if existing.lower() != name.lower():
                 raise ManagerException(
-                    f'"{decoded}" configured both in utf-8 and idna "{name}"'
+                    f'"{decoded}" configured both in utf-8 and idna "{encoded}"'
+                )
+            elif existing != name:
+                raise ManagerException(
+                    f'"{decoded}" configured more than once, as "{existing}" and "{name}"'
                 )
 
         # convert the zones portion of things into an IdnaDict
