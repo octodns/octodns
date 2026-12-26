@@ -2640,6 +2640,53 @@ zones:
         )
         mock_source.list_zones.assert_called_once()
 
+    def test_preprocess_zones_configured_spelling(self):
+        # these will be unused
+        environ['YAML_TMP_DIR'] = '/tmp'
+        environ['YAML_TMP_DIR2'] = '/tmp'
+        manager = Manager(get_config_filename('simple.yaml'))
+
+        utf8 = 'zajęzyk.tests.'
+        idna = idna_encode(utf8)
+        explicit = {'bar': 43}
+        for matcher in ({}, {'glob': '*.tests.'}, {'regex': r'\.tests\.$'}):
+            for configured, listed in (
+                (utf8, utf8),
+                (utf8, idna),
+                (idna, utf8),
+                ('Mixed.tests.', 'mixed.tests.'),
+                ('mixed.tests.', 'Mixed.tests.'),
+            ):
+                with self.subTest(
+                    matcher=matcher, configured=configured, listed=listed
+                ):
+                    mock_source = MagicMock()
+                    mock_source.list_zones.return_value = [
+                        listed,
+                        'other.tests.',
+                    ]
+                    dynamic = {'foo': 42, **matcher}
+                    zones = IdnaDict({'*': dynamic, configured: explicit})
+                    got = manager._preprocess_zones(
+                        zones, sources=[mock_source]
+                    )
+                    # the explicit config wins no matter how the source spells
+                    # the zone's name
+                    self.assertEqual(
+                        {
+                            idna_encode(configured): explicit,
+                            'other.tests.': {'foo': 42},
+                        },
+                        dict(got),
+                    )
+
+        # matching is done against the name as listed by the source
+        mock_source = MagicMock()
+        mock_source.list_zones.return_value = [utf8, 'other.tests.']
+        zones = IdnaDict({'*': {'foo': 42, 'glob': 'zaję*'}})
+        got = manager._preprocess_zones(zones, sources=[mock_source])
+        self.assertEqual({idna: {'foo': 42}}, dict(got))
+
     def test_preprocess_zones_multiple_single_source(self):
         # these will be unused
         environ['YAML_TMP_DIR'] = '/tmp'
