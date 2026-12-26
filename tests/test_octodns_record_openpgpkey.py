@@ -88,6 +88,8 @@ class TestRecordOpenpgpkey(TestCase):
         Record.enable_validators(['legacy'])
         record = Record.new(self.zone, '', data('', 'mQENBF'))
         self.assertEqual(['', 'mQENBF'], record.values)
+        record = Record.new(self.zone, '', data('  '))
+        self.assertEqual(['  '], record.values)
 
         Record.enable_validators(['strict'])
         for values, expected in (
@@ -98,6 +100,11 @@ class TestRecordOpenpgpkey(TestCase):
             (('mQENBF', ''), ['empty value']),
             (('mQENBF', None), ['empty value']),
             (('', 'mQENBF', ''), ['empty value', 'empty value']),
+            # values of only whitespace are empty too
+            (('  ',), ['empty value']),
+            (('  ', 'mQENBF'), ['empty value']),
+            (('mQENBF', '\t\n'), ['empty value']),
+            (('', '  '), ['empty value', 'empty value']),
             # no values and all empty are only reported once
             ((), ['missing value(s)']),
             (('',), ['missing value(s)']),
