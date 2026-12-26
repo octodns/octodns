@@ -14,17 +14,20 @@ from logging import INFO, getLogger
 from re import compile as re_compile
 from sys import stdout
 
+import dns.exception
+
 from . import __version__
 from .deprecation import deprecated
+from .dnssec import parent_ds
 from .idna import IdnaDict, idna_decode, idna_encode
 from .merge import REGISTRY as merger_registry
 from .merge.base import BaseMerger
 from .processor.arpa import AutoArpa
 from .processor.meta import MetaProcessor
-from .provider.base import BaseProvider
-from .provider.plan import Plan
+from .provider.base import BaseProvider, DnssecOperation
+from .provider.plan import DnssecDisableUnsafe, Plan
 from .provider.yaml import SplitYamlProvider, YamlProvider
-from .record import Record
+from .record import Create, Record, Update
 from .record.exception import RecordException
 from .record.validator import RecordValidator, ValueValidator
 from .secret.environ import EnvironSecrets
@@ -1016,6 +1019,7 @@ class Manager(object):
         force=False,
         plan_output_fh=stdout,
         checksum=None,
+        force_dnssec_disable=False,
     ):
         self.log.info(
             'sync: eligible_zones=%s, eligible_targets=%s, dry_run=%s, force=%s, plan_output_fh=%s, checksum=%s',
@@ -1026,6 +1030,7 @@ class Manager(object):
             getattr(plan_output_fh, 'name', plan_output_fh.__class__.__name__),
             checksum,
         )
+        self.log.debug('sync: force_dnssec_disable=%s', force_dnssec_disable)
 
         if checksum and not self.enable_checksum:
             # without a computed checksum there's nothing to compare against
@@ -1262,6 +1267,10 @@ class Manager(object):
             self.log.debug('sync:   checking safety')
             for target, plan in plans:
                 plan.raise_if_unsafe()
+
+        # Deliberately independent of force, stopping DNSSEC signing has its
+        # own override
+        self._dnssec_check_disables(plans, force_dnssec_disable)
 
         if dry_run and not checksum:
             return 0
@@ -1504,6 +1513,153 @@ class Manager(object):
                 raise ManagerException(
                     f'Zone {decoded_zone_name}, unknown processor: {processor}'
                 )
+
+    def _dnssec_ds_change(self, plans, zone_name):
+        '''
+        Find a plan in the batch that changes ``zone_name``'s DS records in
+        its parent, either publishing them (a create or update) or removing
+        them (a delete). The batch can hold plans for many zones, DS changes
+        for any other zone are ignored.
+
+        A plan that publishes ``zone_name``'s DS records is preferred over one
+        that removes them.
+
+        :param plans: The (target, plan) pairs being synced.
+        :type plans: list[tuple]
+        :param zone_name: The child zone's (IDNA encoded) name.
+        :type zone_name: str
+
+        :return: The (target, plan, publishes) of the first plan that
+                 publishes DS records for ``zone_name``, ``publishes`` True, or
+                 failing that of the first plan that removes them,
+                 ``publishes`` False, None if there isn't one.
+        :rtype: tuple or None
+        '''
+        remover = None
+        for target, plan in plans:
+            for change in plan.changes:
+                record = change.record
+                if record._type != 'DS' or record.fqdn != zone_name:
+                    continue
+                if isinstance(change, (Create, Update)):
+                    return target, plan, True
+                if remover is None:
+                    remover = (target, plan, False)
+        return remover
+
+    def _dnssec_check_disables(self, plans, force_dnssec_disable=False):
+        '''
+        Refuse plans that stop DNSSEC signing while the zone's parent may
+        still have DS records for it.
+
+        Stopping signing while a DS record exists at the parent makes the
+        zone bogus to validating resolvers. Only plans whose
+        :attr:`Plan.dnssec_meta <octodns.provider.plan.Plan.dnssec_meta>`
+        operations include :attr:`DnssecOperation.STOP_SIGNING <octodns.provider.base.DnssecOperation.STOP_SIGNING>` are
+        checked, enabling and DS withdrawal requests never are. For each zone that stops signing,
+        before any plan applies:
+
+        - Any plan in the batch that creates or updates the zone's DS records
+          is refused.
+        - Any plan in the batch that deletes the zone's DS records is
+          refused. Child zones' plans apply before their parents', so
+          signing would stop before the DS is removed, and without waiting
+          for its TTL to expire. The DS removal has to be synced first and
+          signing disabled in a later sync.
+        - A plan whose observed state reports ``parent_ds_seen`` True, the
+          provider's own view that the parent publishes a DS for the zone,
+          is refused, without a DNS query. The default
+          :meth:`BaseProvider._dnssec_operations` doesn't plan
+          :attr:`DnssecOperation.STOP_SIGNING <octodns.provider.base.DnssecOperation.STOP_SIGNING>` while it's True, it
+          holds the disable with a warning instead, so this only refuses a
+          provider whose own override plans it.
+        - Otherwise one live DS lookup, :func:`octodns.dnssec.parent_ds`, is
+          made, shared across the zone's targets. A failed lookup, or one that
+          finds DS records, is refused. A "no DS" answer from the child side
+          of the delegation, e.g. a server authoritative for the zone with
+          split DNS, counts as a failed lookup.
+
+        These are safety checks with a limited view. A negative lookup is one
+        resolver's view of the parent, it doesn't prove the DS records have
+        been removed there. The operator must still confirm removal at the
+        parent and let the old DS TTL expire before signing stops.
+
+        :param plans: The (target, plan) pairs being synced.
+        :type plans: list[tuple]
+        :param force_dnssec_disable: Skip all of these checks, logging a
+                                     warning for each plan that stops
+                                     signing.
+        :type force_dnssec_disable: bool
+
+        :raises DnssecDisableUnsafe: When a zone that stops signing has its
+                                     DS records published or removed in the
+                                     same sync, a provider reports DS
+                                     records at its parent, or the lookup
+                                     finds, or fails to rule out, DS records
+                                     there.
+        '''
+        stopping = []
+        for target, plan in plans:
+            # only core's DNSSEC operations, a provider's own meta is never
+            # checked
+            dnssec_meta = plan.dnssec_meta
+            if not dnssec_meta:
+                continue
+            dnssec = dnssec_meta['dnssec']
+            operations = dnssec['operations']
+            if (
+                not isinstance(operations, list)
+                or DnssecOperation.STOP_SIGNING not in operations
+            ):
+                continue
+
+            if force_dnssec_disable:
+                self.log.warning(
+                    '_dnssec_check_disables: zone=%s, target=%s, stopping DNSSEC signing without the DS safety checks, force_dnssec_disable is set',
+                    plan.desired.decoded_name,
+                    target.id,
+                )
+                continue
+            state = dnssec.get('state')
+            parent_ds_seen = (
+                isinstance(state, dict) and state.get('parent_ds_seen') is True
+            )
+            stopping.append((target, plan, parent_ds_seen))
+
+        checked = set()
+        for _, plan, _ in stopping:
+            zone_name = plan.desired.name
+            if zone_name in checked:
+                # already checked and found safe, an unsafe result would
+                # have raised
+                continue
+            checked.add(zone_name)
+            decoded_zone_name = idna_decode(zone_name)
+
+            ds_change = self._dnssec_ds_change(plans, zone_name)
+            if ds_change:
+                ds_target, ds_plan, publishes = ds_change
+                changer = (ds_target.id, ds_plan.desired.decoded_name)
+                if publishes:
+                    raise DnssecDisableUnsafe(
+                        decoded_zone_name, publisher=changer
+                    )
+                raise DnssecDisableUnsafe(decoded_zone_name, remover=changer)
+
+            # the providers' own view, checked across all of the zone's
+            # targets before making the live query
+            for target, other, parent_ds_seen in stopping:
+                if other.desired.name == zone_name and parent_ds_seen:
+                    raise DnssecDisableUnsafe(
+                        decoded_zone_name, reporter=target.id
+                    )
+
+            try:
+                ds = parent_ds(zone_name)
+            except dns.exception.DNSException as e:
+                raise DnssecDisableUnsafe(decoded_zone_name, error=e)
+            if ds:
+                raise DnssecDisableUnsafe(decoded_zone_name, ds=ds)
 
     def _zone_dnssec_config(self, zone_name, zone_config):
         '''
