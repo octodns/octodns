@@ -402,3 +402,137 @@ class TestSpfDnsLookupProcessor(TestCase):
         with self.assertRaises(SpfDnsLookupException):
             processor.process_source_zone(zone, None)
         resolver_mock.assert_called_with('example.com', 'TXT')
+
+    @patch('dns.resolver.resolve')
+    def test_processor_with_qualifiers(self, resolver_mock):
+        processor = SpfDnsLookupProcessor('test')
+
+        def build_zone(value):
+            zone = Zone('unit.tests.', [])
+            zone.add_record(
+                Record.new(
+                    zone, '', {'type': 'TXT', 'ttl': 86400, 'value': value}
+                )
+            )
+            return zone
+
+        txt_value_mock = MagicMock()
+        for qualifier in ('+', '-', '~', '?'):
+            # 10 lookups is fine
+            mechanisms = f'{qualifier}a {qualifier}mx:example.com ' * 5
+            zone = build_zone(f'v=spf1 {mechanisms}~all')
+            self.assertEqual(zone, processor.process_source_zone(zone, None))
+
+            # 11 is too many
+            zone = build_zone(
+                f'v=spf1 {mechanisms}{qualifier}exists:example.com ~all'
+            )
+            with self.assertRaises(SpfDnsLookupException):
+                processor.process_source_zone(zone, None)
+
+            # ptr is deprecated
+            zone = build_zone(f'v=spf1 {qualifier}ptr ~all')
+            with self.assertRaises(SpfValueException):
+                processor.process_source_zone(zone, None)
+
+            # includes are followed
+            zone = build_zone(f'v=spf1 {qualifier}include:example.com ~all')
+            resolver_mock.reset_mock()
+            txt_value_mock.to_text.return_value = f'"v=spf1 {mechanisms}-all"'
+            resolver_mock.return_value = [txt_value_mock]
+            with self.assertRaises(SpfDnsLookupException):
+                processor.process_source_zone(zone, None)
+            resolver_mock.assert_called_once_with('example.com', 'TXT')
+
+    @patch('dns.resolver.resolve')
+    def test_processor_include_with_macro(self, resolver_mock):
+        processor = SpfDnsLookupProcessor('test')
+
+        def build_zone(value):
+            zone = Zone('unit.tests.', [])
+            zone.add_record(
+                Record.new(
+                    zone, '', {'type': 'TXT', 'ttl': 86400, 'value': value}
+                )
+            )
+            return zone
+
+        # Macros are expanded for each message, so there's nothing to resolve
+        zone = build_zone(
+            'v=spf1 include:%{ir}.example.com ?include:%{d}.example.com ~all'
+        )
+        self.assertEqual(zone, processor.process_source_zone(zone, None))
+        resolver_mock.assert_not_called()
+
+        # They still count as a lookup each, 10 lookups is fine
+        mechanisms = 'a mx ' * 4 + 'a '
+        zone = build_zone(
+            f'v=spf1 {mechanisms}include:%{{ir}}.example.com ~all'
+        )
+        self.assertEqual(zone, processor.process_source_zone(zone, None))
+        # 11 is too many
+        zone = build_zone(
+            f'v=spf1 {mechanisms}include:%{{ir}}.example.com mx ~all'
+        )
+        with self.assertRaises(SpfDnsLookupException):
+            processor.process_source_zone(zone, None)
+        resolver_mock.assert_not_called()
+
+    @patch('dns.resolver.resolve')
+    def test_processor_limit_on_last_term(self, resolver_mock):
+        processor = SpfDnsLookupProcessor('test')
+
+        def build_zone(value):
+            zone = Zone('unit.tests.', [])
+            zone.add_record(
+                Record.new(
+                    zone, '', {'type': 'TXT', 'ttl': 86400, 'value': value}
+                )
+            )
+            return zone
+
+        nine = ' '.join(['a'] * 9)
+        for term in (
+            'a',
+            'mx',
+            'exists:example.com',
+            'redirect=example.com',
+            'include:%{ir}.example.com',
+        ):
+            # 10 lookups is fine
+            zone = build_zone(f'v=spf1 {nine} {term}')
+            self.assertEqual(zone, processor.process_source_zone(zone, None))
+
+            # 11 is too many, even when nothing follows the last one
+            zone = build_zone(f'v=spf1 {nine} a {term}')
+            with self.assertRaises(SpfDnsLookupException):
+                processor.process_source_zone(zone, None)
+
+        # An include that's over the limit isn't resolved
+        zone = build_zone(f'v=spf1 {nine} a include:example.com')
+        with self.assertRaises(SpfDnsLookupException):
+            processor.process_source_zone(zone, None)
+        resolver_mock.assert_not_called()
+
+        # The last term of an included record can be the one over the limit
+        txt_value_mock = MagicMock()
+        resolver_mock.return_value = [txt_value_mock]
+        zone = build_zone('v=spf1 include:example.com')
+        txt_value_mock.to_text.return_value = f'"v=spf1 {nine}"'
+        self.assertEqual(zone, processor.process_source_zone(zone, None))
+        txt_value_mock.to_text.return_value = f'"v=spf1 {nine} a"'
+        with self.assertRaises(SpfDnsLookupException):
+            processor.process_source_zone(zone, None)
+
+    def test_all_is_not_a_lookup(self):
+        processor = SpfDnsLookupProcessor('test')
+        record = Record.new(
+            Zone('unit.tests.', []),
+            '',
+            {'type': 'TXT', 'ttl': 86400, 'value': 'v=spf1 a mx all'},
+        )
+
+        for term in ('all', '+all', '-all', '~all', '?all'):
+            self.assertEqual(
+                2, processor._check_dns_lookups(record, [f'v=spf1 a mx {term}'])
+            )

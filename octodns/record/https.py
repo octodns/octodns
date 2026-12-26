@@ -9,10 +9,12 @@ from .svcb import (
     SvcbValueValidator,
     _SvcbValueBase,
 )
+from .validator import values_required_validator
 
 
 class HttpsValue(_SvcbValueBase):
     VALIDATORS = [
+        values_required_validator,
         SvcbValueValidator('https-value-rfc', sets={'legacy', 'strict'}),
         SvcbValueBestPracticeValidator(
             'https-value-best-practice', sets={'best-practice'}

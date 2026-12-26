@@ -170,6 +170,9 @@ def main():
     output = StringIO()
     if output_format == 'csv':
         csvout = writer(output, quoting=QUOTE_NONE, quotechar=None)
+        # QUOTE_NONE can't write values with commas, e.g. DMARC's rua or HTTPS's
+        # alpn, so rows with one get standard quoting
+        csvout_quoted = writer(output)
         csvheader = ['Name', 'Type', 'TTL']
         csvheader = [*csvheader, *resolvers]
         csvheader.append('Consistent')
@@ -185,7 +188,10 @@ def main():
                 csvrow.append(answer)
 
             csvrow.append(bool(len(values_check) == 1))
-            csvout.writerow(csvrow)
+            if any(',' in str(value) for value in csvrow):
+                csvout_quoted.writerow(csvrow)
+            else:
+                csvout.writerow(csvrow)
 
     elif output_format == 'json':
         jsonout = defaultdict(lambda: defaultdict(dict))

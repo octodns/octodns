@@ -735,23 +735,24 @@ class TestRecordNaptr(TestCase):
         )
 
         # invalid flags
-        self.assertEqual(
-            ['unrecognized flags "X"'],
-            validate(
-                NaptrValue,
-                [
-                    {
-                        'order': 10,
-                        'preference': 20,
-                        'flags': 'X',
-                        'service': 'svc',
-                        'regexp': '',
-                        'replacement': '.',
-                    }
-                ],
-                'NAPTR',
-            ),
-        )
+        for flags in ('X', 1):
+            self.assertEqual(
+                [f'unrecognized flags "{flags}"'],
+                validate(
+                    NaptrValue,
+                    [
+                        {
+                            'order': 10,
+                            'preference': 20,
+                            'flags': flags,
+                            'service': 'svc',
+                            'regexp': '',
+                            'replacement': '.',
+                        }
+                    ],
+                    'NAPTR',
+                ),
+            )
 
         # missing all fields
         self.assertEqual(
