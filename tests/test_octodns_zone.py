@@ -78,6 +78,9 @@ class TestZone(TestCase):
             ('xn--dj-kia8a.foo', 'xn--dj-kia8a.foo.unit.tests'),
             ('bar.xn--dj-kia8a', 'bar.xn--dj-kia8a.unit.tests'),
             ('bar.xn--dj-kia8a.foo', 'bar.xn--dj-kia8a.foo.unit.tests'),
+            # case doesn't matter
+            ('foo', 'Foo.Unit.TESTS.'),
+            ('déjà', 'DÉJÀ.Unit.TESTS.'),
         ):
             self.assertEqual(hostname, zone.hostname_from_fqdn(fqdn))
 
@@ -321,6 +324,13 @@ class TestZone(TestCase):
         self.assertFalse(zone.owns('A', 'foo-unit.tests.'))
         # we do something that ends with the sub-zone, but isn't at a boundary
         self.assertTrue(zone.owns('A', 'foo-sub.unit.tests.'))
+
+        # case doesn't matter
+        self.assertTrue(zone.owns('A', 'Unit.TESTS.'))
+        self.assertTrue(zone.owns('A', 'WWW.Unit.TESTS'))
+        self.assertTrue(zone.owns('NS', 'SUB.Unit.TESTS.'))
+        self.assertFalse(zone.owns('A', 'SUB.Unit.TESTS.'))
+        self.assertFalse(zone.owns('A', 'www.SUB.Unit.TESTS.'))
 
     def test_sub_zones(self):
         # NS for exactly the sub is allowed
