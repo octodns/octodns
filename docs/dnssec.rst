@@ -285,20 +285,13 @@ Enabling DNSSEC on a zone
 
      octodns-sync --config-file=./config/production.yaml --doit
 
-   After enabling, the provider logs the DS records to publish, for example::
+   After enabling, octoDNS logs one line pointing at ``octodns-dnssec`` for
+   the DS records, for example::
 
-     DnssecProvider DS for dnssec.tests., publish at the parent only once signer's nameservers are the only ones in the zone's delegation: 55648 13 2 7803ae5d237c5397e151b0c362b8dbf49867673bc090764faeaab86f23f379b4
+     DnssecProvider apply: enabled DNSSEC for dnssec.tests., once it's signing run octodns-dnssec --output-format records for the DS records to publish at the parent, only once signer's nameservers are the only ones in the zone's delegation
 
-   It logs them only once the provider reports the zone as signing, with no
-   DNSSEC operation in progress and no DS withdrawal requested. Many
-   providers take a while to finish enabling, so it often logs that the DS
-   records aren't ready to publish yet instead, with the reason, for
-   example::
-
-     DnssecProvider DS records for dnssec.tests. are not ready to publish at the parent, a DNSSEC operation is in progress; run octodns-dnssec later to get them
-
-   If the provider hasn't generated the keys yet, it logs that they aren't
-   available yet instead.
+   It doesn't log the DS records themselves. Many providers take a while to
+   finish enabling, see the next step.
 
 #. Wait for the provider to finish. Run this until the target shows
    ``Signing: yes`` and ``In progress: no``, and lists a DS record for one of
@@ -907,8 +900,7 @@ Hooks
   Required. Returns a dict of observed facts about the zone at the provider.
   It must never depend on the zone's desired ``dnssec`` config. octoDNS calls
   it during planning only when the zone sets ``enabled`` and this target is
-  active, from ``_dnssec_log_ds`` after ``enable``, and when
-  ``octodns-dnssec`` reports the zone. The zone you get may have no records,
+  active, and when ``octodns-dnssec`` reports the zone. The zone you get may have no records,
   so look it up by name. Keys:
 
   - ``signing``: ``True``, ``False``, or ``None`` when the provider can't
@@ -1015,9 +1007,8 @@ Hooks
   to, such as a revoked key. ``role`` is the only other signal octoDNS has, so
   a DS-only key with ``role: zsk`` raises a ``ProviderException``: a DS doesn't
   refer to a ZSK. octoDNS reports a DS-only key's DS records with a digest
-  type other than SHA-256 or SHA-384, but doesn't log them for publishing,
-  and logs a warning for a key that has only such DS records.
-  ``octodns-dnssec`` marks them ``don't publish``, see
+  type other than SHA-256 or SHA-384, but ``octodns-dnssec`` marks them
+  ``don't publish``, see
   `The octodns-dnssec command`_.
 
   Leave out key tags, octoDNS works them out. Leave out a key whose public key
@@ -1058,14 +1049,9 @@ notifying secondaries, before the DNSSEC operations: a failed operation
 leaves the record changes applied. If your provider declines an operation at
 apply time, it may skip it with a warning. The next sync plans it again.
 
-After ``enable``, call
-:meth:`~octodns.provider.base.BaseProvider._dnssec_log_ds` to log the DS
-records for the operator. It never raises. It asks
-:meth:`~octodns.provider.base.BaseProvider._dnssec_state` for the zone's state
-first and logs no DS records unless the zone is signing, with no operation in
-progress and no DS withdrawal requested. It logs why they aren't ready
-instead. It skips DS records with a digest type other than SHA-256 or
-SHA-384, and logs a warning instead for a key that has only such DS records.
+Don't log DS records after ``enable``. Once ``_apply`` returns,
+:meth:`~octodns.provider.base.BaseProvider.apply` logs one line that points
+the operator at ``octodns-dnssec --output-format records``.
 
 Provider-specific constraints while signing, such as a TTL cap, belong in
 ``_process_desired_zone``. By the time it runs, ``desired.dnssec`` is already
@@ -1145,6 +1131,5 @@ Skeleton
            for operation in dnssec_meta['dnssec']['operations']:
                if operation == DnssecOperation.ENABLE:
                    self._client.enable_dnssec(desired.name)
-                   self._dnssec_log_ds(desired)
                elif operation == DnssecOperation.STOP_SIGNING:
                    self._client.disable_dnssec(desired.name)
