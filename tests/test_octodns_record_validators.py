@@ -24,6 +24,7 @@ from octodns.record.base import (
 from octodns.record.cname import CnameRootValidator
 from octodns.record.dynamic import DynamicValidator
 from octodns.record.geo import GeoValidator
+from octodns.record.mx import MxValue
 from octodns.record.srv import SrvNameValidator, SrvRecord
 from octodns.record.uri import UriNameValidator, UriRecord
 from octodns.record.validator import (
@@ -923,3 +924,67 @@ class TestNullFields(TestCase):
                 ('URLFWD', self.urlfwd, self.urlfwd_reasons),
             ),
         )
+
+
+class TestValuesRequired(TestCase):
+    zone = Zone('unit.tests.', [])
+    # The types whose own validators only check individual values
+    types = (
+        'CAA',
+        'DS',
+        'HTTPS',
+        'LOC',
+        'MX',
+        'NAPTR',
+        'SRV',
+        'SSHFP',
+        'SVCB',
+        'TLSA',
+        'URI',
+        'URLFWD',
+    )
+
+    def setUp(self):
+        self.addCleanup(Record.enable_validators, ['legacy'])
+
+    def new(self, _type, data, **kwargs):
+        # SRV and URI require a name like this one
+        return Record.new(
+            self.zone,
+            '_test._tcp',
+            {'type': _type, 'ttl': 60, **data},
+            **kwargs,
+        )
+
+    def test_strict(self):
+        Record.enable_validators(['strict'])
+        # A and OPENPGPKEY check for this themselves, it's only reported once
+        for _type in self.types + ('A', 'OPENPGPKEY'):
+            for data in ({}, {'value': None}, {'values': []}, {'values': None}):
+                with self.subTest(type=_type, data=data):
+                    with self.assertRaises(ValidationError) as ctx:
+                        self.new(_type, data)
+                    self.assertEqual(
+                        ['missing value(s)'], ctx.exception.reasons
+                    )
+
+    def test_strict_lenient(self):
+        Record.enable_validators(['strict'])
+        for _type in self.types:
+            with self.subTest(type=_type):
+                record = self.new(_type, {'values': []}, lenient=True)
+                self.assertEqual([], record.values)
+
+    def test_strict_with_value(self):
+        Record.enable_validators(['strict'])
+        value = {'preference': 10, 'exchange': 'mx.unit.tests.'}
+        for data in ({'value': value}, {'values': [value]}):
+            record = self.new('MX', data)
+            self.assertEqual([MxValue(value)], record.values)
+
+    def test_legacy(self):
+        # legacy still loads them
+        Record.enable_validators(['legacy'])
+        for _type in self.types:
+            with self.subTest(type=_type):
+                self.assertEqual([], self.new(_type, {'values': []}).values)

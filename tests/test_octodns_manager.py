@@ -2211,6 +2211,42 @@ zones:
             str(ctx.exception),
         )
 
+        # same when each name is only partly idna
+        with self.assertRaises(ManagerException) as ctx:
+            manager._config_zones(
+                {'déjà.xn--dj-kia8a.vu.': 42, 'xn--dj-kia8a.déjà.vu.': 43}
+            )
+        self.assertEqual(
+            '"déjà.déjà.vu." configured both in utf-8 and idna "xn--dj-kia8a.xn--dj-kia8a.vu."',
+            str(ctx.exception),
+        )
+
+        # names that only differ by case are an error
+        with self.assertRaises(ManagerException) as ctx:
+            manager._config_zones({'unit.tests.': 42, 'Unit.Tests.': 43})
+        self.assertEqual(
+            '"unit.tests." configured more than once, as "unit.tests." and "Unit.Tests."',
+            str(ctx.exception),
+        )
+        with self.assertRaises(ManagerException) as ctx:
+            manager._config_zones({'DÉJÀ.vu.': 42, 'déjà.vu.': 43})
+        self.assertEqual(
+            '"déjà.vu." configured more than once, as "DÉJÀ.vu." and "déjà.vu."',
+            str(ctx.exception),
+        )
+        # Σ at the end of a label is an uppercase σ
+        with self.assertRaises(ManagerException) as ctx:
+            manager._config_zones({'ΑΣ.': 42, 'ασ.': 43})
+        self.assertEqual(
+            '"ασ." configured more than once, as "ΑΣ." and "ασ."',
+            str(ctx.exception),
+        )
+        # ς is a different name
+        self.assertEqual(
+            {'xn--mxa0b.': 42, 'xn--mxa8a.': 43},
+            dict(manager._config_zones({'ΑΣ.': 42, 'ας.': 43})),
+        )
+
     def test_auto_arpa(self):
         with TemporaryDirectory() as tmpdir:
             environ['YAML_TMP_DIR'] = tmpdir.dirname
@@ -2238,6 +2274,16 @@ zones:
                 manager.sync(
                     dry_run=False,
                     eligible_zones=['unit.tests.', '3.2.2.in-addr.arpa.'],
+                )
+            self.assertEqual(
+                'ARPA zones cannot be synced during partial runs when auto_arpa is enabled',
+                str(ctx.exception),
+            )
+
+            # case doesn't matter
+            with self.assertRaises(ManagerException) as ctx:
+                manager.sync(
+                    dry_run=False, eligible_zones=['3.2.2.in-addr.ARPA.']
                 )
             self.assertEqual(
                 'ARPA zones cannot be synced during partial runs when auto_arpa is enabled',

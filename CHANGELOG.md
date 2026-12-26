@@ -1,3 +1,59 @@
+## 1.23.0 - 2026-12-26 - The one where AI bots decided to find the edge cases
+
+Most of what's here is minor tweaks and fixes to edge cases around UTF-8, and
+record type details. There's a ton of changes, but they're mostly small and not
+a lot of people should run into them. Many would have prevented runs, some new
+validation errors may appear for people who have enabled the new sets, others
+will make small tweaks/changes to data that was previously incorrect. Some care
+should be taken when making updates post-upgrade to verify any changes are what
+you expect.
+
+Minor:
+
+* Add `values-required` strict validator that rejects CAA, DS, HTTPS, LOC, MX, NAPTR, SRV, SSHFP, SVCB, TLSA, URI, and URLFWD records without any values - [#1555](https://github.com/octodns/octodns/pull/1555)
+* Add `openpgpkey-value-not-empty` strict validator that rejects empty values in OPENPGPKEY records - [#1530](https://github.com/octodns/octodns/pull/1530)
+* Add `ns-delegation-occlusion` and `ds-at-delegation` strict zone validators - [#1513](https://github.com/octodns/octodns/pull/1513)
+* Add `name-wildcard-best-practice` validator (in the `best-practice` set) that flags a `*` anywhere in a record name other than as the entire leftmost label, where it would be a literal character rather than a wildcard - [#1479](https://github.com/octodns/octodns/pull/1479)
+* Allow single `_service` label URI names such as `_kerberos` in `uri-name`, and make `uri-name-rfc` follow RFC 7553 §4.1 (any number of RFC 6335 or RFC 6117 labels, up to 32 characters, leading digits allowed, service labels below the apex) - [#1475](https://github.com/octodns/octodns/pull/1475)
+* Add mergers subsystem for combining same-name/type record values from separate sources (e.g. CAA `issue` values) instead of raising `DuplicateRecordException`; merged records are built through `Record.new` and validated like any other record - [#1464](https://github.com/octodns/octodns/pull/1464)
+* Add `sub-zone-delegation` best-practice zone validator
+
+Patch:
+
+* Fix names with an uppercase `Σ` at the end of a word sometimes encoding as `ς` rather than `σ`, records and zones using such names will be renamed - [#1556](https://github.com/octodns/octodns/pull/1556)
+* Fix `TinyDnsFileSource` failing on `^` PTR lines and skipping other lines when the zone part of the name has uppercase letters - [#1554](https://github.com/octodns/octodns/pull/1554)
+* Fix `TinyDnsFileSource` failing on `^` PTR lines for `ip6.arpa` names without a trailing dot and `in-addr.arpa` names with one, and losing the PTR of `=` and `6` lines whose host name is under arpa - [#1553](https://github.com/octodns/octodns/pull/1553)
+* Fix `auto_arpa` partial run check missing ARPA zone names with uppercase letters - [#1551](https://github.com/octodns/octodns/pull/1551)
+* Fix zones configured more than once under names that differ only by case or IDNA encoding silently using the last one, it's now an error - [#1552](https://github.com/octodns/octodns/pull/1552)
+* Fix URI record targets being lowercased, which broke case-sensitive paths, and IDNA-encode only their host; other UTF-8 characters are percent-encoded. UTF-8 hosts nested inside a target, e.g. `krb5srv:m:kkdcp:https://...`, are no longer IDNA-encoded and need to be configured in their `xn--` form - [#1537](https://github.com/octodns/octodns/pull/1537)
+* Fix `SpfDnsLookupProcessor` missing an 11th DNS lookup when it's the last term in the SPF record - [#1550](https://github.com/octodns/octodns/pull/1550)
+* Fix `SpfDnsLookupProcessor` stopping the sync when an SPF `include` contains a macro - [#1549](https://github.com/octodns/octodns/pull/1549)
+* Fix dynamic zone configs overriding explicitly configured zones when the source lists the name in UTF-8 or mixed-case - [#1545](https://github.com/octodns/octodns/pull/1545)
+* Fix null record fields, such as a blank MX `preference`, raising exceptions instead of being reported as validation errors - [#1536](https://github.com/octodns/octodns/pull/1536)
+* Fix alias zones failing to sync when the `alias:` value is mixed-case or UTF-8 - [#1535](https://github.com/octodns/octodns/pull/1535)
+* Fix `--checksum` applying changes without `--doit` when `enable_checksum` is off, it's now an error - [#1520](https://github.com/octodns/octodns/pull/1520)
+* Fix `SpfDnsLookupProcessor` ignoring SPF mechanisms that have a qualifier, such as `+mx` or `?include:`, and counting `all` as a DNS lookup - [#1534](https://github.com/octodns/octodns/pull/1534)
+* Fix `octodns-report` crashing on CSV output when an answer contains a comma, e.g. DMARC `rua` lists or HTTPS `alpn` - [#1527](https://github.com/octodns/octodns/pull/1527)
+* Fix `TinyDnsFileSource` failing to load lines that omit the ttl but have a timestamp or lo - [#1538](https://github.com/octodns/octodns/pull/1538)
+* Fix `AutoArpa` generating invalid `PTR` values for wildcard records below a name, e.g. `*.sub`. Existing ones in `lenient` arpa zones will be removed on the next sync. - [#1526](https://github.com/octodns/octodns/pull/1526)
+* Fix alias zones being planned with another zone's `processors` and `lenient` setting instead of their source zone's - [#1521](https://github.com/octodns/octodns/pull/1521)
+* Fix alias zones running their source zone's processors twice, which broke `OwnershipProcessor` and `AcmeManagingProcessor`. Processors now run once on an alias, over the source zone's records as populated - [#1522](https://github.com/octodns/octodns/pull/1522)
+* Fix `TtlClampProcessor` modifying records in place rather than replacing them with clamped copies - [#1523](https://github.com/octodns/octodns/pull/1523)
+* Fix empty TXT and SPF values being left out of `record.data`, `Record.copy()`, and YAML dumps - [#1524](https://github.com/octodns/octodns/pull/1524)
+* Fix `AutoArpa` adding geo and dynamic pool values to the record's own `values` - [#1519](https://github.com/octodns/octodns/pull/1519)
+* Fix `cname-target-resolvable-in-zone`, `mx-target-resolvable-in-zone` and `srv-target-resolvable-in-zone` reporting targets covered by a wildcard record as missing - [#1518](https://github.com/octodns/octodns/pull/1518)
+* Fix TLSA and DS `from_rdata_text()` rejecting hex data that contains whitespace, which RFC 6698 and RFC 4034 allow - [#1508](https://github.com/octodns/octodns/pull/1508)
+* Alias zones are now only planned against their source zone's eligible targets, and are skipped when their source zone is skipped - [#1496](https://github.com/octodns/octodns/pull/1496)
+* Include each plan's zone and target in the sync checksum so a checksum can't approve the same changes for a different zone or target - [#1497](https://github.com/octodns/octodns/pull/1497)
+* Fix TXT and SPF values that start but don't end with `"` losing their first and last characters - [#1485](https://github.com/octodns/octodns/pull/1485)
+* Fix SVCB/HTTPS parsing of svcparam values containing `=` (such as base64 `ech` padding), and stop stripping a quote from values that aren't wrapped in matching quotes - [#1483](https://github.com/octodns/octodns/pull/1483)
+* Fix `srv-name-rfc` to follow RFC 6335 §5.1: allow service names starting with a digit (e.g. `_9pfs`), require at least one letter, and reject non US-ASCII letters and digits - [#1476](https://github.com/octodns/octodns/pull/1476)
+* Fix `ech` SvcParam validation raising `TypeError` for valid Base64 values in SVCB/HTTPS records - [#1473](https://github.com/octodns/octodns/pull/1473)
+* Log a debug message when planning skips a record marked `ignored`, matching `included` and `excluded` - [#1471](https://github.com/octodns/octodns/pull/1471)
+* Drop the redundant `caa-value-best-practice` validator from the `best-practice` set — `caa-best-practices` already applies the same issue-without-issuewild check at zone scope. It stays registered so it can still be enabled or disabled by name. Closes #1448 - [#1464](https://github.com/octodns/octodns/pull/1464)
+* Skip zone validators that check for missing records in `octodns-validate` when a zone has sources other than YAML
+* Fix TXT and SPF values losing literal wrapping quotes when records are copied, merged, templated, or dumped to YAML
+
 ## 1.22.0 - 2026-08-15
 
 Minor:

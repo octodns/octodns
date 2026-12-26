@@ -12,7 +12,11 @@ from .base import (
 )
 from .rr import RdataParseError
 from .target import _check_target_trailing_dot
-from .validator import ValidationReason, ValueValidator
+from .validator import (
+    ValidationReason,
+    ValueValidator,
+    values_required_validator,
+)
 
 
 class NaptrValueValidator(ValueValidator):
@@ -180,6 +184,7 @@ class NaptrValue(EqualityTupleMixin, dict):
     VALID_FLAGS = ('S', 'A', 'U', 'P', 's', 'a', 'u', 'p')
 
     VALIDATORS = [
+        values_required_validator,
         NaptrValueValidator('naptr-value', sets={'legacy'}),
         NaptrValueRfcValidator('naptr-value-rfc', sets={'strict'}),
         NaptrValueBestPracticeValidator(

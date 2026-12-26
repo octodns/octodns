@@ -13,7 +13,11 @@ from .base import (
     unquote,
 )
 from .rr import RdataParseError
-from .validator import ValidationReason, ValueValidator
+from .validator import (
+    ValidationReason,
+    ValueValidator,
+    values_required_validator,
+)
 
 
 class TlsaValueValidator(ValueValidator):
@@ -220,6 +224,7 @@ class TlsaValueBestPracticeValidator(ValueValidator):
 
 class TlsaValue(EqualityTupleMixin, dict):
     VALIDATORS = [
+        values_required_validator,
         TlsaValueValidator('tlsa-value', sets={'legacy'}),
         TlsaValueRfcValidator('tlsa-value-rfc', sets={'strict'}),
         TlsaValueBestPracticeValidator(
