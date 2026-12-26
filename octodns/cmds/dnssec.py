@@ -77,8 +77,31 @@ def publish_blocker(state, key, ds):
     return None
 
 
+def _comment_safe(text):
+    '''
+    Text made safe for a YAML comment line. Whitespace that isn't a space,
+    including line breaks such as CR, LF, NEL (U+0085), and the line and
+    paragraph separators (U+2028, U+2029), becomes a space, so it can't end
+    the comment. Any other character that isn't printable, e.g. a control
+    character such as ESC or DEL, which YAML may forbid, becomes its Python
+    backslash escape, e.g. ``\\x1b``.
+    '''
+    ret = []
+    for c in text:
+        if c.isspace():
+            ret.append(' ')
+        elif c.isprintable():
+            ret.append(c)
+        else:
+            ret.append(c.encode('unicode_escape').decode('ascii'))
+    return ''.join(ret)
+
+
 def _comment(text):
-    return [f'# {line}' for line in wrap(text, 78, break_long_words=False)]
+    return [
+        f'# {line}'
+        for line in wrap(_comment_safe(text), 78, break_long_words=False)
+    ]
 
 
 def _parent_lookup(zone):
@@ -251,12 +274,19 @@ def _zone_records(zone_name, zone, check_parent):
     sources = {}
     notes = []
     held = []
+    # each target's DS records to publish, those any target holds back, and
+    # whether a target couldn't be read, to check several targets agree
+    publishable = {}
+    blocked = []
+    unread = False
+    several = len(zone['targets']) > 1
     if not zone['targets']:
         notes.append('No signing targets.')
     for target_id, target in zone['targets'].items():
         # with several targets each held back DS names its own
-        where = f', target {target_id}' if len(zone['targets']) > 1 else ''
+        where = f', target {_comment_safe(target_id)}' if several else ''
         if target['error'] is not None:
+            unread = True
             notes.append(
                 f'Target {target_id}: unable to get its DNSSEC details: '
                 f'{target["error"]}'
@@ -264,16 +294,25 @@ def _zone_records(zone_name, zone, check_parent):
             continue
         if not target['keys']:
             notes.append(f'Target {target_id}: no keys reported yet.')
+        elif not any(key['ds'] for key in target['keys']):
+            notes.append(
+                f'Target {target_id}: reported {len(target["keys"])} key(s), '
+                'none with a DS record (only keys with the SEP flag, '
+                'key-signing keys, get one).'
+            )
+        own = publishable[target_id] = []
         for key in target['keys']:
             for ds in key['ds']:
                 blocker = publish_blocker(target['state'], key, ds)
                 if blocker:
+                    blocked.append(ds)
                     # a DS record isn't split over lines
                     held.append(
                         f'# not included{where}: {ds.to_rdata_text()} '
                         f'{blocker}'
                     )
                     continue
+                own.append(ds)
                 tags = sources.setdefault(target_id, [])
                 if key['key_tag'] not in tags:
                     tags.append(key['key_tag'])
@@ -282,7 +321,39 @@ def _zone_records(zone_name, zone, check_parent):
                     emitted.append(ds)
                     publish.append((key, ds))
 
-    if publish:
+    # several targets only get a record when they all agree on it, octoDNS
+    # doesn't support several independent signers
+    disagreement = None
+    if several and emitted:
+        if unread:
+            disagreement = (
+                'not every target\'s DNSSEC details could be read, so they '
+                'can\'t be checked for the same DS records'
+            )
+        elif any(ds in emitted for ds in blocked):
+            disagreement = (
+                'a target holds back a DS record that another target would '
+                'publish'
+            )
+        elif any(set(own) != set(emitted) for own in publishable.values()):
+            disagreement = 'the targets report different DS records'
+
+    if disagreement:
+        lines.extend(
+            _comment(
+                f'No record: {disagreement}. octoDNS doesn\'t support signing '
+                'a zone at several independent providers, name the one '
+                'signing provider in the zone\'s dnssec.targets.'
+            )
+        )
+        for target_id, own in publishable.items():
+            for ds in own:
+                # a DS record isn't split over lines
+                lines.append(
+                    f'# would publish, target {_comment_safe(target_id)}: '
+                    f'{ds.to_rdata_text()}'
+                )
+    elif publish:
         froms = []
         for target_id, tags in sources.items():
             label = 'key tag' if len(tags) == 1 else 'key tags'
@@ -345,7 +416,7 @@ def _zone_records(zone_name, zone, check_parent):
                     for ds in ds_list:
                         lines.append(f'#   {ds.to_rdata_text()}')
 
-    if publish:
+    if publish and not disagreement:
         values = sorted(emitted)
         record = {'type': 'DS'}
         if len(values) == 1:
@@ -362,21 +433,28 @@ def _zone_records(zone_name, zone, check_parent):
 def to_records(details, check_parent):
     '''
     Render :meth:`octodns.manager.Manager.dnssec_details` output as octoDNS
-    DS records for each zone's parent zone, ready to paste into its YAML
-    file.
+    DS records for each zone's parent zone, for its YAML file.
 
     Zones are grouped by parent zone, in parent name order. Each group is a
-    YAML document, it starts with ``---`` and a comment naming the parent
-    zone, saying so when the parent isn't in the config, and its records are
-    in the natural order the YAML zone files use, so each group loads as the
-    parent's zone file.
+    YAML document, it starts with ``---`` and comments naming the parent
+    zone, saying so when the parent isn't in the config, and saying how to
+    add the records to a parent that already has an entry for the name. Its
+    records are in octoDNS's default natural order, so a group loads on its
+    own as the zone file of a parent with no other records, unless the
+    parent's YamlProvider uses another ``order_mode``. The root zone's group,
+    for top-level domains, is informational, octoDNS doesn't manage the root.
 
     Each zone gets comments saying where its DS records come from, followed
     by a record holding the DS records that are fine to publish, see
     :func:`publish_blocker`. Every other DS is listed in a comment with its
-    reason, a zone with none to publish gets only comments. With
-    ``check_parent`` the parent lookup's findings are added as comments, the
-    record is the same either way. Zones are separated by a blank line.
+    reason, a zone with none to publish gets only comments. A zone with
+    several signing targets only gets a record when every target was read
+    and they all report the same DS records to publish, holding none of them
+    back, otherwise it gets comments only, listing each target's DS records.
+    With ``check_parent`` the parent lookup's findings are added as comments,
+    the record is the same either way. Zones are separated by a blank line.
+    Text from providers is made safe for a comment, see
+    :func:`_comment_safe`.
     '''
     groups = {}
     for zone_name, zone in details.items():
@@ -391,7 +469,16 @@ def to_records(details, check_parent):
         if not configured:
             header += ', not in this config'
         fragments.sort(key=lambda f: _natural(f[0]))
-        lines = ['---', *_comment(header)]
+        lines = [
+            '---',
+            *_comment(header),
+            *_comment(
+                'The --- and this group are a complete file only for a parent '
+                'with no other records. Where the parent has an entry for a '
+                'name, normally its NS records, make it a list holding both '
+                'records, not a second entry with the same name.'
+            ),
+        ]
         for _, fragment in fragments:
             lines.append('')
             lines.extend(fragment)

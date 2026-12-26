@@ -308,7 +308,7 @@ Enabling DNSSEC on a zone
 
 #. Publish the DS record at the parent, usually through your registrar. If
    octoDNS manages the parent zone, ``--output-format records`` writes the DS
-   records as an octoDNS record to paste into the parent zone's YAML file, see
+   records as an octoDNS record for the parent zone's YAML file, see
    `Records output`_::
 
      octodns-dnssec --config-file=./config/production.yaml --output-format records example.com.
@@ -316,8 +316,10 @@ Enabling DNSSEC on a zone
    The same cautions apply as for any DS. Only publish it once the signing
    target's nameservers are the only ones in the zone's delegation, see the
    step above. A DS belongs at a delegation point, so the parent zone also
-   needs the zone's NS records. If the parent zone doesn't have them yet,
-   add them along with the DS. Don't publish the DS in the same sync that
+   needs the zone's NS records. If the parent zone already has them, add the
+   DS record to the same entry, see `Adding the record to the parent`_. If it
+   doesn't have them yet, add them along with the DS, in the same entry.
+   Don't publish the DS in the same sync that
    stops signing the zone, octoDNS refuses that sync, see
    `Safety checks before stopping signing`_.
 
@@ -529,15 +531,19 @@ Records output
 ..............
 
 ``--output-format records`` writes each zone's DS records as an octoDNS DS
-record, ready to paste into the parent zone's YAML file. Zones are grouped by
-parent zone, and each group is a YAML document that starts with ``---`` and a
-comment naming the parent zone. Paste each group into that parent zone's YAML
-file. Here's the output for two zones with different parents:
+record for the parent zone's YAML file. Zones are grouped by parent zone, and
+each group is a YAML document that starts with ``---`` and comments naming the
+parent zone and saying how to add the records, see
+`Adding the record to the parent`_. Here's the output for two zones with
+different parents:
 
 .. code-block:: yaml
 
    ---
    # Records for the parent zone example.com.
+   # The --- and this group are a complete file only for a parent with no other
+   # records. Where the parent has an entry for a name, normally its NS records,
+   # make it a list holding both records, not a second entry with the same name.
 
    # DS records for dnssec.example.com.
    # From target signer, key tag 55648. Publish only once signer's nameservers are
@@ -552,6 +558,9 @@ file. Here's the output for two zones with different parents:
 
    ---
    # Records for the parent zone example.net., not in this config
+   # The --- and this group are a complete file only for a parent with no other
+   # records. Where the parent has an entry for a name, normally its NS records,
+   # make it a list holding both records, not a second entry with the same name.
 
    # DS records for orphan.example.net.
    # From target signer, key tag 55648. Publish only once signer's nameservers are
@@ -574,8 +583,13 @@ internationalized name is written in its UTF-8 form, as ``YamlProvider``
 writes record names.
 
 Groups are in parent zone name order, and within a group the records are in
-the order the YAML zone files use, so each group loads as a zone file on its
-own. A group always starts with ``---``, even when the output has only one.
+octoDNS's default natural order. A group always starts with ``---``, even when
+the output has only one. A group is a complete zone file only for a parent
+zone with no other records. For a parent whose ``YamlProvider`` sets
+``order_mode: simple``, reorder the records to match. The root zone's group,
+``.``, for top-level domains, is for information only: octoDNS doesn't manage
+the root zone, so the group can't be loaded as an octoDNS zone. Its DS
+records go to the TLD's registry.
 
 The record has a ``value`` for one DS and ``values`` for several, in the
 order a zone file has them. It has no ``ttl``, so the parent zone's default
@@ -605,8 +619,9 @@ its reason, using the same wording as the text output:
        key_tag: 55648
 
 A zone with nothing to publish gets comments only, in its parent's group,
-saying why: no signing targets, a target whose details couldn't be had, with
-the error, a target with no keys yet, or the reason for each DS:
+saying why: no signing targets, a target whose details couldn't be read, with
+the error, a target with no keys yet, a target whose keys have no DS record,
+or the reason for each DS:
 
 .. code-block:: yaml
 
@@ -618,9 +633,48 @@ the error, a target with no keys yet, or the reason for each DS:
    # Nothing to publish.
    # not included: 55648 13 2 6f3a1b9f543d62f724f068084f4fe6cc8f4398a3bc39201ca63c11b693883667 don't publish, the target isn't signing
 
-With several signing targets, the record holds the DS records of all of them,
-the comments name each target and its keys, and each DS that isn't included
-names its target.
+Only keys with the SEP flag, usually the KSK or CSK, get a DS record. A target
+that reports keys but none with a DS, for example only zone-signing keys, gets
+a note naming it, also when another target has DS records:
+
+.. code-block:: yaml
+
+   # DS records for dnssec.example.com.
+   # Nothing to publish.
+   # Target signer: reported 1 key(s), none with a DS record (only keys with the
+   # SEP flag, key-signing keys, get one).
+
+With several signing targets, a zone only gets a record when every target's
+details could be read and they all report the same DS records to publish, with
+no target holding any of them back, for example targets that share the same
+keys. The comments then name each target and its keys, and each DS that isn't
+included names its target:
+
+.. code-block:: yaml
+
+   # DS records for dnssec.example.com.
+   # From target signer, key tag 55648; target second, key tag 55648. Publish only
+   # once the nameservers of signer and second are the only ones in the zone's
+   # delegation.
+
+Otherwise the zone gets comments only. octoDNS doesn't support signing a zone
+at several independent providers, so a ``No record`` comment says why there's
+no record and to name the one signing provider in the zone's
+``dnssec.targets``. Each target's DS records to publish follow, naming the
+target, then any other notes and the DS records that aren't included:
+
+.. code-block:: yaml
+
+   # DS records for dnssec.example.com.
+   # No record: the targets report different DS records. octoDNS doesn't support
+   # signing a zone at several independent providers, name the one signing provider
+   # in the zone's dnssec.targets.
+   # would publish, target signer: 55648 13 2 f619e7c118ec7241ec4090fa707c359cd14df10ef187ea97f674c166bd1832f7
+   # would publish, target third: 4000 13 2 4444444444444444444444444444444444444444444444444444444444444444
+
+The other reasons are that not every target's details could be read, or that
+a target holds back a DS record that another target would publish, for
+example a shared key that one target reports as only published.
 
 With ``--check-parent``, comments add what the parent lookup found: which of
 the record's DS records are ``published at parent`` or ``not published at
@@ -649,6 +703,40 @@ against them. The record is the same either way:
        key_tag: 55648
 
 If the lookup failed, a ``Parent DS lookup failed`` comment gives the error.
+
+Text that comes from a provider, such as an error message, is made safe for a
+comment: line breaks and other whitespace become spaces and other characters
+that aren't printable are written as backslash escapes, such as ``\x1b``.
+
+Adding the record to the parent
+,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,
+
+The parent zone's YAML file normally already has an entry for the zone's
+name, holding its NS records. Don't paste the record below it as a second
+entry with the same name: YAML keeps only the last of two entries with the
+same name, so the NS records would be dropped and the next sync would delete
+the delegation. Pasting a group's ``---`` into a file that already has records
+makes the file fail to load. Instead, make the existing entry a list that
+holds both records:
+
+.. code-block:: yaml
+
+   dnssec:
+     - type: DS
+       value:
+         algorithm: 13
+         digest: f619e7c118ec7241ec4090fa707c359cd14df10ef187ea97f674c166bd1832f7
+         digest_type: 2
+         key_tag: 55648
+     - type: NS
+       values:
+         - ns1.example.net.
+         - ns2.example.net.
+
+If the entry already holds a DS record, replace that record's ``value`` or
+``values`` with the new ones, rather than adding a second DS record. Only paste
+a whole group, with its ``---``, as the file of a parent zone that has no other
+records.
 
 Exit status
 ...........
