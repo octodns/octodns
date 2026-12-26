@@ -71,7 +71,7 @@ class LocValueValidator(ValueValidator):
                     reasons.append(
                         ValidationReason(f'missing {key}', validator_id=self.id)
                     )
-                except ValueError:
+                except (ValueError, TypeError):
                     reasons.append(
                         ValidationReason(
                             f'invalid {key} "{value[key]}"',
@@ -108,7 +108,7 @@ class LocValueValidator(ValueValidator):
                     reasons.append(
                         ValidationReason(f'missing {key}', validator_id=self.id)
                     )
-                except ValueError:
+                except (ValueError, TypeError):
                     reasons.append(
                         ValidationReason(
                             f'invalid {key} "{value[key]}"',

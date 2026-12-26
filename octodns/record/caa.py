@@ -33,7 +33,7 @@ class CaaValueValidator(ValueValidator):
                             f'invalid flags "{flags}"', validator_id=self.id
                         )
                     )
-            except ValueError:
+            except (ValueError, TypeError):
                 reasons.append(
                     ValidationReason(
                         f'invalid flags "{value["flags"]}"',

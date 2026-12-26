@@ -938,10 +938,6 @@ class Manager(object):
                 '_preprocess_zones: name=%s, candidates=%s', name, candidates
             )
 
-            # remove any zones that are already configured, either explicitly or
-            # from a previous dyanmic config
-            candidates -= set(zones.keys())
-
             if glob := config.pop('glob', None):
                 self.log.debug(
                     '_preprocess_zones: name=%s, glob=%s', name, glob
@@ -961,6 +957,11 @@ class Manager(object):
                 self.log.debug(
                     '_preprocess_zones: name=%s, old semantics, catch all', name
                 )
+
+            # remove any zones that are already configured, either explicitly or
+            # from a previous dynamic config. `zones` ignores case and utf-8 vs
+            # idna, sources can list names in any of those forms.
+            candidates = set(z for z in candidates if z not in zones)
 
             self.log.debug(
                 '_preprocess_zones: name=%s, matches=%s', name, candidates
@@ -993,6 +994,12 @@ class Manager(object):
             getattr(plan_output_fh, 'name', plan_output_fh.__class__.__name__),
             checksum,
         )
+
+        if checksum and not self.enable_checksum:
+            # without a computed checksum there's nothing to compare against
+            raise ManagerException(
+                'checksum provided, but manager.enable_checksum is not enabled'
+            )
 
         zones = self.config['zones']
 
@@ -1029,7 +1036,9 @@ class Manager(object):
         # the zones that are aliased by a zone in this run, unknown zones have a
         # config of None and are rejected below
         alias_sources = {
-            c['alias'] for c in zones.values() if c and 'alias' in c
+            idna_encode(c['alias'])
+            for c in zones.values()
+            if c and 'alias' in c
         }
 
         for zone_name, config in zones.items():
@@ -1040,7 +1049,7 @@ class Manager(object):
             decoded_zone_name = idna_decode(zone_name)
             self.log.info('sync:   zone=%s', decoded_zone_name)
             if 'alias' in config:
-                source_zone = config['alias']
+                source_zone = idna_encode(config['alias'])
 
                 # Check that the source zone is defined.
                 if source_zone not in self.config['zones']:
@@ -1148,7 +1157,7 @@ class Manager(object):
                 desired_config = desired[zone_source]
             except KeyError:
                 raise ManagerException(
-                    f'Zone {idna_decode(zone_name)} cannot be synced without zone {zone_source} sinced it is aliased'
+                    f'Zone {idna_decode(zone_name)} cannot be synced without zone {idna_decode(zone_source)} sinced it is aliased'
                 )
             source_kwargs = zone_kwargs[zone_source]
             futures.append(

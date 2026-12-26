@@ -2,9 +2,10 @@
 #
 #
 
+from os.path import join
 from unittest import TestCase
 
-from helpers import SimpleProvider
+from helpers import SimpleProvider, TemporaryDirectory
 
 from octodns.record import Record
 from octodns.source.tinydns import TinyDnsFileSource
@@ -338,3 +339,27 @@ class TestTinyDnsFileSource(TestCase):
         self.source.populate(got)
         # we don't see one www.sub.example.com. record b/c it's in a sub
         self.assertEqual(29, len(got.records))
+
+    def test_omitted_ttl(self):
+        # ttl is optional, but its colon is required when there's a timestamp
+        # and/or lo after it
+        with TemporaryDirectory() as td:
+            with open(join(td.dirname, 'data'), 'w') as fh:
+                fh.write('''+lo.example.com:10.0.0.1:::in
++timestamp.example.com:10.0.0.2::4000000038af1379
+# an omitted ttl doesn't hide one that follows it
++multi.example.com:10.0.0.3:::in
++multi.example.com:10.0.0.4:42
+@mx.example.com::mail.example.com:10:::in
+''')
+            source = TinyDnsFileSource('test', td.dirname, default_ttl=1234)
+            zone = Zone('example.com.', [])
+            source.populate(zone)
+
+        self.assertEqual(
+            {'lo': 1234, 'timestamp': 1234, 'multi': 42, 'mx': 1234},
+            {r.name: r.ttl for r in zone.records},
+        )
+        self.assertEqual(
+            ['10.0.0.3', '10.0.0.4'], zone.get_type('multi', 'A').values
+        )

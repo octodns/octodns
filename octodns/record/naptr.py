@@ -31,7 +31,7 @@ class NaptrValueValidator(ValueValidator):
                 reasons.append(
                     ValidationReason('missing order', validator_id=self.id)
                 )
-            except ValueError:
+            except (ValueError, TypeError):
                 reasons.append(
                     ValidationReason(
                         f'invalid order "{value["order"]}"',
@@ -44,7 +44,7 @@ class NaptrValueValidator(ValueValidator):
                 reasons.append(
                     ValidationReason('missing preference', validator_id=self.id)
                 )
-            except ValueError:
+            except (ValueError, TypeError):
                 reasons.append(
                     ValidationReason(
                         f'invalid preference "{value["preference"]}"',
@@ -128,7 +128,7 @@ class NaptrValueRfcValidator(ValueValidator):
                 )
             else:
                 flags = value['flags']
-                if flags and flags.upper() not in self._valid_flags:
+                if flags != '' and str(flags).upper() not in self._valid_flags:
                     reasons.append(
                         ValidationReason(
                             f'unrecognized flags "{flags}"',

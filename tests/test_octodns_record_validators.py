@@ -777,3 +777,149 @@ class TestValidatorRegistry(TestCase):
             'targets-value-best-practice',
         ):
             self.assertIn(expected, seen)
+
+
+class TestNullFields(TestCase):
+    # a field left blank in YAML is loaded as None
+    zone = Zone('unit.tests.', [])
+
+    ds = {'key_tag': 1, 'algorithm': 13, 'digest_type': 2, 'digest': 'a' * 64}
+    ds_old = {
+        'flags': 1,
+        'protocol': 3,
+        'algorithm': 13,
+        'public_key': 'abcdef0123456',
+    }
+    loc = {
+        'lat_degrees': 31,
+        'lat_minutes': 58,
+        'lat_seconds': 52.1,
+        'lat_direction': 'S',
+        'long_degrees': 115,
+        'long_minutes': 49,
+        'long_seconds': 11.7,
+        'long_direction': 'E',
+        'altitude': 20,
+        'size': 10,
+        'precision_horz': 10,
+        'precision_vert': 2,
+    }
+    loc_reasons = {
+        k: f'invalid {k} "None"' for k in loc if not k.endswith('_direction')
+    }
+    naptr = {
+        'order': 10,
+        'preference': 20,
+        'flags': 'S',
+        'service': 'srv',
+        'regexp': 're',
+        'replacement': 'foo.unit.tests.',
+    }
+    svcb = {'svcpriority': 1, 'targetname': 'foo.unit.tests.'}
+    svcb_reasons = {'svcpriority': 'invalid priority "None"'}
+    uri = {'priority': 1, 'weight': 2, 'target': 'https://unit.tests/'}
+    urlfwd = {
+        'path': '/',
+        'target': 'http://foo',
+        'code': 301,
+        'masking': 2,
+        'query': 0,
+    }
+    urlfwd_reasons = {
+        'code': 'invalid return code "None"',
+        'masking': 'invalid masking setting "None"',
+        'query': 'invalid query setting "None"',
+    }
+
+    def assert_null_reasons(self, validator_set, cases):
+        self.addCleanup(Record.enable_validators, ['legacy'])
+        Record.enable_validators([validator_set])
+        for _type, good, reasons in cases:
+            data = {'type': _type, 'ttl': 60, 'value': good}
+            Record.new(self.zone, '_a._tcp', data)
+            for field, reason in reasons.items():
+                with self.subTest(type=_type, field=field):
+                    data = {
+                        'type': _type,
+                        'ttl': 60,
+                        'value': good | {field: None},
+                    }
+                    with self.assertRaises(ValidationError) as ctx:
+                        Record.new(self.zone, '_a._tcp', data)
+                    self.assertEqual([reason], ctx.exception.reasons)
+
+    def test_legacy(self):
+        def invalid(*fields):
+            return {f: f'invalid {f} "None"' for f in fields}
+
+        self.assert_null_reasons(
+            'legacy',
+            (
+                (
+                    'CAA',
+                    {'flags': 0, 'tag': 'issue', 'value': 'ca.unit.tests'},
+                    invalid('flags'),
+                ),
+                ('DS', self.ds, invalid('key_tag', 'algorithm', 'digest_type')),
+                ('DS', self.ds_old, invalid('flags', 'protocol', 'algorithm')),
+                ('HTTPS', self.svcb, self.svcb_reasons),
+                ('LOC', self.loc, self.loc_reasons),
+                (
+                    'MX',
+                    {'preference': 10, 'exchange': 'mx.unit.tests.'},
+                    invalid('preference'),
+                ),
+                (
+                    'MX',
+                    {'priority': 10, 'value': 'mx.unit.tests.'},
+                    {'priority': 'invalid preference "None"'},
+                ),
+                ('NAPTR', self.naptr, invalid('order', 'preference')),
+                (
+                    'SRV',
+                    {
+                        'priority': 1,
+                        'weight': 2,
+                        'port': 3,
+                        'target': 'foo.unit.tests.',
+                    },
+                    invalid('priority', 'weight', 'port'),
+                ),
+                (
+                    'SSHFP',
+                    {
+                        'algorithm': 1,
+                        'fingerprint_type': 2,
+                        'fingerprint': 'b' * 64,
+                    },
+                    invalid('algorithm', 'fingerprint_type')
+                    | {'fingerprint': 'missing fingerprint'},
+                ),
+                ('SVCB', self.svcb, self.svcb_reasons),
+                (
+                    'TLSA',
+                    {
+                        'certificate_usage': 1,
+                        'selector': 1,
+                        'matching_type': 1,
+                        'certificate_association_data': 'a' * 64,
+                    },
+                    invalid('certificate_usage', 'selector', 'matching_type'),
+                ),
+                ('URI', self.uri, invalid('priority', 'weight')),
+                ('URLFWD', self.urlfwd, self.urlfwd_reasons),
+            ),
+        )
+
+    def test_strict(self):
+        self.assert_null_reasons(
+            'strict',
+            (
+                ('HTTPS', self.svcb, self.svcb_reasons),
+                ('LOC', self.loc, self.loc_reasons),
+                ('NAPTR', self.naptr, {'flags': 'unrecognized flags "None"'}),
+                ('SVCB', self.svcb, self.svcb_reasons),
+                ('URI', self.uri, {'target': 'missing target'}),
+                ('URLFWD', self.urlfwd, self.urlfwd_reasons),
+            ),
+        )

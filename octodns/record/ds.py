@@ -44,7 +44,7 @@ class DsValueValidator(ValueValidator):
                     reasons.append(
                         ValidationReason('missing flags', validator_id=self.id)
                     )
-                except ValueError:
+                except (ValueError, TypeError):
                     reasons.append(
                         ValidationReason(
                             f'invalid flags "{value["flags"]}"',
@@ -59,7 +59,7 @@ class DsValueValidator(ValueValidator):
                             'missing protocol', validator_id=self.id
                         )
                     )
-                except ValueError:
+                except (ValueError, TypeError):
                     reasons.append(
                         ValidationReason(
                             f'invalid protocol "{value["protocol"]}"',
@@ -74,7 +74,7 @@ class DsValueValidator(ValueValidator):
                             'missing algorithm', validator_id=self.id
                         )
                     )
-                except ValueError:
+                except (ValueError, TypeError):
                     reasons.append(
                         ValidationReason(
                             f'invalid algorithm "{value["algorithm"]}"',
@@ -97,7 +97,7 @@ class DsValueValidator(ValueValidator):
                             'missing key_tag', validator_id=self.id
                         )
                     )
-                except ValueError:
+                except (ValueError, TypeError):
                     reasons.append(
                         ValidationReason(
                             f'invalid key_tag "{value["key_tag"]}"',
@@ -112,7 +112,7 @@ class DsValueValidator(ValueValidator):
                             'missing algorithm', validator_id=self.id
                         )
                     )
-                except ValueError:
+                except (ValueError, TypeError):
                     reasons.append(
                         ValidationReason(
                             f'invalid algorithm "{value["algorithm"]}"',
@@ -127,7 +127,7 @@ class DsValueValidator(ValueValidator):
                             'missing digest_type', validator_id=self.id
                         )
                     )
-                except ValueError:
+                except (ValueError, TypeError):
                     reasons.append(
                         ValidationReason(
                             f'invalid digest_type "{value["digest_type"]}"',

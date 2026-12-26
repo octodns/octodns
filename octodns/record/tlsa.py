@@ -35,7 +35,7 @@ class TlsaValueValidator(ValueValidator):
                             validator_id=self.id,
                         )
                     )
-            except ValueError:
+            except (ValueError, TypeError):
                 reasons.append(
                     ValidationReason(
                         f'invalid certificate_usage "{value["certificate_usage"]}"',
@@ -52,7 +52,7 @@ class TlsaValueValidator(ValueValidator):
                             validator_id=self.id,
                         )
                     )
-            except ValueError:
+            except (ValueError, TypeError):
                 reasons.append(
                     ValidationReason(
                         f'invalid selector "{value["selector"]}"',
@@ -69,7 +69,7 @@ class TlsaValueValidator(ValueValidator):
                             validator_id=self.id,
                         )
                     )
-            except ValueError:
+            except (ValueError, TypeError):
                 reasons.append(
                     ValidationReason(
                         f'invalid matching_type "{value["matching_type"]}"',

@@ -851,6 +851,23 @@ class TestManager(TestCase):
             tc = manager.sync(checksum=checksum)
             self.assertEqual(28, tc)
 
+    def test_checksum_not_enabled(self):
+        with TemporaryDirectory() as tmpdir:
+            environ['YAML_TMP_DIR'] = tmpdir.dirname
+            environ['YAML_TMP_DIR2'] = tmpdir.dirname
+            manager = Manager(get_config_filename('simple.yaml'))
+
+            # a checksum can't be verified when it's not enabled, nothing is
+            # applied with or without dry_run
+            for dry_run in (True, False):
+                with self.assertRaises(ManagerException) as ctx:
+                    manager.sync(dry_run=dry_run, checksum='xyz')
+                self.assertEqual(
+                    'checksum provided, but manager.enable_checksum is not enabled',
+                    str(ctx.exception),
+                )
+            self.assertFalse(isfile(join(tmpdir.dirname, 'unit.tests.yaml')))
+
     def test_checksum_covers_zone_and_target(self):
         with TemporaryDirectory() as tmpdir:
             # two zones with identical content, each with two targets
@@ -1172,6 +1189,51 @@ zones:
             alias_call = mock.call_args_list[-1]
             self.assertEqual('alias.tests.', alias_call.args[0])
             self.assertTrue(alias_call.kwargs['lenient'])
+
+    def test_aliases_source_zone_spelling(self):
+        for zone_key, alias_value in (
+            ('src.tests.', 'src.tests.'),
+            ('src.tests.', 'SRC.tests.'),
+            ('zajęzyk.tests.', 'zajęzyk.tests.'),
+            ('zajęzyk.tests.', 'xn--zajzyk-y4a.tests.'),
+            ('xn--zajzyk-y4a.tests.', 'zajęzyk.tests.'),
+        ):
+            with self.subTest(zone_key=zone_key, alias_value=alias_value):
+                with TemporaryDirectory() as tmpdir:
+                    filename = join(tmpdir.dirname, f'{zone_key}yaml')
+                    with open(filename, 'w') as fh:
+                        fh.write('a:\n  type: A\n  value: 1.2.3.4\n')
+                    config_filename = join(tmpdir.dirname, 'config.yaml')
+                    dump = join(tmpdir.dirname, 'dump')
+                    with open(config_filename, 'w', encoding='utf-8') as fh:
+                        fh.write(f'''providers:
+  in:
+    class: octodns.provider.yaml.YamlProvider
+    directory: {tmpdir.dirname}
+  dump:
+    class: octodns.provider.yaml.YamlProvider
+    directory: {dump}
+zones:
+  alias.tests.:
+    alias: {alias_value}
+  {zone_key}:
+    sources: [in]
+    targets: [dump]
+''')
+                    manager = Manager(config_filename)
+                    manager.validate_configs()
+                    with patch.object(
+                        manager,
+                        '_populate_and_plan',
+                        wraps=manager._populate_and_plan,
+                    ) as mock:
+                        self.assertEqual(2, manager.sync(dry_run=False))
+                    self.assertTrue(isfile(join(dump, 'alias.tests.yaml')))
+                    self.assertTrue(mock.call_args_list[0].kwargs['snapshot'])
+
+                    self.assertEqual(
+                        0, manager.sync(eligible_targets=['other'])
+                    )
 
     def test_compare(self):
         with TemporaryDirectory() as tmpdir:
@@ -2622,6 +2684,53 @@ zones:
             {'one': config, 'two': {'bar': 43}, 'three': config}, got
         )
         mock_source.list_zones.assert_called_once()
+
+    def test_preprocess_zones_configured_spelling(self):
+        # these will be unused
+        environ['YAML_TMP_DIR'] = '/tmp'
+        environ['YAML_TMP_DIR2'] = '/tmp'
+        manager = Manager(get_config_filename('simple.yaml'))
+
+        utf8 = 'zajęzyk.tests.'
+        idna = idna_encode(utf8)
+        explicit = {'bar': 43}
+        for matcher in ({}, {'glob': '*.tests.'}, {'regex': r'\.tests\.$'}):
+            for configured, listed in (
+                (utf8, utf8),
+                (utf8, idna),
+                (idna, utf8),
+                ('Mixed.tests.', 'mixed.tests.'),
+                ('mixed.tests.', 'Mixed.tests.'),
+            ):
+                with self.subTest(
+                    matcher=matcher, configured=configured, listed=listed
+                ):
+                    mock_source = MagicMock()
+                    mock_source.list_zones.return_value = [
+                        listed,
+                        'other.tests.',
+                    ]
+                    dynamic = {'foo': 42, **matcher}
+                    zones = IdnaDict({'*': dynamic, configured: explicit})
+                    got = manager._preprocess_zones(
+                        zones, sources=[mock_source]
+                    )
+                    # the explicit config wins no matter how the source spells
+                    # the zone's name
+                    self.assertEqual(
+                        {
+                            idna_encode(configured): explicit,
+                            'other.tests.': {'foo': 42},
+                        },
+                        dict(got),
+                    )
+
+        # matching is done against the name as listed by the source
+        mock_source = MagicMock()
+        mock_source.list_zones.return_value = [utf8, 'other.tests.']
+        zones = IdnaDict({'*': {'foo': 42, 'glob': 'zaję*'}})
+        got = manager._preprocess_zones(zones, sources=[mock_source])
+        self.assertEqual({idna: {'foo': 42}}, dict(got))
 
     def test_preprocess_zones_multiple_single_source(self):
         # these will be unused

@@ -57,7 +57,7 @@ class SrvValueValidator(ValueValidator):
                 reasons.append(
                     ValidationReason('missing priority', validator_id=self.id)
                 )
-            except ValueError:
+            except (ValueError, TypeError):
                 reasons.append(
                     ValidationReason(
                         f'invalid priority "{value["priority"]}"',
@@ -70,7 +70,7 @@ class SrvValueValidator(ValueValidator):
                 reasons.append(
                     ValidationReason('missing weight', validator_id=self.id)
                 )
-            except ValueError:
+            except (ValueError, TypeError):
                 reasons.append(
                     ValidationReason(
                         f'invalid weight "{value["weight"]}"',
@@ -83,7 +83,7 @@ class SrvValueValidator(ValueValidator):
                 reasons.append(
                     ValidationReason('missing port', validator_id=self.id)
                 )
-            except ValueError:
+            except (ValueError, TypeError):
                 reasons.append(
                     ValidationReason(
                         f'invalid port "{value["port"]}"', validator_id=self.id
