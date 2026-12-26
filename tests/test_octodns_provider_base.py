@@ -1841,7 +1841,7 @@ class TestBaseProvider(TestCase):
 
     def _dnssec_enabled_log(self):
         return (
-            'INFO:DnssecProvider:apply: enabled DNSSEC for example.net., '
+            'INFO:DnssecProvider:apply: applied a DNSSEC enable for example.net., '
             "once it's signing run octodns-dnssec --output-format records "
             'for the DS records to publish at the parent, only once '
             "test's nameservers are the only ones in the zone's delegation"

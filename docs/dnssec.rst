@@ -288,7 +288,7 @@ Enabling DNSSEC on a zone
    After enabling, octoDNS logs one line pointing at ``octodns-dnssec`` for
    the DS records, for example::
 
-     DnssecProvider apply: enabled DNSSEC for dnssec.tests., once it's signing run octodns-dnssec --output-format records for the DS records to publish at the parent, only once signer's nameservers are the only ones in the zone's delegation
+     DnssecProvider apply: applied a DNSSEC enable for dnssec.tests., once it's signing run octodns-dnssec --output-format records for the DS records to publish at the parent, only once signer's nameservers are the only ones in the zone's delegation
 
    It doesn't log the DS records themselves. Many providers take a while to
    finish enabling, see the next step.
@@ -986,8 +986,8 @@ Hooks
 
   The DS to publish at the parent is that of an ``active`` key, or one without
   a state. A ``published`` key's DS is only for pre-publishing a rollover. A
-  ``retired`` or ``unpublished`` key's DS must not be published, and octoDNS
-  doesn't log it for publishing.
+  ``retired`` or ``unpublished`` key's DS must not be published, and
+  ``octodns-dnssec`` marks it ``don't publish``.
 
   Each key needs a ``dnskey``, a ``ds``, or both. Supply the ``dnskey``
   whenever your API has it: octoDNS computes the key tag and DS from it. If

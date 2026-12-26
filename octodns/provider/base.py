@@ -1215,7 +1215,7 @@ class BaseProvider(BaseSource):
             and DnssecOperation.ENABLE in dnssec_meta['dnssec']['operations']
         ):
             self.log.info(
-                "apply: enabled DNSSEC for %s, once it's signing run "
+                "apply: applied a DNSSEC enable for %s, once it's signing run "
                 'octodns-dnssec --output-format records for the DS records to '
                 "publish at the parent, only once %s's nameservers are the "
                 "only ones in the zone's delegation",
