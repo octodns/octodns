@@ -3,15 +3,23 @@
 Octo-DNS DNSSEC Reporter
 '''
 
+from io import StringIO
 from json import dumps
 from logging import WARNING
 from sys import exit, stdout
+from textwrap import wrap
+
+from natsort import natsort_keygen
 
 from octodns.cmds.args import ArgumentParser
 from octodns.idna import idna_decode
 from octodns.manager import Manager
 from octodns.provider.base import BaseProvider, DnssecKeyState
 from octodns.record.dnskey import DnskeyValue
+from octodns.yaml import safe_dump
+
+# the order octodns.yaml loads and dumps a zone file's records in
+_natural = natsort_keygen()
 
 
 def _yes_no(value):
@@ -69,6 +77,19 @@ def publish_blocker(state, key, ds):
     return None
 
 
+def _comment(text):
+    return [f'# {line}' for line in wrap(text, 78, break_long_words=False)]
+
+
+def _parent_lookup(zone):
+    if zone['parent_ds_error']:
+        return f'Parent DS lookup failed: {zone["parent_ds_error"]}'
+    found = f'Parent DS lookup found {len(zone["parent_ds"])} DS record(s), '
+    if zone['parent_ds_method'] == 'authoritative':
+        return found + 'from the parent\'s authoritative servers'
+    return found + 'one resolver\'s view, it may be cached'
+
+
 def to_json(details):
     '''
     Convert :meth:`octodns.manager.Manager.dnssec_details` output to plain
@@ -123,22 +144,8 @@ def to_text(details, check_parent):
         enabled = 'not set' if enabled is None else str(enabled).lower()
         lines.append(f'  dnssec.enabled: {enabled}')
 
-        parent_ds = zone['parent_ds']
         if check_parent:
-            if zone['parent_ds_error']:
-                lines.append(
-                    f'  Parent DS lookup failed: {zone["parent_ds_error"]}'
-                )
-            elif zone['parent_ds_method'] == 'authoritative':
-                lines.append(
-                    f'  Parent DS lookup found {len(parent_ds)} DS record(s), '
-                    'from the parent\'s authoritative servers'
-                )
-            else:
-                lines.append(
-                    f'  Parent DS lookup found {len(parent_ds)} DS record(s), '
-                    'one resolver\'s view, it may be cached'
-                )
+            lines.append(f'  {_parent_lookup(zone)}')
 
         if not zone['targets']:
             lines.append('  No signing targets')
@@ -220,6 +227,178 @@ def to_text(details, check_parent):
     return '\n'.join(lines) + '\n'
 
 
+def _zone_records(zone_name, zone, check_parent):
+    '''
+    One zone's fragment for :func:`to_records`, its record's name, the
+    decoded name relative to its parent zone, and its lines.
+    '''
+    parent = zone['parent_zone']
+    if parent == '.':
+        name = zone_name[:-1]
+    else:
+        name = zone_name[: -len(parent) - 1]
+    name = idna_decode(name)
+
+    decoded = idna_decode(zone_name)
+    header = f'DS records for {zone_name}'
+    if decoded != zone_name:
+        header += f' ({decoded})'
+    lines = _comment(header)
+
+    # the DS records to publish, by target, and every other one's reason
+    publish = []
+    emitted = []
+    sources = {}
+    notes = []
+    held = []
+    if not zone['targets']:
+        notes.append('No signing targets.')
+    for target_id, target in zone['targets'].items():
+        # with several targets each held back DS names its own
+        where = f', target {target_id}' if len(zone['targets']) > 1 else ''
+        if target['error'] is not None:
+            notes.append(
+                f'Target {target_id}: unable to get its DNSSEC details: '
+                f'{target["error"]}'
+            )
+            continue
+        if not target['keys']:
+            notes.append(f'Target {target_id}: no keys reported yet.')
+        for key in target['keys']:
+            for ds in key['ds']:
+                blocker = publish_blocker(target['state'], key, ds)
+                if blocker:
+                    # a DS record isn't split over lines
+                    held.append(
+                        f'# not included{where}: {ds.to_rdata_text()} '
+                        f'{blocker}'
+                    )
+                    continue
+                tags = sources.setdefault(target_id, [])
+                if key['key_tag'] not in tags:
+                    tags.append(key['key_tag'])
+                # several targets may share a key, its DS goes in once
+                if ds not in emitted:
+                    emitted.append(ds)
+                    publish.append((key, ds))
+
+    if publish:
+        froms = []
+        for target_id, tags in sources.items():
+            label = 'key tag' if len(tags) == 1 else 'key tags'
+            froms.append(
+                f'target {target_id}, {label} '
+                f'{", ".join(str(t) for t in tags)}'
+            )
+        targets = list(sources)
+        if len(targets) == 1:
+            nameservers = f'{targets[0]}\'s nameservers are'
+        else:
+            nameservers = (
+                f'the nameservers of {", ".join(targets[:-1])} and '
+                f'{targets[-1]} are'
+            )
+        lines.extend(
+            _comment(
+                f'From {"; ".join(froms)}. Publish only once {nameservers} '
+                'the only ones in the zone\'s delegation.'
+            )
+        )
+    else:
+        notes.insert(0, 'Nothing to publish.')
+    for note in notes:
+        lines.extend(_comment(note))
+    lines.extend(held)
+
+    if check_parent:
+        lines.extend(_comment(_parent_lookup(zone)))
+        if zone['parent_ds'] is not None:
+            for key, ds in publish:
+                lines.append(
+                    f'# {_parent_marker(key, ds)}: {ds.to_rdata_text()}'
+                )
+            # the parent's DS records for reported keys that aren't in the
+            # record, once each since several targets may share a key
+            others = []
+            for target in zone['targets'].values():
+                for key in target['keys']:
+                    for ds in key['parent_ds']:
+                        if ds not in emitted and ds not in others:
+                            others.append(ds)
+            for ds in others:
+                lines.append(
+                    f'# at parent, not in this record: {ds.to_rdata_text()}'
+                )
+            for ds_list, title in (
+                (
+                    zone['parent_ds_unmatched'],
+                    'Parent DS records matching none of these keys:',
+                ),
+                (
+                    zone['parent_ds_unverified'],
+                    'Parent DS records that can\'t be checked against these '
+                    'keys:',
+                ),
+            ):
+                if ds_list:
+                    lines.extend(_comment(title))
+                    for ds in ds_list:
+                        lines.append(f'#   {ds.to_rdata_text()}')
+
+    if publish:
+        values = sorted(emitted)
+        record = {'type': 'DS'}
+        if len(values) == 1:
+            record['value'] = dict(values[0])
+        else:
+            record['values'] = [dict(ds) for ds in values]
+        buf = StringIO()
+        safe_dump({name: record}, buf, allow_unicode=True, explicit_start=False)
+        lines.append(buf.getvalue().rstrip('\n'))
+
+    return name, lines
+
+
+def to_records(details, check_parent):
+    '''
+    Render :meth:`octodns.manager.Manager.dnssec_details` output as octoDNS
+    DS records for each zone's parent zone, ready to paste into its YAML
+    file.
+
+    Zones are grouped by parent zone, in parent name order. Each group is a
+    YAML document, it starts with ``---`` and a comment naming the parent
+    zone, saying so when the parent isn't in the config, and its records are
+    in the natural order the YAML zone files use, so each group loads as the
+    parent's zone file.
+
+    Each zone gets comments saying where its DS records come from, followed
+    by a record holding the DS records that are fine to publish, see
+    :func:`publish_blocker`. Every other DS is listed in a comment with its
+    reason, a zone with none to publish gets only comments. With
+    ``check_parent`` the parent lookup's findings are added as comments, the
+    record is the same either way. Zones are separated by a blank line.
+    '''
+    groups = {}
+    for zone_name, zone in details.items():
+        parent = (zone['parent_zone'], zone['parent_zone_configured'])
+        groups.setdefault(parent, []).append(
+            _zone_records(zone_name, zone, check_parent)
+        )
+
+    documents = []
+    for (parent, configured), fragments in sorted(groups.items()):
+        header = f'Records for the parent zone {idna_decode(parent)}'
+        if not configured:
+            header += ', not in this config'
+        fragments.sort(key=lambda f: _natural(f[0]))
+        lines = ['---', *_comment(header)]
+        for _, fragment in fragments:
+            lines.append('')
+            lines.extend(fragment)
+        documents.append('\n'.join(lines) + '\n')
+    return '\n'.join(documents)
+
+
 def main():
     parser = ArgumentParser(description=__doc__.split('\n')[1])
 
@@ -230,9 +409,10 @@ def main():
     )
     parser.add_argument(
         '--output-format',
-        choices=['text', 'json'],
+        choices=['text', 'json', 'records'],
         default='text',
-        help='Output format',
+        help='Output format, records emits each zone\'s publishable DS '
+        'records as an octoDNS record for its parent zone\'s YAML file',
     )
     parser.add_argument(
         '--check-parent',
@@ -262,6 +442,8 @@ def main():
     if args.output_format == 'json':
         stdout.write(dumps(to_json(details), indent=2))
         stdout.write('\n')
+    elif args.output_format == 'records':
+        stdout.write(to_records(details, args.check_parent))
     else:
         stdout.write(to_text(details, args.check_parent))
 

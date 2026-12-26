@@ -4152,6 +4152,8 @@ zones:
             'parent_ds_method': None,
             'parent_ds_unmatched': None,
             'parent_ds_unverified': None,
+            'parent_zone': 'tests.',
+            'parent_zone_configured': False,
         }
         entry.update(parent)
         return entry
@@ -4265,6 +4267,42 @@ zones:
             {'signing': None, 'in_progress': True},
             signer2.dnssec_state['scoped.tests.'],
         )
+
+    def test_dnssec_details_parent_zone(self):
+        manager = Manager(get_config_filename('dnssec-records.yaml'))
+        details = manager.dnssec_details()
+        self.assertEqual(
+            {
+                # configured parent
+                'dnssec.example.com.': ('example.com.', True),
+                # configured grandparent, b.example.com. isn't
+                'a.b.example.com.': ('example.com.', True),
+                'xn--dj-kia8a.example.com.': ('example.com.', True),
+                'pending.example.com.': ('example.com.', True),
+                'nosigner.example.com.': ('example.com.', True),
+                # the immediate parent, it isn't configured
+                'orphan.example.net.': ('example.net.', False),
+                # a top-level domain
+                'test.': ('.', False),
+                # a dynamic zone
+                'dynamic.tests.': ('tests.', True),
+            },
+            {
+                name: (zone['parent_zone'], zone['parent_zone_configured'])
+                for name, zone in details.items()
+            },
+        )
+
+        # a zone under a dynamic zone, configured only once it's expanded
+        manager.config['zones']['child.dynamic.tests.'] = {
+            'sources': ['in'],
+            'targets': ['signer'],
+        }
+        child = manager.dnssec_details(['child.dynamic.tests.'])[
+            'child.dynamic.tests.'
+        ]
+        self.assertEqual('dynamic.tests.', child['parent_zone'])
+        self.assertTrue(child['parent_zone_configured'])
 
     def test_dnssec_details_leaves_config(self):
         manager = Manager(get_config_filename('dnssec-details.yaml'))
