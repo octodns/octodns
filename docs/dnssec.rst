@@ -650,7 +650,8 @@ A zone with several signing targets never gets a record, even when the
 targets report the same DS records: matching DS records don't show that the
 targets serve the same signed zone, for example targets that share a KSK but
 have their own ZSKs. octoDNS doesn't support signing a zone at several
-providers, and a sync of such a zone fails, see `Overview and scope`_. The
+providers, and by default a sync of such a zone with ``enabled: true`` fails,
+see `manager.dnssec.strict`_. The
 zone gets comments only: a ``No record`` comment saying so, each target's DS
 records that would be fine to publish, naming the target, then the other notes
 and the DS records that aren't included, each naming its target. It gets the
@@ -668,8 +669,8 @@ DS to publish:
    # not included, target third: 4000 13 2 4444444444444444444444444444444444444444444444444444444444444444 don't publish, the target isn't signing
 
 With ``--check-parent``, a zone with no record, whether it has several targets
-or nothing to publish, lists the parent's DS records for its keys that no
-target would publish as ``at parent, no target would publish it``.
+or nothing to publish, lists the parent's DS records for its keys that aren't
+fine to publish as ``at parent, not listed as fine to publish``.
 
 With ``--check-parent``, comments add what the parent lookup found: which of
 the record's DS records are ``published at parent`` or ``not published at
