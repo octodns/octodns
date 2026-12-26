@@ -1,0 +1,22 @@
+---
+providers:
+  in:
+    class: octodns.provider.yaml.YamlProvider
+    directory: tests/config/alias-processors
+  dump:
+    class: octodns.provider.yaml.YamlProvider
+    directory: env/YAML_TMP_DIR
+    supports_root_ns: False
+processors:
+  acme:
+    class: octodns.processor.acme.AcmeManagingProcessor
+zones:
+  alias.tests.:
+    alias: src.tests.
+  src.tests.:
+    processors:
+      - acme
+    sources:
+      - in
+    targets:
+      - dump

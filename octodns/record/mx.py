@@ -17,7 +17,11 @@ from .target import (
     _check_target_not_ip,
     _check_target_trailing_dot,
 )
-from .validator import ValidationReason, ValueValidator
+from .validator import (
+    ValidationReason,
+    ValueValidator,
+    values_required_validator,
+)
 
 
 class MxValueValidator(ValueValidator):
@@ -30,21 +34,19 @@ class MxValueValidator(ValueValidator):
     def validate(self, value_cls, data, _type):
         reasons = []
         for value in data:
-            try:
+            if 'preference' in value or 'priority' in value:
+                raw = value.get('preference', value.get('priority'))
                 try:
-                    int(value['preference'])
-                except KeyError:
-                    int(value['priority'])
-            except KeyError:
+                    int(raw)
+                except (ValueError, TypeError):
+                    reasons.append(
+                        ValidationReason(
+                            f'invalid preference "{raw}"', validator_id=self.id
+                        )
+                    )
+            else:
                 reasons.append(
                     ValidationReason('missing preference', validator_id=self.id)
-                )
-            except ValueError:
-                reasons.append(
-                    ValidationReason(
-                        f'invalid preference "{value["preference"]}"',
-                        validator_id=self.id,
-                    )
                 )
             exchange = None
             try:
@@ -163,6 +165,7 @@ class MxValueNotIpValidator(ValueValidator):
 
 class MxValue(EqualityTupleMixin, dict):
     VALIDATORS = [
+        values_required_validator,
         MxValueValidator('mx-value', sets={'legacy'}),
         MxValueRfcValidator('mx-value-rfc', sets={'strict'}),
         MxValueNotIpValidator(

@@ -11,7 +11,11 @@ from .base import (
     unquote,
 )
 from .rr import RdataParseError
-from .validator import ValidationReason, ValueValidator
+from .validator import (
+    ValidationReason,
+    ValueValidator,
+    values_required_validator,
+)
 
 
 class LocValueValidator(ValueValidator):
@@ -71,7 +75,7 @@ class LocValueValidator(ValueValidator):
                     reasons.append(
                         ValidationReason(f'missing {key}', validator_id=self.id)
                     )
-                except ValueError:
+                except (ValueError, TypeError):
                     reasons.append(
                         ValidationReason(
                             f'invalid {key} "{value[key]}"',
@@ -108,7 +112,7 @@ class LocValueValidator(ValueValidator):
                     reasons.append(
                         ValidationReason(f'missing {key}', validator_id=self.id)
                     )
-                except ValueError:
+                except (ValueError, TypeError):
                     reasons.append(
                         ValidationReason(
                             f'invalid {key} "{value[key]}"',
@@ -146,7 +150,10 @@ class LocValue(EqualityTupleMixin, dict):
     # while maintaining backwards compatibility.
     # https://www.rfc-editor.org/rfc/rfc1876.html
 
-    VALIDATORS = [LocValueValidator('loc-value-rfc', sets={'legacy', 'strict'})]
+    VALIDATORS = [
+        values_required_validator,
+        LocValueValidator('loc-value-rfc', sets={'legacy', 'strict'}),
+    ]
 
     @classmethod
     def _schema(cls):
@@ -224,7 +231,17 @@ class LocValue(EqualityTupleMixin, dict):
         :raises octodns.record.rr.RdataParseError: if ``value`` is invalid
         '''
         try:
-            value = value.replace('m', '')
+            words = [w.replace('m', '') for w in value.split()]
+            if len(words) < 12:
+                # minutes and seconds are optional and default to 0
+                for i in (1, 2, 5, 6):
+                    if unquote(words[i]) in ('N', 'S', 'E', 'W'):
+                        words.insert(i, '0')
+                directions = unquote(words[3]) + unquote(words[7])
+                if directions not in ('NE', 'NW', 'SE', 'SW'):
+                    raise RdataParseError()
+                # size and precision default to 1m, 10000m, and 10m
+                words += ['1', '10000', '10'][len(words) - 9 :]
             (
                 lat_degrees,
                 lat_minutes,
@@ -238,8 +255,8 @@ class LocValue(EqualityTupleMixin, dict):
                 size,
                 precision_horz,
                 precision_vert,
-            ) = value.split(' ')
-        except ValueError:
+            ) = words
+        except (IndexError, ValueError):
             raise RdataParseError()
         try:
             lat_degrees = int(lat_degrees)

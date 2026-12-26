@@ -874,6 +874,23 @@ class TestManager(TestCase):
             tc = manager.sync(checksum=checksum)
             self.assertEqual(28, tc)
 
+    def test_checksum_not_enabled(self):
+        with TemporaryDirectory() as tmpdir:
+            environ['YAML_TMP_DIR'] = tmpdir.dirname
+            environ['YAML_TMP_DIR2'] = tmpdir.dirname
+            manager = Manager(get_config_filename('simple.yaml'))
+
+            # a checksum can't be verified when it's not enabled, nothing is
+            # applied with or without dry_run
+            for dry_run in (True, False):
+                with self.assertRaises(ManagerException) as ctx:
+                    manager.sync(dry_run=dry_run, checksum='xyz')
+                self.assertEqual(
+                    'checksum provided, but manager.enable_checksum is not enabled',
+                    str(ctx.exception),
+                )
+            self.assertFalse(isfile(join(tmpdir.dirname, 'unit.tests.yaml')))
+
     def test_checksum_covers_zone_and_target(self):
         with TemporaryDirectory() as tmpdir:
             # two zones with identical content, each with two targets
@@ -1019,6 +1036,96 @@ zones:
                 str(ctx.exception),
             )
 
+    def _sync_and_load(self, config, zone_names, **kwargs):
+        with TemporaryDirectory() as tmpdir:
+            environ['YAML_TMP_DIR'] = tmpdir.dirname
+            Manager(get_config_filename(config)).sync(
+                dry_run=False, force=True, **kwargs
+            )
+            ret = {}
+            for zone_name in zone_names:
+                with open(join(tmpdir.dirname, f'{zone_name}yaml')) as fh:
+                    ret[zone_name] = safe_load(fh, enforce_order=False)
+            return ret
+
+    def test_alias_ownership_processor(self):
+        written = self._sync_and_load(
+            'alias-ownership.yaml', ('alias.tests.', 'src.tests.')
+        )
+
+        owner = {
+            'octodns': {'lenient': True},
+            'ttl': 60,
+            'type': 'TXT',
+            'value': '*octodns*',
+        }
+        for data in written.values():
+            self.assertEqual(
+                {
+                    '_acme-challenge',
+                    '_owner.a.www',
+                    '_owner.txt._acme-challenge',
+                    'www',
+                },
+                set(data),
+            )
+            self.assertEqual(owner, data['_owner.a.www'])
+            self.assertEqual(owner, data['_owner.txt._acme-challenge'])
+
+    def test_alias_acme_managing_processor(self):
+        written = self._sync_and_load(
+            'alias-acme.yaml', ('alias.tests.', 'src.tests.')
+        )
+
+        for data in written.values():
+            self.assertEqual(
+                ['*octoDNS*', 'token'], data['_acme-challenge']['values']
+            )
+
+    def test_alias_auto_arpa(self):
+        written = self._sync_and_load(
+            'alias-arpa.yaml', ('0.0.10.in-addr.arpa.',)
+        )
+
+        self.assertEqual(
+            ['www.alias.tests.', 'www.src.tests.'],
+            written['0.0.10.in-addr.arpa.']['4']['values'],
+        )
+
+    def test_alias_snapshot_only_for_aliased_zones(self):
+        populate_and_plan = Manager._populate_and_plan
+        snapshots = {}
+
+        def spy(manager, zone_name, *args, **kwargs):
+            snapshots[zone_name] = kwargs.get('snapshot', False)
+            return populate_and_plan(manager, zone_name, *args, **kwargs)
+
+        zone_names = ('other.tests.', 'src.tests.')
+        with patch.object(Manager, '_populate_and_plan', spy):
+            aliased = self._sync_and_load('alias-ownership.yaml', zone_names)
+            self.assertEqual(
+                {
+                    'alias.tests.': False,
+                    'other.tests.': False,
+                    'src.tests.': True,
+                },
+                snapshots,
+            )
+
+            # the alias isn't part of this run, nothing needs a snapshot
+            snapshots.clear()
+            alone = self._sync_and_load(
+                'alias-ownership.yaml',
+                zone_names,
+                eligible_zones=list(zone_names),
+            )
+            self.assertEqual(
+                {'other.tests.': False, 'src.tests.': False}, snapshots
+            )
+
+        # aliasing a zone doesn't change what's written for it
+        self.assertEqual(alone, aliased)
+
     def test_aliases_eligible(self):
         with TemporaryDirectory() as tmpdir:
             dump = join(tmpdir.dirname, 'dump')
@@ -1050,6 +1157,106 @@ zones:
                 eligible_sources=['other']
             )
             self.assertEqual(0, tc)
+
+    def test_aliases_processors_and_lenient(self):
+        with TemporaryDirectory() as tmpdir:
+            for zone_name in ('source.tests.', 'last.tests.'):
+                with open(join(tmpdir.dirname, f'{zone_name}yaml'), 'w') as fh:
+                    fh.write('''a:
+  type: A
+  value: 1.2.3.4
+txt:
+  type: TXT
+  value: hello world
+''')
+            config_filename = join(tmpdir.dirname, 'config.yaml')
+            dump = join(tmpdir.dirname, 'dump')
+            with open(config_filename, 'w') as fh:
+                fh.write(f'''providers:
+  in:
+    class: octodns.provider.yaml.YamlProvider
+    directory: {tmpdir.dirname}
+  dump:
+    class: octodns.provider.yaml.YamlProvider
+    directory: {dump}
+processors:
+  no-a:
+    class: octodns.processor.filter.TypeRejectlistFilter
+    rejectlist: [A]
+  no-txt:
+    class: octodns.processor.filter.TypeRejectlistFilter
+    rejectlist: [TXT]
+zones:
+  alias.tests.:
+    alias: source.tests.
+  source.tests.:
+    lenient: true
+    processors: [no-txt]
+    sources: [in]
+    targets: [dump]
+  last.tests.:
+    processors: [no-a]
+    sources: [in]
+    targets: [dump]
+''')
+            manager = Manager(config_filename)
+            with patch.object(
+                manager, '_populate_and_plan', wraps=manager._populate_and_plan
+            ) as mock:
+                # one record in each of the three zones
+                self.assertEqual(3, manager.sync(dry_run=False))
+
+            # the alias is planned like its source zone, not like the last one
+            with open(join(dump, 'alias.tests.yaml')) as fh:
+                self.assertEqual(['a'], list(safe_load(fh)))
+            alias_call = mock.call_args_list[-1]
+            self.assertEqual('alias.tests.', alias_call.args[0])
+            self.assertTrue(alias_call.kwargs['lenient'])
+
+    def test_aliases_source_zone_spelling(self):
+        for zone_key, alias_value in (
+            ('src.tests.', 'src.tests.'),
+            ('src.tests.', 'SRC.tests.'),
+            ('zajęzyk.tests.', 'zajęzyk.tests.'),
+            ('zajęzyk.tests.', 'xn--zajzyk-y4a.tests.'),
+            ('xn--zajzyk-y4a.tests.', 'zajęzyk.tests.'),
+        ):
+            with self.subTest(zone_key=zone_key, alias_value=alias_value):
+                with TemporaryDirectory() as tmpdir:
+                    filename = join(tmpdir.dirname, f'{zone_key}yaml')
+                    with open(filename, 'w') as fh:
+                        fh.write('a:\n  type: A\n  value: 1.2.3.4\n')
+                    config_filename = join(tmpdir.dirname, 'config.yaml')
+                    dump = join(tmpdir.dirname, 'dump')
+                    with open(config_filename, 'w', encoding='utf-8') as fh:
+                        fh.write(f'''providers:
+  in:
+    class: octodns.provider.yaml.YamlProvider
+    directory: {tmpdir.dirname}
+  dump:
+    class: octodns.provider.yaml.YamlProvider
+    directory: {dump}
+zones:
+  alias.tests.:
+    alias: {alias_value}
+  {zone_key}:
+    sources: [in]
+    targets: [dump]
+''')
+                    manager = Manager(config_filename)
+                    manager.validate_configs()
+                    with patch.object(
+                        manager,
+                        '_populate_and_plan',
+                        wraps=manager._populate_and_plan,
+                    ) as mock:
+                        self.assertEqual(2, manager.sync(dry_run=False))
+                    self.assertTrue(isfile(join(dump, 'alias.tests.yaml')))
+                    self.assertTrue(mock.call_args_list[0].kwargs['snapshot'])
+
+                    self.assertEqual(
+                        0, manager.sync(eligible_targets=['other'])
+                    )
 
     def test_compare(self):
         with TemporaryDirectory() as tmpdir:
@@ -2052,6 +2259,42 @@ zones:
             str(ctx.exception),
         )
 
+        # same when each name is only partly idna
+        with self.assertRaises(ManagerException) as ctx:
+            manager._config_zones(
+                {'déjà.xn--dj-kia8a.vu.': 42, 'xn--dj-kia8a.déjà.vu.': 43}
+            )
+        self.assertEqual(
+            '"déjà.déjà.vu." configured both in utf-8 and idna "xn--dj-kia8a.xn--dj-kia8a.vu."',
+            str(ctx.exception),
+        )
+
+        # names that only differ by case are an error
+        with self.assertRaises(ManagerException) as ctx:
+            manager._config_zones({'unit.tests.': 42, 'Unit.Tests.': 43})
+        self.assertEqual(
+            '"unit.tests." configured more than once, as "unit.tests." and "Unit.Tests."',
+            str(ctx.exception),
+        )
+        with self.assertRaises(ManagerException) as ctx:
+            manager._config_zones({'DÉJÀ.vu.': 42, 'déjà.vu.': 43})
+        self.assertEqual(
+            '"déjà.vu." configured more than once, as "DÉJÀ.vu." and "déjà.vu."',
+            str(ctx.exception),
+        )
+        # Σ at the end of a label is an uppercase σ
+        with self.assertRaises(ManagerException) as ctx:
+            manager._config_zones({'ΑΣ.': 42, 'ασ.': 43})
+        self.assertEqual(
+            '"ασ." configured more than once, as "ΑΣ." and "ασ."',
+            str(ctx.exception),
+        )
+        # ς is a different name
+        self.assertEqual(
+            {'xn--mxa0b.': 42, 'xn--mxa8a.': 43},
+            dict(manager._config_zones({'ΑΣ.': 42, 'ας.': 43})),
+        )
+
     def test_auto_arpa(self):
         with TemporaryDirectory() as tmpdir:
             environ['YAML_TMP_DIR'] = tmpdir.dirname
@@ -2079,6 +2322,16 @@ zones:
                 manager.sync(
                     dry_run=False,
                     eligible_zones=['unit.tests.', '3.2.2.in-addr.arpa.'],
+                )
+            self.assertEqual(
+                'ARPA zones cannot be synced during partial runs when auto_arpa is enabled',
+                str(ctx.exception),
+            )
+
+            # case doesn't matter
+            with self.assertRaises(ManagerException) as ctx:
+                manager.sync(
+                    dry_run=False, eligible_zones=['3.2.2.in-addr.ARPA.']
                 )
             self.assertEqual(
                 'ARPA zones cannot be synced during partial runs when auto_arpa is enabled',
@@ -4880,6 +5133,53 @@ zones:
             {'one': config, 'two': {'bar': 43}, 'three': config}, got
         )
         mock_source.list_zones.assert_called_once()
+
+    def test_preprocess_zones_configured_spelling(self):
+        # these will be unused
+        environ['YAML_TMP_DIR'] = '/tmp'
+        environ['YAML_TMP_DIR2'] = '/tmp'
+        manager = Manager(get_config_filename('simple.yaml'))
+
+        utf8 = 'zajęzyk.tests.'
+        idna = idna_encode(utf8)
+        explicit = {'bar': 43}
+        for matcher in ({}, {'glob': '*.tests.'}, {'regex': r'\.tests\.$'}):
+            for configured, listed in (
+                (utf8, utf8),
+                (utf8, idna),
+                (idna, utf8),
+                ('Mixed.tests.', 'mixed.tests.'),
+                ('mixed.tests.', 'Mixed.tests.'),
+            ):
+                with self.subTest(
+                    matcher=matcher, configured=configured, listed=listed
+                ):
+                    mock_source = MagicMock()
+                    mock_source.list_zones.return_value = [
+                        listed,
+                        'other.tests.',
+                    ]
+                    dynamic = {'foo': 42, **matcher}
+                    zones = IdnaDict({'*': dynamic, configured: explicit})
+                    got = manager._preprocess_zones(
+                        zones, sources=[mock_source]
+                    )
+                    # the explicit config wins no matter how the source spells
+                    # the zone's name
+                    self.assertEqual(
+                        {
+                            idna_encode(configured): explicit,
+                            'other.tests.': {'foo': 42},
+                        },
+                        dict(got),
+                    )
+
+        # matching is done against the name as listed by the source
+        mock_source = MagicMock()
+        mock_source.list_zones.return_value = [utf8, 'other.tests.']
+        zones = IdnaDict({'*': {'foo': 42, 'glob': 'zaję*'}})
+        got = manager._preprocess_zones(zones, sources=[mock_source])
+        self.assertEqual({idna: {'foo': 42}}, dict(got))
 
     def test_preprocess_zones_multiple_single_source(self):
         # these will be unused
