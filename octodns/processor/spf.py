@@ -104,10 +104,9 @@ class SpfDnsLookupProcessor(BaseProcessor):
         terms = spf[len('v=spf1 ') :].split(' ')
 
         for term in terms:
-            if lookups > 10:
-                raise SpfDnsLookupException(
-                    f"{record.fqdn} exceeds the 10 DNS lookup limit in the SPF record"
-                )
+            # Qualifiers don't change what a mechanism costs, https://datatracker.ietf.org/doc/html/rfc7208#section-4.6.1
+            if term.startswith(('+', '-', '~', '?')):
+                term = term[1:]
 
             if term.startswith('ptr'):
                 raise SpfValueException(
@@ -115,12 +114,22 @@ class SpfDnsLookupProcessor(BaseProcessor):
                 )
 
             # These mechanisms cost one DNS lookup each
-            if term.startswith(('a', 'mx', 'exists:', 'redirect', 'include:')):
+            if term != 'all' and term.startswith(
+                ('a', 'mx', 'exists:', 'redirect', 'include:')
+            ):
                 lookups += 1
+                if lookups > 10:
+                    raise SpfDnsLookupException(
+                        f"{record.fqdn} exceeds the 10 DNS lookup limit in the SPF record"
+                    )
 
             # The include mechanism can result in further lookups after resolving the DNS record
             if term.startswith('include:'):
                 domain = term[len('include:') :]
+                # Macros are expanded for each message, so there's nothing to
+                # resolve, https://datatracker.ietf.org/doc/html/rfc7208#section-7
+                if '%' in domain:
+                    continue
                 answer = dns.resolver.resolve(domain, 'TXT')
                 answer_values = self._process_answer(answer)
                 lookups = self._check_dns_lookups(
