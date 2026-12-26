@@ -1190,6 +1190,51 @@ zones:
             self.assertEqual('alias.tests.', alias_call.args[0])
             self.assertTrue(alias_call.kwargs['lenient'])
 
+    def test_aliases_source_zone_spelling(self):
+        for zone_key, alias_value in (
+            ('src.tests.', 'src.tests.'),
+            ('src.tests.', 'SRC.tests.'),
+            ('zajęzyk.tests.', 'zajęzyk.tests.'),
+            ('zajęzyk.tests.', 'xn--zajzyk-y4a.tests.'),
+            ('xn--zajzyk-y4a.tests.', 'zajęzyk.tests.'),
+        ):
+            with self.subTest(zone_key=zone_key, alias_value=alias_value):
+                with TemporaryDirectory() as tmpdir:
+                    filename = join(tmpdir.dirname, f'{zone_key}yaml')
+                    with open(filename, 'w') as fh:
+                        fh.write('a:\n  type: A\n  value: 1.2.3.4\n')
+                    config_filename = join(tmpdir.dirname, 'config.yaml')
+                    dump = join(tmpdir.dirname, 'dump')
+                    with open(config_filename, 'w', encoding='utf-8') as fh:
+                        fh.write(f'''providers:
+  in:
+    class: octodns.provider.yaml.YamlProvider
+    directory: {tmpdir.dirname}
+  dump:
+    class: octodns.provider.yaml.YamlProvider
+    directory: {dump}
+zones:
+  alias.tests.:
+    alias: {alias_value}
+  {zone_key}:
+    sources: [in]
+    targets: [dump]
+''')
+                    manager = Manager(config_filename)
+                    manager.validate_configs()
+                    with patch.object(
+                        manager,
+                        '_populate_and_plan',
+                        wraps=manager._populate_and_plan,
+                    ) as mock:
+                        self.assertEqual(2, manager.sync(dry_run=False))
+                    self.assertTrue(isfile(join(dump, 'alias.tests.yaml')))
+                    self.assertTrue(mock.call_args_list[0].kwargs['snapshot'])
+
+                    self.assertEqual(
+                        0, manager.sync(eligible_targets=['other'])
+                    )
+
     def test_compare(self):
         with TemporaryDirectory() as tmpdir:
             environ['YAML_TMP_DIR'] = tmpdir.dirname
