@@ -2244,6 +2244,16 @@ zones:
                 str(ctx.exception),
             )
 
+            # case doesn't matter
+            with self.assertRaises(ManagerException) as ctx:
+                manager.sync(
+                    dry_run=False, eligible_zones=['3.2.2.in-addr.ARPA.']
+                )
+            self.assertEqual(
+                'ARPA zones cannot be synced during partial runs when auto_arpa is enabled',
+                str(ctx.exception),
+            )
+
             # same for eligible_sources
             reset(tmpdir.dirname)
             tc = manager.sync(

@@ -1013,7 +1013,8 @@ class Manager(object):
             # it's not safe to mess with auto_arpa when we don't have a complete
             # picture of records, so if any filtering is happening while arpa
             # zones are in play we need to abort
-            if any(e.endswith('arpa.') for e in eligible_zones):
+            if eligible_zones:
+                # zones only has the eligible ones here, so one of them is arpa
                 raise ManagerException(
                     'ARPA zones cannot be synced during partial runs when auto_arpa is enabled'
                 )
