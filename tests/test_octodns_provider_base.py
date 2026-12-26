@@ -927,6 +927,20 @@ class TestBaseProvider(TestCase):
         self.assertFalse(provider.SUPPORTS_DNSSEC)
         self.assertFalse(provider.SUPPORTS_DNSSEC_MULTI_SIGNER)
 
+        provider = DnssecProvider('test')
+        zone = Zone('unit.tests.', [])
+        provider.dnssec_state['unit.tests.'] = {
+            'signing': True,
+            'can_stop_signing': True,
+        }
+        self.assertEqual(
+            {'signing': True, 'can_stop_signing': True},
+            provider._dnssec_state(zone),
+        )
+        self.assertEqual(
+            {'signing': False}, DnssecProvider('test')._dnssec_state(zone)
+        )
+
     def _dnssec_zone_and_changes(self, dnssec):
         zone = Zone('unit.tests.', [], dnssec=dnssec)
         record = Record.new(
@@ -992,6 +1006,85 @@ class TestBaseProvider(TestCase):
             provider.strict_supports = True
             plan = provider.plan(zone)
             self.assertEqual(dnssec or {}, plan.desired.dnssec)
+
+    def test_plan_dnssec_targets_listed(self):
+        # a listed provider behaves as it would without the list
+        dnssec = {'enabled': True, 'targets': ['other', 'test']}
+        zone, changes = self._dnssec_zone_and_changes(dnssec)
+        provider = HelperProvider(changes)
+        provider.strict_supports = True
+        with self.assertRaises(SupportsException) as ctx:
+            provider.plan(zone)
+        self.assertEqual(
+            'test: DNSSEC not supported for unit.tests.', str(ctx.exception)
+        )
+
+        provider = DnssecProvider('test')
+        zone = Zone('unit.tests.', [], dnssec=dnssec)
+        plan = provider.plan(zone)
+        self.assertEqual(dnssec, plan.desired.dnssec)
+        self.assertEqual(['enable'], plan.meta['dnssec']['operations'])
+
+    def test_plan_dnssec_targets_unlisted(self):
+        # a provider without DNSSEC support that isn't listed is left alone,
+        # even when strict
+        for enabled in (True, False):
+            dnssec = {'enabled': enabled, 'targets': ['other']}
+            zone, changes = self._dnssec_zone_and_changes(dnssec)
+            provider = HelperProvider(changes)
+            provider.strict_supports = True
+            with self.assertNoLogs('HelperProvider', level='WARNING'):
+                plan = provider.plan(zone)
+            self.assertEqual({}, plan.desired.dnssec)
+            self.assertIsNone(plan.meta)
+            # caller's zone is untouched
+            self.assertEqual(dnssec, zone.dnssec)
+
+        # one with DNSSEC support isn't asked to change anything, and its
+        # state isn't even looked at, whether the zone is signed there or not
+        for enabled in (True, False):
+            dnssec = {'enabled': enabled, 'targets': ['other']}
+            zone = Zone('unit.tests.', [], dnssec=dnssec)
+            # a record change so there's a plan to look at
+            zone.add_record(
+                Record.new(
+                    zone, 'a', {'ttl': 30, 'type': 'A', 'value': '1.2.3.4'}
+                )
+            )
+            for signing in (True, False, None):
+                provider = DnssecProvider(
+                    'test',
+                    strict_supports=True,
+                    dnssec_state={'unit.tests.': {'signing': signing}},
+                )
+                # the zone exists, avoids the missing exists warning
+                provider.populate = lambda *args, **kwargs: True
+                with self.assertNoLogs('DnssecProvider', level='WARNING'):
+                    plan = provider.plan(zone)
+                self.assertEqual({}, plan.desired.dnssec)
+                self.assertIsNone(plan.meta)
+                self.assertEqual([], provider.dnssec_state_calls)
+
+    def test_plan_dnssec_targets_scoped_before_process_desired_zone(self):
+        seen = []
+
+        class ReadsDnssecProvider(DnssecProvider):
+            def _process_desired_zone(self, desired):
+                # reads the setting before calling super
+                seen.append(dict(desired.dnssec))
+                return super()._process_desired_zone(desired)
+
+        zone = Zone(
+            'unit.tests.', [], dnssec={'enabled': True, 'targets': ['other']}
+        )
+        ReadsDnssecProvider('test').plan(zone)
+        # unlisted, it only ever sees the scoped (cleared) setting
+        self.assertEqual([{}], seen)
+
+        seen.clear()
+        ReadsDnssecProvider('other').plan(zone)
+        # listed, it sees the zone's setting
+        self.assertEqual([{'enabled': True, 'targets': ['other']}], seen)
 
     def test_dnssec_state_base(self):
         with self.assertRaises(NotImplementedError) as ctx:
@@ -1289,7 +1382,14 @@ class TestBaseProvider(TestCase):
     def test_dnssec_operations_cant_stop_signing(self):
         provider = DnssecProvider('test', strict_supports=False)
         provider.SUPPORTS_DNSSEC_DS_WITHDRAWAL = True
-        for signing in (True, None):
+        # signed, and unknown or not signed, e.g. a zone that doesn't exist
+        # yet at a provider that always signs, it'll be signed once it's
+        # created, still a problem, but don't claim it's signed
+        for signing, fallback in (
+            (True, 'leaving it signed'),
+            (None, 'leaving signing as is'),
+            (False, 'leaving signing as is'),
+        ):
             with self.assertLogs('DnssecProvider', 'WARNING') as lc:
                 self.assertEqual(
                     [],
@@ -1300,23 +1400,34 @@ class TestBaseProvider(TestCase):
             self.assertEqual(
                 [
                     'WARNING:DnssecProvider:DNSSEC can not be disabled for '
-                    'unit.tests.; leaving it signed'
+                    f'unit.tests.; {fallback}'
                 ],
                 lc.output,
             )
-        # not signed, nothing to complain about
-        self.assertEqual(
-            [],
-            self._dnssec_ops(
-                provider, False, signing=False, can_stop_signing=False
-            ),
-        )
 
         provider = DnssecProvider('test', strict_supports=True)
-        with self.assertRaises(SupportsException) as ctx:
-            self._dnssec_ops(
-                provider, False, signing=True, can_stop_signing=False
+        for signing in (True, False, None):
+            with self.assertRaises(SupportsException) as ctx:
+                self._dnssec_ops(
+                    provider, False, signing=signing, can_stop_signing=False
+                )
+            self.assertEqual(
+                'test: DNSSEC can not be disabled for unit.tests.',
+                str(ctx.exception),
             )
+
+        # planning a zone that doesn't exist yet at a provider that can't stop
+        # signing, with dnssec disabled
+        provider = DnssecProvider(
+            'test',
+            strict_supports=True,
+            dnssec_state={
+                'unit.tests.': {'signing': False, 'can_stop_signing': False}
+            },
+        )
+        zone = Zone('unit.tests.', [], dnssec={'enabled': False})
+        with self.assertRaises(SupportsException) as ctx:
+            provider.plan(zone)
         self.assertEqual(
             'test: DNSSEC can not be disabled for unit.tests.',
             str(ctx.exception),

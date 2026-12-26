@@ -3,6 +3,7 @@
 #
 
 import warnings
+from copy import deepcopy
 from os import environ, listdir, remove
 from os.path import dirname, isfile, join
 from unittest import TestCase
@@ -2621,6 +2622,36 @@ zones:
             ] = 'missing.tests.'
             self.assertEqual({}, manager.get_zone('unset-alias.tests.').dnssec)
 
+    def _dnssec_targets_manager(self):
+        # backup writes to a temporary directory
+        tmpdir = TemporaryDirectory()
+        tmpdir.__enter__()
+        self.addCleanup(tmpdir.__exit__)
+        environ['YAML_TMP_DIR'] = tmpdir.dirname
+        return Manager(get_config_filename('dnssec-targets.yaml'))
+
+    def _dnssec_warnings(self, output):
+        # DnssecProvider doesn't report whether zones exist, drop the noise
+        return [o for o in output if 'did not return exists' not in o]
+
+    def test_zone_dnssec_targets(self):
+        manager = self._dnssec_targets_manager()
+
+        # the list is carried onto the zone
+        self.assertEqual(
+            {'enabled': True, 'targets': ['signer']},
+            manager.get_zone('scoped.tests.').dnssec,
+        )
+        # alias zones follow their source zone's list
+        self.assertEqual(
+            {'enabled': True, 'targets': ['signer']},
+            manager.get_zone('scoped-alias.tests.').dnssec,
+        )
+        self.assertEqual(
+            {'enabled': False, 'targets': ['signer']},
+            manager.get_zone('scoped-disable.tests.').dnssec,
+        )
+
     def test_zone_dnssec_invalid(self):
         with TemporaryDirectory() as tmpdir:
             environ['YAML_TMP_DIR'] = tmpdir.dirname
@@ -2661,6 +2692,67 @@ zones:
                 manager.get_zone('unset-alias.tests.')
             self.assertEqual(
                 'Invalid dnssec config for zone unset.tests., enabled must be a boolean',
+                str(ctx.exception),
+            )
+
+            # targets not a non-empty list of strings
+            for targets in (None, 'dump', [], ['dump', 42], {'dump': True}):
+                zone_config['dnssec'] = {'enabled': True, 'targets': targets}
+                with self.assertRaises(ManagerException) as ctx:
+                    manager.get_zone('unset.tests.')
+                self.assertEqual(
+                    'Invalid dnssec config for zone unset.tests., targets must be a non-empty list of strings',
+                    str(ctx.exception),
+                )
+
+            # duplicate targets
+            zone_config['dnssec'] = {
+                'enabled': True,
+                'targets': ['dump', 'other', 'dump', 'other', 'in'],
+            }
+            with self.assertRaises(ManagerException) as ctx:
+                manager.get_zone('unset.tests.')
+            self.assertEqual(
+                'Invalid dnssec config for zone unset.tests., duplicate targets: dump, other',
+                str(ctx.exception),
+            )
+
+            # targets without enabled
+            zone_config['dnssec'] = {'targets': ['dump']}
+            with self.assertRaises(ManagerException) as ctx:
+                manager.get_zone('unset.tests.')
+            self.assertEqual(
+                'Invalid dnssec config for zone unset.tests., targets requires enabled',
+                str(ctx.exception),
+            )
+
+            # targets that aren't targets of the zone, even if they're known
+            # providers
+            zone_config['dnssec'] = {
+                'enabled': True,
+                'targets': ['in', 'dump', 'missing'],
+            }
+            with self.assertRaises(ManagerException) as ctx:
+                manager.get_zone('unset.tests.')
+            self.assertEqual(
+                'Invalid dnssec config for zone unset.tests., targets that aren\'t targets of the zone: in, missing',
+                str(ctx.exception),
+            )
+            # alias zones are checked against their source zone's targets,
+            # the error names the source zone the config came from
+            with self.assertRaises(ManagerException) as ctx:
+                manager.get_zone('unset-alias.tests.')
+            self.assertEqual(
+                'Invalid dnssec config for zone unset.tests., targets that aren\'t targets of the zone: in, missing',
+                str(ctx.exception),
+            )
+            # a zone without targets has none to list
+            del zone_config['targets']
+            zone_config['dnssec'] = {'enabled': True, 'targets': ['dump']}
+            with self.assertRaises(ManagerException) as ctx:
+                manager.get_zone('unset.tests.')
+            self.assertIn(
+                'targets that aren\'t targets of the zone: dump',
                 str(ctx.exception),
             )
 
@@ -3724,23 +3816,220 @@ zones:
     def test_dnssec_active_targets(self):
         manager = Manager(get_config_filename('dnssec-guardrails.yaml'))
         targets = [manager.providers['signer'], manager.providers['plain']]
-        # every configured target is currently treated as active
+        # without a targets list every configured target is active
         self.assertEqual(
-            targets, manager._dnssec_active_targets('mixed.tests.', targets)
+            targets,
+            manager._dnssec_active_targets(
+                'mixed.tests.', targets, {'enabled': True}
+            ),
+        )
+        # with one only the listed targets are
+        self.assertEqual(
+            [manager.providers['signer']],
+            manager._dnssec_active_targets(
+                'mixed.tests.',
+                targets,
+                {'enabled': True, 'targets': ['signer']},
+            ),
         )
 
         # and the guardrail only considers the active targets
         with patch.object(
             manager,
             '_dnssec_active_targets',
-            side_effect=lambda zone_name, targets: [
+            side_effect=lambda zone_name, targets, dnssec: [
                 t for t in targets if t.id != 'plain'
             ],
         ) as mock:
             manager._dnssec_guardrails(
                 'mixed.tests.', manager.config['zones']['mixed.tests.']
             )
-        mock.assert_called_once_with('mixed.tests.', targets)
+        mock.assert_called_once_with('mixed.tests.', targets, {'enabled': True})
+
+    def test_dnssec_targets_not_shared(self):
+        manager = Manager(get_config_filename('dnssec-targets.yaml'))
+        before = deepcopy(manager.config['zones']['scoped.tests.']['dnssec'])
+        self.assertEqual({'enabled': True, 'targets': ['signer']}, before)
+
+        zone = manager.get_zone('scoped.tests.')
+        self.assertEqual(before, zone.dnssec)
+        copy = zone.copy()
+        # changing a copy's targets leaves the source zone and the config
+        # alone
+        copy.dnssec['targets'].append('signer2')
+        self.assertEqual(before, zone.dnssec)
+        # as does changing the zone get_zone returned
+        zone.dnssec['targets'].append('plain')
+        self.assertEqual(
+            before, manager.config['zones']['scoped.tests.']['dnssec']
+        )
+        self.assertEqual(before, manager.get_zone('scoped.tests.').dnssec)
+
+    def test_sync_dnssec_targets(self):
+        manager = self._dnssec_targets_manager()
+        signer = manager.providers['signer']
+        backup = manager.providers['backup']
+        self.assertTrue(backup.strict_supports)
+        self.assertFalse(backup.SUPPORTS_DNSSEC)
+
+        # only the listed signer gets dnssec meta, backup plans the records
+        # without complaining about the dnssec setting
+        plans, _ = manager._populate_and_plan(
+            'scoped.tests.',
+            [],
+            [manager.providers['records']],
+            [signer, backup],
+        )
+        self.assertEqual(2, len(plans))
+        plans = {target.id: plan for target, plan in plans}
+        self.assertEqual(
+            ['enable'], plans['signer'].meta['dnssec']['operations']
+        )
+        self.assertEqual(
+            {'enabled': True, 'targets': ['signer']},
+            plans['signer'].desired.dnssec,
+        )
+        self.assertIsNone(plans['backup'].meta)
+        self.assertEqual({}, plans['backup'].desired.dnssec)
+        self.assertEqual(1, len(plans['backup'].changes))
+
+        # end to end, the alias goes along with its source
+        self.assertEqual(
+            4,
+            manager.sync(
+                ['scoped.tests.', 'scoped-alias.tests.'], dry_run=False
+            ),
+        )
+        self.assertEqual(
+            {
+                'scoped.tests.': {'signing': True},
+                'scoped-alias.tests.': {'signing': True},
+            },
+            signer.dnssec_state,
+        )
+        for zone_name in ('scoped.tests.', 'scoped-alias.tests.'):
+            self.assertTrue(isfile(join(backup.directory, f'{zone_name}yaml')))
+
+    def test_sync_dnssec_targets_disable(self):
+        manager = self._dnssec_targets_manager()
+        signer = manager.providers['signer']
+        signer2 = manager.providers['signer2']
+        signer.dnssec_state['scoped-disable.tests.'] = {'signing': True}
+        signer2.dnssec_state['scoped-disable.tests.'] = {'signing': True}
+
+        # disabling scoped to signer leaves signer2 signing
+        plans, _ = manager._populate_and_plan(
+            'scoped-disable.tests.',
+            [],
+            [manager.providers['in']],
+            [signer, signer2],
+        )
+        self.assertEqual(1, len(plans))
+        target, plan = plans[0]
+        self.assertEqual('signer', target.id)
+        self.assertEqual(['stop_signing'], plan.meta['dnssec']['operations'])
+        # signer2 isn't listed, its state isn't even looked at
+        self.assertEqual([], signer2.dnssec_state_calls)
+
+    def test_dnssec_guardrails_targets(self):
+        manager = self._dnssec_targets_manager()
+        zones = manager.config['zones']
+
+        # one listed signer among several capable targets is fine
+        for zone_name in (
+            'scoped.tests.',
+            'scoped-capable.tests.',
+            'scoped-disable.tests.',
+        ):
+            with self.assertNoLogs('Manager', level='WARNING'):
+                manager._dnssec_guardrails(zone_name, zones[zone_name])
+        self.assertEqual(0, manager.sync(['scoped-capable.tests.']))
+
+        # two listed signers is multi-signer
+        zones['scoped-capable.tests.']['dnssec']['targets'] = [
+            'signer2',
+            'signer',
+        ]
+        with self.assertRaises(ManagerException) as ctx:
+            manager.sync(['scoped-capable.tests.'])
+        self.assertEqual(
+            'Zone scoped-capable.tests. has dnssec enabled with multiple signing targets: signer, signer2; multi-signer DNSSEC is not yet supported',
+            str(ctx.exception),
+        )
+
+        # a listed target that can't sign
+        zones['scoped-capable.tests.']['dnssec']['targets'] = ['plain']
+        with self.assertRaises(ManagerException) as ctx:
+            manager.sync(['scoped-capable.tests.'])
+        self.assertEqual(
+            'Zone scoped-capable.tests. has dnssec enabled, but targets cannot sign it: plain; every active target must sign a DNSSEC-enabled zone',
+            str(ctx.exception),
+        )
+
+        # unknown targets are still checked over all configured targets, not
+        # just the listed ones
+        zones['scoped-capable.tests.']['dnssec']['targets'] = ['signer']
+        zones['scoped-capable.tests.']['targets'].append('missing')
+        with self.assertRaises(ManagerException) as ctx:
+            manager._dnssec_guardrails(
+                'scoped-capable.tests.', zones['scoped-capable.tests.']
+            )
+        self.assertEqual(
+            'Zone scoped-capable.tests., unknown target: missing',
+            str(ctx.exception),
+        )
+
+        # a listed target that isn't a target of the zone is a config error
+        zones['scoped-capable.tests.']['targets'] = ['signer2', 'plain']
+        with self.assertRaises(ManagerException) as ctx:
+            manager.sync(['scoped-capable.tests.'])
+        self.assertEqual(
+            'Invalid dnssec config for zone scoped-capable.tests., targets that aren\'t targets of the zone: signer',
+            str(ctx.exception),
+        )
+        with self.assertRaises(ManagerException) as ctx:
+            manager.validate_configs()
+        self.assertEqual(
+            'Invalid dnssec config for zone scoped-capable.tests., targets that aren\'t targets of the zone: signer',
+            str(ctx.exception),
+        )
+
+    def test_dnssec_guardrails_targets_alias(self):
+        manager = self._dnssec_targets_manager()
+        zones = manager.config['zones']
+
+        # an alias is checked with its source's list and targets
+        manager._dnssec_guardrails(
+            'scoped-alias.tests.', zones['scoped-alias.tests.']
+        )
+        zones['scoped.tests.']['targets'].append('signer2')
+        zones['scoped.tests.']['dnssec']['targets'].append('signer2')
+        with self.assertRaises(ManagerException) as ctx:
+            manager._dnssec_guardrails(
+                'scoped-alias.tests.', zones['scoped-alias.tests.']
+            )
+        self.assertIn(
+            'multiple signing targets: signer, signer2', str(ctx.exception)
+        )
+
+    def test_dnssec_targets_validate_configs(self):
+        manager = self._dnssec_targets_manager()
+        # the fixture is valid
+        with self.assertNoLogs('Manager', level='WARNING'):
+            manager.validate_configs()
+
+        # two listed signers
+        zones = manager.config['zones']
+        zones['scoped-capable.tests.']['dnssec']['targets'] = [
+            'signer',
+            'signer2',
+        ]
+        with self.assertRaises(ManagerException) as ctx:
+            manager.validate_configs()
+        self.assertIn(
+            'Zone scoped-capable.tests. has dnssec enabled with multiple signing targets',
+            str(ctx.exception),
+        )
 
     def _dnssec_sync_with_processor(self, processor, existing_records):
         manager = Manager(get_config_filename('zone-dnssec-sync.yaml'))
