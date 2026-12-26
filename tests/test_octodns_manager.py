@@ -851,6 +851,23 @@ class TestManager(TestCase):
             tc = manager.sync(checksum=checksum)
             self.assertEqual(28, tc)
 
+    def test_checksum_not_enabled(self):
+        with TemporaryDirectory() as tmpdir:
+            environ['YAML_TMP_DIR'] = tmpdir.dirname
+            environ['YAML_TMP_DIR2'] = tmpdir.dirname
+            manager = Manager(get_config_filename('simple.yaml'))
+
+            # a checksum can't be verified when it's not enabled, nothing is
+            # applied with or without dry_run
+            for dry_run in (True, False):
+                with self.assertRaises(ManagerException) as ctx:
+                    manager.sync(dry_run=dry_run, checksum='xyz')
+                self.assertEqual(
+                    'checksum provided, but manager.enable_checksum is not enabled',
+                    str(ctx.exception),
+                )
+            self.assertFalse(isfile(join(tmpdir.dirname, 'unit.tests.yaml')))
+
     def test_checksum_covers_zone_and_target(self):
         with TemporaryDirectory() as tmpdir:
             # two zones with identical content, each with two targets
@@ -1172,6 +1189,51 @@ zones:
             alias_call = mock.call_args_list[-1]
             self.assertEqual('alias.tests.', alias_call.args[0])
             self.assertTrue(alias_call.kwargs['lenient'])
+
+    def test_aliases_source_zone_spelling(self):
+        for zone_key, alias_value in (
+            ('src.tests.', 'src.tests.'),
+            ('src.tests.', 'SRC.tests.'),
+            ('zajęzyk.tests.', 'zajęzyk.tests.'),
+            ('zajęzyk.tests.', 'xn--zajzyk-y4a.tests.'),
+            ('xn--zajzyk-y4a.tests.', 'zajęzyk.tests.'),
+        ):
+            with self.subTest(zone_key=zone_key, alias_value=alias_value):
+                with TemporaryDirectory() as tmpdir:
+                    filename = join(tmpdir.dirname, f'{zone_key}yaml')
+                    with open(filename, 'w') as fh:
+                        fh.write('a:\n  type: A\n  value: 1.2.3.4\n')
+                    config_filename = join(tmpdir.dirname, 'config.yaml')
+                    dump = join(tmpdir.dirname, 'dump')
+                    with open(config_filename, 'w', encoding='utf-8') as fh:
+                        fh.write(f'''providers:
+  in:
+    class: octodns.provider.yaml.YamlProvider
+    directory: {tmpdir.dirname}
+  dump:
+    class: octodns.provider.yaml.YamlProvider
+    directory: {dump}
+zones:
+  alias.tests.:
+    alias: {alias_value}
+  {zone_key}:
+    sources: [in]
+    targets: [dump]
+''')
+                    manager = Manager(config_filename)
+                    manager.validate_configs()
+                    with patch.object(
+                        manager,
+                        '_populate_and_plan',
+                        wraps=manager._populate_and_plan,
+                    ) as mock:
+                        self.assertEqual(2, manager.sync(dry_run=False))
+                    self.assertTrue(isfile(join(dump, 'alias.tests.yaml')))
+                    self.assertTrue(mock.call_args_list[0].kwargs['snapshot'])
+
+                    self.assertEqual(
+                        0, manager.sync(eligible_targets=['other'])
+                    )
 
     def test_compare(self):
         with TemporaryDirectory() as tmpdir:

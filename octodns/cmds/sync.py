@@ -19,7 +19,7 @@ def main():
         '--doit',
         action='store_true',
         default=False,
-        help='Whether to take action or just show what would change, ignored when Manager.enable_checksum is used',
+        help='Whether to take action or just show what would change, not needed when a matching --checksum is provided',
     )
     parser.add_argument(
         '--force',
@@ -30,7 +30,7 @@ def main():
     parser.add_argument(
         '--checksum',
         default=None,
-        help="Provide the expected checksum, apply will only continue if it matches the plan's computed checksum",
+        help="Provide the expected checksum, apply will only continue if it matches the plan's computed checksum. Requires manager.enable_checksum, applies without --doit",
     )
 
     parser.add_argument(
