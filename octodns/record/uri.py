@@ -3,6 +3,8 @@
 #
 
 import re
+from string import printable
+from urllib.parse import quote, urlsplit, urlunsplit
 
 from ..equality import EqualityTupleMixin
 from ..idna import idna_encode
@@ -14,7 +16,12 @@ from .base import (
     unquote,
 )
 from .rr import RdataParseError
-from .validator import RecordValidator, ValidationReason, ValueValidator
+from .validator import (
+    RecordValidator,
+    ValidationReason,
+    ValueValidator,
+    values_required_validator,
+)
 
 
 class UriNameValidator(RecordValidator):
@@ -53,7 +60,7 @@ class UriValueValidator(ValueValidator):
                 reasons.append(
                     ValidationReason('missing priority', validator_id=self.id)
                 )
-            except ValueError:
+            except (ValueError, TypeError):
                 reasons.append(
                     ValidationReason(
                         f'invalid priority "{value["priority"]}"',
@@ -66,7 +73,7 @@ class UriValueValidator(ValueValidator):
                 reasons.append(
                     ValidationReason('missing weight', validator_id=self.id)
                 )
-            except ValueError:
+            except (ValueError, TypeError):
                 reasons.append(
                     ValidationReason(
                         f'invalid weight "{value["weight"]}"',
@@ -132,7 +139,7 @@ class UriValueRfcValidator(ValueValidator):
                                 validator_id=self.id,
                             )
                         )
-            if 'target' not in value:
+            if value.get('target') is None:
                 reasons.append(
                     ValidationReason('missing target', validator_id=self.id)
                 )
@@ -141,6 +148,7 @@ class UriValueRfcValidator(ValueValidator):
 
 class UriValue(EqualityTupleMixin, dict):
     VALIDATORS = [
+        values_required_validator,
         UriValueValidator('uri-value', sets={'legacy'}),
         UriValueRfcValidator('uri-value-rfc', sets={'strict'}),
     ]
@@ -185,12 +193,28 @@ class UriValue(EqualityTupleMixin, dict):
     def process(cls, values):
         return [cls(v) for v in values]
 
+    @classmethod
+    def _encode_target(cls, target):
+        # unlike the target of other types this is a URI, not a name, and most
+        # of it, e.g. the path, is case-sensitive
+        if target.isascii():
+            return target
+        # only the host is idna encoded, the rest is percent-encoded, see
+        # RFC 3987 §3.1
+        parts = urlsplit(target)
+        userinfo, at, hostport = parts.netloc.rpartition('@')
+        host, colon, port = hostport.partition(':')
+        netloc = f'{userinfo}{at}{idna_encode(host)}{colon}{port}'
+        # everything that's ascii is safe, that leaves the delimiters, existing
+        # escapes, and template placeholders alone
+        return quote(urlunsplit(parts._replace(netloc=netloc)), safe=printable)
+
     def __init__(self, value):
         super().__init__(
             {
                 'priority': int(value['priority']),
                 'weight': int(value['weight']),
-                'target': idna_encode(value['target']),
+                'target': self._encode_target(value['target']),
             }
         )
 

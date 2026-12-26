@@ -9,6 +9,7 @@ from ipaddress import ip_address
 from os import listdir
 from os.path import join
 
+from ..idna import idna_lower
 from ..record import Record
 from .base import BaseSource
 
@@ -41,9 +42,12 @@ class TinyDnsBaseSource(BaseSource):
         # see if we can find a ttl on any of the lines, first one wins
         for line in lines:
             try:
-                return int(line[index])
+                ttl = line[index]
             except IndexError:
-                pass
+                continue
+            # it's empty when omitted on a line that has a timestamp or lo
+            if ttl:
+                return int(ttl)
         # and if we don't use the default
         return self.default_ttl
 
@@ -106,18 +110,11 @@ class TinyDnsBaseSource(BaseSource):
 
         yield 'CNAME', name, ttl, [value]
 
-    def _records_for_caret(self, zone, name, lines, arpa=False):
-        # ^fqdn:p:ttl:timestamp:lo
-        # PTR, line may be a A/AAAA or straight PTR
-
-        if not arpa:
-            # we only operate on arpa
-            return []
-
+    def _ptr_records(self, zone, lines, straight=False):
         names = defaultdict(list)
         for line in lines:
-            if line[0].endswith('in-addr.arpa') or line[0].endswith(
-                'ip6.arpa.'
+            if straight and line[0].lower().rstrip('.').endswith(
+                ('in-addr.arpa', 'ip6.arpa')
             ):
                 # it's a straight PTR record, already in in-addr.arpa format,
                 # 2nd item is the name it points to
@@ -143,11 +140,22 @@ class TinyDnsBaseSource(BaseSource):
             if zone.owns('PTR', name):
                 yield 'PTR', name, ttl, values
 
+    def _records_for_caret(self, zone, name, lines, arpa=False):
+        # ^fqdn:p:ttl:timestamp:lo
+        # PTR, line may be a A/AAAA or straight PTR
+
+        if not arpa:
+            # we only operate on arpa
+            return []
+
+        yield from self._ptr_records(zone, lines, straight=True)
+
     def _records_for_equal(self, zone, name, lines, arpa=False):
         # =fqdn:ip:ttl:timestamp:lo
         # A (arpa False) & PTR (arpa True)
         if arpa:
-            yield from self._records_for_caret(zone, name, lines, arpa)
+            # always fqdn:ip, even when the fqdn itself is under arpa
+            yield from self._ptr_records(zone, lines)
         else:
             yield from self._records_for_plus(zone, name, lines, arpa)
 
@@ -354,7 +362,8 @@ class TinyDnsBaseSource(BaseSource):
         # 6fqdn:ip:ttl:timestamp:lo
         # AAAA (arpa False) & PTR (arpa True)
         if arpa:
-            yield from self._records_for_caret(zone, name, lines, arpa)
+            # always fqdn:ip, even when the fqdn itself is under arpa
+            yield from self._ptr_records(zone, lines)
         else:
             yield from self._records_for_three(zone, name, lines, arpa)
 
@@ -382,7 +391,8 @@ class TinyDnsBaseSource(BaseSource):
             line = line[1:].split('#', 1)[0]
             # Split on :'s including :: and strip leading/trailing ws
             line = [p.strip() for p in line.split(':')]
-            data[symbol][line[0]].append(line)
+            # names are case-insensitive, group them that way
+            data[symbol][idna_lower(line[0])].append(line)
 
         return data
 
