@@ -253,7 +253,8 @@ xn--dj-kia8a:
             with self.assertRaises(ProviderException) as ctx:
                 provider.populate(zone)
             self.assertEqual(
-                'no YAMLs found for missing.zone.', str(ctx.exception)
+                'no YAMLs found for missing.zone., zone file and directory names must be lowercase',
+                str(ctx.exception),
             )
 
             # Create a provider with ignore_missing_zones enabled
