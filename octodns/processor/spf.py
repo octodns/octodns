@@ -127,6 +127,10 @@ class SpfDnsLookupProcessor(BaseProcessor):
             # The include mechanism can result in further lookups after resolving the DNS record
             if term.startswith('include:'):
                 domain = term[len('include:') :]
+                # Macros are expanded for each message, so there's nothing to
+                # resolve, https://datatracker.ietf.org/doc/html/rfc7208#section-7
+                if '%' in domain:
+                    continue
                 answer = dns.resolver.resolve(domain, 'TXT')
                 answer_values = self._process_answer(answer)
                 lookups = self._check_dns_lookups(

@@ -444,6 +444,40 @@ class TestSpfDnsLookupProcessor(TestCase):
                 processor.process_source_zone(zone, None)
             resolver_mock.assert_called_once_with('example.com', 'TXT')
 
+    @patch('dns.resolver.resolve')
+    def test_processor_include_with_macro(self, resolver_mock):
+        processor = SpfDnsLookupProcessor('test')
+
+        def build_zone(value):
+            zone = Zone('unit.tests.', [])
+            zone.add_record(
+                Record.new(
+                    zone, '', {'type': 'TXT', 'ttl': 86400, 'value': value}
+                )
+            )
+            return zone
+
+        # Macros are expanded for each message, so there's nothing to resolve
+        zone = build_zone(
+            'v=spf1 include:%{ir}.example.com ?include:%{d}.example.com ~all'
+        )
+        self.assertEqual(zone, processor.process_source_zone(zone, None))
+        resolver_mock.assert_not_called()
+
+        # They still count as a lookup each, 10 lookups is fine
+        mechanisms = 'a mx ' * 4 + 'a '
+        zone = build_zone(
+            f'v=spf1 {mechanisms}include:%{{ir}}.example.com ~all'
+        )
+        self.assertEqual(zone, processor.process_source_zone(zone, None))
+        # 11 is too many
+        zone = build_zone(
+            f'v=spf1 {mechanisms}include:%{{ir}}.example.com mx ~all'
+        )
+        with self.assertRaises(SpfDnsLookupException):
+            processor.process_source_zone(zone, None)
+        resolver_mock.assert_not_called()
+
     def test_all_is_not_a_lookup(self):
         processor = SpfDnsLookupProcessor('test')
         record = Record.new(
