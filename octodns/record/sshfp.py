@@ -13,7 +13,11 @@ from .base import (
     unquote,
 )
 from .rr import RdataParseError
-from .validator import ValidationReason, ValueValidator
+from .validator import (
+    ValidationReason,
+    ValueValidator,
+    values_required_validator,
+)
 
 
 class SshfpValueValidator(ValueValidator):
@@ -217,6 +221,7 @@ class SshfpValue(EqualityTupleMixin, dict):
     VALID_FINGERPRINT_TYPES = (1, 2)
 
     VALIDATORS = [
+        values_required_validator,
         SshfpValueValidator('sshfp-value', sets={'legacy'}),
         SshfpValueRfcValidator('sshfp-value-rfc', sets={'strict'}),
         SshfpValueBestPracticeValidator(

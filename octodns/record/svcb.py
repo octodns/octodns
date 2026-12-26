@@ -20,7 +20,11 @@ from .base import (
 from .chunked import _ChunkedValue, chunked_value_validator
 from .rr import RdataParseError
 from .target import _check_target_format, _check_target_trailing_dot
-from .validator import ValidationReason, ValueValidator
+from .validator import (
+    ValidationReason,
+    ValueValidator,
+    values_required_validator,
+)
 
 SUPPORTED_PARAMS = {}
 
@@ -473,6 +477,7 @@ class SvcbValueBestPracticeValidator(ValueValidator):
 
 class SvcbValue(_SvcbValueBase):
     VALIDATORS = [
+        values_required_validator,
         SvcbValueValidator('svcb-value-rfc', sets={'legacy', 'strict'}),
         SvcbValueBestPracticeValidator(
             'svcb-value-best-practice', sets={'best-practice'}

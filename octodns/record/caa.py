@@ -13,7 +13,11 @@ from .base import (
     unquote,
 )
 from .rr import RdataParseError
-from .validator import ValidationReason, ValueValidator
+from .validator import (
+    ValidationReason,
+    ValueValidator,
+    values_required_validator,
+)
 
 
 class CaaValueValidator(ValueValidator):
@@ -158,6 +162,7 @@ class CaaValue(EqualityTupleMixin, dict):
     # https://tools.ietf.org/html/rfc8659
 
     VALIDATORS = [
+        values_required_validator,
         CaaValueValidator('caa-value', sets={'legacy'}),
         CaaValueRfcValidator('caa-value-rfc', sets={'strict'}),
         # empty `sets` means never auto-enabled by a named set (`None` would

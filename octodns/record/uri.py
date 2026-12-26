@@ -16,7 +16,12 @@ from .base import (
     unquote,
 )
 from .rr import RdataParseError
-from .validator import RecordValidator, ValidationReason, ValueValidator
+from .validator import (
+    RecordValidator,
+    ValidationReason,
+    ValueValidator,
+    values_required_validator,
+)
 
 
 class UriNameValidator(RecordValidator):
@@ -143,6 +148,7 @@ class UriValueRfcValidator(ValueValidator):
 
 class UriValue(EqualityTupleMixin, dict):
     VALIDATORS = [
+        values_required_validator,
         UriValueValidator('uri-value', sets={'legacy'}),
         UriValueRfcValidator('uri-value-rfc', sets={'strict'}),
     ]

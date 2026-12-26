@@ -14,7 +14,11 @@ from .base import (
     _deprecated_rdata_text,
 )
 from .rr import RdataParseError
-from .validator import ValidationReason, ValueValidator
+from .validator import (
+    ValidationReason,
+    ValueValidator,
+    values_required_validator,
+)
 
 
 class DsValueValidator(ValueValidator):
@@ -290,6 +294,7 @@ class DsValue(EqualityTupleMixin, dict):
     log = getLogger('DsValue')
 
     VALIDATORS = [
+        values_required_validator,
         DsValueValidator('ds-value', sets={'legacy'}),
         DsValueRfcValidator('ds-value-rfc', sets={'strict'}),
         DsValueBestPracticeValidator(
