@@ -172,10 +172,11 @@ and internally (with the custom overrides) with
 
 import logging
 from collections import defaultdict
-from os import listdir, makedirs
+from os import listdir, makedirs, stat
 from os.path import isdir, isfile, join
 
 from ..deprecation import deprecated
+from ..idna import IdnaError, idna_encode
 from ..record import Record
 from ..record.chunked import escape_chunk_quotes
 from ..yaml import safe_dump, safe_load
@@ -250,11 +251,13 @@ class YamlProvider(BaseProvider):
         self.disable_zonefile = disable_zonefile
         self.escaped_semicolons = escaped_semicolons
         self.ignore_missing_zones = ignore_missing_zones
+        self._mixed_case_index = {}
 
     def copy(self):
         kwargs = dict(self.__dict__)
         kwargs['id'] = f'{kwargs["id"]}-copy'
         del kwargs['log']
+        del kwargs['_mixed_case_index']
         return YamlProvider(**kwargs)
 
     @property
@@ -324,6 +327,9 @@ class YamlProvider(BaseProvider):
         elif isdir(idna):
             directory = idna
         else:
+            directory = self._find_mixed_case(zone, ext, isdir)
+
+        if directory is None:
             return []
 
         for filename in listdir(directory):
@@ -342,7 +348,41 @@ class YamlProvider(BaseProvider):
         elif isfile(idna):
             return idna
 
-        return None
+        return self._find_mixed_case(zone, '.yaml', isfile)
+
+    def _find_mixed_case(self, zone, suffix, check):
+        # zone names are lowercase, on a case-sensitive filesystem the file or
+        # directory may not be, e.g. Example.com.yaml, look for one whose UTF-8
+        # or IDNA name matches the zone's without regard to case
+        if not isdir(self.directory):
+            return None
+
+        # listing the directory for every zone gets slow with lots of zones,
+        # index it once and again only when its contents change
+        mtime = stat(self.directory).st_mtime_ns
+        key = (self.directory, suffix, check)
+        cached = self._mixed_case_index.get(key)
+        if cached is None or cached[0] != mtime:
+            index = defaultdict(list)
+            for name in listdir(self.directory):
+                path = join(self.directory, name)
+                if not name.endswith(suffix) or not check(path):
+                    continue
+                try:
+                    index[idna_encode(name[: -len(suffix)])].append(path)
+                except IdnaError:
+                    # not a valid name so it can't be any zone's
+                    pass
+            cached = (mtime, index)
+            self._mixed_case_index[key] = cached
+
+        matches = sorted(cached[1].get(zone.name[:-1], []))
+        if len(matches) > 1:
+            found = ', '.join(f'"{m}"' for m in matches)
+            raise ProviderException(
+                f'Multiple names match {zone.decoded_name} without regard to case: {found}'
+            )
+        return matches[0] if matches else None
 
     def _populate_from_file(self, filename, zone, lenient):
         with open(filename, 'r') as fh:

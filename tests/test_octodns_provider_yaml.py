@@ -2,8 +2,8 @@
 #
 #
 
-from os import makedirs, remove
-from os.path import dirname, isdir, isfile, join
+from os import makedirs, remove, stat, utime
+from os.path import basename, dirname, isdir, isfile, join
 from shutil import rmtree
 from unittest import TestCase
 
@@ -526,6 +526,111 @@ www:
             remove(utf8)
             # make sure that we get the idna one back
             self.assertEqual(idna, provider._zone_sources(zone))
+
+    def test_mixed_case_sources(self):
+        with TemporaryDirectory() as td:
+            directory = td.dirname
+
+            def provider():
+                # a new provider for each step, the directory's listing is
+                # indexed and quick edits may not change its mtime everywhere
+                return YamlProvider('test', directory, split_extension='.')
+
+            # zone names are lowercase, a zone file with capitals in its name
+            # is still loaded on a case-sensitive filesystem
+            filename = join(directory, 'Mixed.tests.yaml')
+            with open(filename, 'w') as fh:
+                fh.write("'':\n  type: A\n  value: 1.2.3.4\n")
+            zone = Zone('mixed.tests.', [])
+            self.assertTrue(provider().populate(zone))
+            self.assertEqual(1, len(zone.records))
+            self.assertEqual(
+                filename, provider()._find_mixed_case(zone, '.yaml', isfile)
+            )
+            # a directory isn't a zone file
+            self.assertIsNone(provider()._find_mixed_case(zone, '.yaml', isdir))
+            # the extension still has to be .yaml, as in list_zones
+            remove(filename)
+            touch(join(directory, 'Mixed.tests.YAML'))
+            self.assertIsNone(
+                provider()._find_mixed_case(zone, '.yaml', isfile)
+            )
+
+            # same for split zone directories
+            split = join(directory, 'Split.Tests.')
+            makedirs(split)
+            touch(join(split, 'www.yaml'))
+            zone = Zone('split.tests.', [])
+            # the path's case depends on the filesystem
+            self.assertEqual(
+                ['www.yaml'],
+                [basename(f) for f in provider()._split_sources(zone)],
+            )
+            self.assertEqual(
+                split, provider()._find_mixed_case(zone, '.', isdir)
+            )
+            # a file isn't a split zone directory
+            self.assertIsNone(provider()._find_mixed_case(zone, '.', isfile))
+
+            # UTF-8 and IDNA names with capitals that both match the zone
+            zone = Zone('déjà.vu.', [])
+            utf8 = join(directory, 'Déjà.vu.yaml')
+            idna = join(directory, 'XN--DJ-KIA8A.vu.yaml')
+            touch(utf8)
+            # a name that isn't valid IDNA is skipped rather than failing
+            touch(join(directory, 'Déjà-.vu.yaml'))
+            self.assertEqual(
+                utf8, provider()._find_mixed_case(zone, '.yaml', isfile)
+            )
+            touch(idna)
+            with self.assertRaises(ProviderException) as ctx:
+                provider()._find_mixed_case(zone, '.yaml', isfile)
+            self.assertEqual(
+                'Multiple names match déjà.vu. without regard to case: '
+                f'"{utf8}", "{idna}"',
+                str(ctx.exception),
+            )
+            # populate refuses to pick one, whatever the filesystem
+            with self.assertRaises(ProviderException):
+                provider().populate(zone)
+
+        # the directory doesn't exist yet, e.g. a target
+        provider = YamlProvider('test', join(directory, 'missing'))
+        self.assertIsNone(provider._find_mixed_case(zone, '.yaml', isfile))
+
+    def test_mixed_case_index(self):
+        with TemporaryDirectory() as td:
+            directory = td.dirname
+            provider = YamlProvider('test', directory)
+            zone = Zone('mixed.tests.', [])
+            self.assertIsNone(provider._find_mixed_case(zone, '.yaml', isfile))
+
+            # the directory's listing is reused while its mtime is unchanged
+            mtime = stat(directory).st_mtime_ns
+            filename = join(directory, 'Mixed.tests.yaml')
+            touch(filename)
+            utime(directory, ns=(mtime, mtime))
+            self.assertIsNone(provider._find_mixed_case(zone, '.yaml', isfile))
+            # and listed again once it changes
+            utime(directory, ns=(mtime + 1_000_000_000, mtime + 1_000_000_000))
+            self.assertEqual(
+                filename, provider._find_mixed_case(zone, '.yaml', isfile)
+            )
+
+            # a copy starts with its own, empty, index
+            self.assertEqual({}, provider.copy()._mixed_case_index)
+
+            # a new directory, e.g. dump, gets its own index, even if its mtime
+            # happens to be the same
+            other = join(directory, 'other')
+            makedirs(other)
+            touch(join(other, 'MIXED.tests.yaml'))
+            utime(other, ns=(mtime + 1_000_000_000, mtime + 1_000_000_000))
+            provider.directory = other
+            self.assertEqual(
+                join(other, 'MIXED.tests.yaml'),
+                provider._find_mixed_case(zone, '.yaml', isfile),
+            )
 
     def test_unescaped_semicolons(self):
         source = YamlProvider(
