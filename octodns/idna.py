@@ -18,6 +18,18 @@ class IdnaError(Exception):
         super().__init__(str(idna_error))
 
 
+def idna_lower(name):
+    '''
+    Lowercase a name the way UTS46 does, one character at a time.
+
+    `str.lower` turns a word-final `Σ` into `ς`, and what counts as final
+    depends on the text around it, so the same label could end up as two
+    different names. UTS46 always maps `Σ` to `σ`. A `ς` that's already in the
+    name is a distinct, valid character and is left as is.
+    '''
+    return name.replace('Σ', 'σ').lower()
+
+
 def encode(s):
     if s.isascii():
         return s
@@ -32,7 +44,7 @@ def idna_encode(name):
         # individually process each label, that allows a mixture of idna and
         # ascii sections where more is allowed in the ascii sections, e.g. '*'
         # and '_'
-        return '.'.join(encode(p) for p in name.lower().split('.'))
+        return '.'.join(encode(p) for p in idna_lower(name).split('.'))
     except _IDNAError as e:
         raise IdnaError(e)
 
@@ -47,7 +59,7 @@ def decode(s):
 def idna_decode(name):
     try:
         # similar to idna_encode, process things by label
-        return '.'.join(decode(p) for p in name.lower().split('.'))
+        return '.'.join(decode(p) for p in idna_lower(name).split('.'))
     except _IDNAError as e:
         raise IdnaError(e)
 

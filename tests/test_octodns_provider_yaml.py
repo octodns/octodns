@@ -253,7 +253,8 @@ xn--dj-kia8a:
             with self.assertRaises(ProviderException) as ctx:
                 provider.populate(zone)
             self.assertEqual(
-                'no YAMLs found for missing.zone.', str(ctx.exception)
+                'no YAMLs found for missing.zone., zone file and directory names must be lowercase',
+                str(ctx.exception),
             )
 
             # Create a provider with ignore_missing_zones enabled
@@ -577,6 +578,44 @@ www:
             )
             self.assertIn('- ;', content)
 
+    def test_txt_literal_quotes_round_trip(self):
+        zone = Zone('unit.tests.', [])
+        for name, _type, values in (
+            ('spf', 'SPF', ['""foo""']),
+            ('multi', 'TXT', ['""foo""', 'bar']),
+            ('plain', 'TXT', ['"foo"']),
+            ('semicolon', 'TXT', ['""foo\\; bar""']),
+            # literal chunk separators
+            ('separator', 'TXT', ['""x"" " "y""']),
+        ):
+            zone.add_record(
+                Record.new(
+                    zone, name, {'type': _type, 'ttl': 60, 'values': values}
+                )
+            )
+        expected = {
+            'spf': ['"foo"'],
+            'multi': ['"foo"', 'bar'],
+            'plain': ['foo'],
+            'semicolon': ['"foo\\; bar"'],
+            'separator': ['"x" "y"'],
+        }
+        self.assertEqual(expected, {r.name: r.values for r in zone.records})
+        for escaped_semicolons in (True, False):
+            with TemporaryDirectory() as td:
+                target = YamlProvider(
+                    'target', td.dirname, escaped_semicolons=escaped_semicolons
+                )
+                target.apply(target.plan(zone))
+
+                reloaded = Zone('unit.tests.', [])
+                target.populate(reloaded)
+                self.assertEqual(
+                    expected, {r.name: r.values for r in reloaded.records}
+                )
+                # nothing left to change
+                self.assertIsNone(target.plan(zone))
+
     def test_txt_none_values(self):
         config_dir = join(dirname(__file__), 'config-txt-none')
         for escaped_semicolons in (True, False):
@@ -605,6 +644,30 @@ www:
             self.assertEqual(
                 ['missing value(s)', 'missing value(s)'], ctx.exception.reasons
             )
+
+    def test_txt_empty_values_round_trip(self):
+        zone = Zone('unit.tests.', [])
+        expected = {'empty': [''], 'some-empty': ['', 'foo']}
+        for name, values in expected.items():
+            zone.add_record(
+                Record.new(
+                    zone, name, {'type': 'TXT', 'ttl': 60, 'values': values}
+                )
+            )
+        for escaped_semicolons in (True, False):
+            with TemporaryDirectory() as td:
+                target = YamlProvider(
+                    'target', td.dirname, escaped_semicolons=escaped_semicolons
+                )
+                target.apply(target.plan(zone))
+
+                reloaded = Zone('unit.tests.', [])
+                target.populate(reloaded)
+                self.assertEqual(
+                    expected, {r.name: r.values for r in reloaded.records}
+                )
+                # nothing left to change
+                self.assertIsNone(target.plan(zone))
 
     def test_escaped_semicolons_deprecation(self):
         import warnings
