@@ -180,6 +180,98 @@ class TestOwnershipProcessor(TestCase):
         plan = ownership.process_plan(plan, None, None)
         self.assertFalse(plan)
 
+    def test_process_plan_meta(self):
+        ownership = OwnershipProcessor('ownership')
+        dnssec = {'state': {}, 'enabled': True, 'operations': ['enable']}
+        core = {'dnssec': dnssec}
+        mixed = {'dnssec': dnssec, 'tier': 'gold'}
+        provider = {'tier': 'gold'}
+
+        record = Record.new(
+            zone, 'a', {'ttl': 30, 'type': 'A', 'value': '4.4.4.4'}
+        )
+        existing = Zone('unit.tests.', [])
+        existing.add_record(record)
+        # core only plans DNSSEC operations when the zone configures it
+        desired = Zone('unit.tests.', [], dnssec={'enabled': True})
+        unconfigured = Zone('unit.tests.', [])
+
+        # the only change is filtered out, but the plan has core DNSSEC
+        # operations, so it's kept without record changes
+        plan = Plan(
+            existing,
+            desired,
+            [Delete(record)],
+            True,
+            update_pcent_threshold=0.5,
+            delete_pcent_threshold=0.6,
+            meta=core,
+        )
+        got = ownership.process_plan(plan, None, None)
+        self.assertTrue(got)
+        self.assertEqual([], got.changes)
+        self.assertEqual(core, got.meta)
+        self.assertIs(existing, got.existing)
+        self.assertIs(desired, got.desired)
+        self.assertTrue(got.exists)
+        self.assertEqual(0.5, got.update_pcent_threshold)
+        self.assertEqual(0.6, got.delete_pcent_threshold)
+
+        # mixed meta keeps only the dnssec key
+        plan = Plan(existing, desired, [Delete(record)], True, meta=mixed)
+        got = ownership.process_plan(plan, None, None)
+        self.assertEqual([], got.changes)
+        self.assertEqual(core, got.meta)
+
+        # provider-only meta doesn't keep the plan, as before
+        plan = Plan(existing, desired, [Delete(record)], True, meta=provider)
+        self.assertIsNone(ownership.process_plan(plan, None, None))
+        # nor does a provider's own dnssec meta when the zone doesn't
+        # configure it
+        plan = Plan(existing, unconfigured, [Delete(record)], True, meta=mixed)
+        self.assertIsNone(ownership.process_plan(plan, None, None))
+
+        # no record changes at all, core meta only
+        plan = Plan(existing, desired, [], True, meta=core)
+        got = ownership.process_plan(plan, None, None)
+        self.assertTrue(got)
+        self.assertEqual([], got.changes)
+        self.assertEqual(core, got.meta)
+        # no record changes, mixed meta is narrowed to the dnssec key
+        plan = Plan(existing, desired, [], True, meta=mixed)
+        got = ownership.process_plan(plan, None, None)
+        self.assertIsNot(plan, got)
+        self.assertEqual([], got.changes)
+        self.assertEqual(core, got.meta)
+        # no record changes, provider-only meta is dropped
+        plan = Plan(existing, desired, [], True, meta=provider)
+        self.assertIsNone(ownership.process_plan(plan, None, None))
+
+        # some changes filtered out, the rebuilt plan keeps only the dnssec
+        # key
+        owned = ownership.process_source_zone(zone.copy(), None)
+        plan = PlannableProvider('helper').plan(owned)
+        # as if the zone configured DNSSEC
+        plan.desired.dnssec = {'enabled': True}
+        plan.changes.append(Delete(record))
+        plan.meta = mixed
+        got = ownership.process_plan(plan, None, None)
+        self.assertIsNot(plan, got)
+        self.assertEqual(len(records) * 2, len(got.changes))
+        self.assertEqual(core, got.meta)
+        # and without any core meta the rebuilt plan has none, as before
+        plan.meta = provider
+        got = ownership.process_plan(plan, None, None)
+        self.assertIsNot(plan, got)
+        self.assertEqual(len(records) * 2, len(got.changes))
+        self.assertIsNone(got.meta)
+
+        # nothing filtered out, the plan is returned untouched, meta and all
+        plan = PlannableProvider('helper').plan(owned)
+        plan.meta = mixed
+        self.assertIs(plan, ownership.process_plan(plan, None, None))
+        self.assertEqual(mixed, plan.meta)
+
     def test_should_replace(self):
         ownership = OwnershipProcessor('ownership')
         self.assertFalse(ownership.should_replace)
