@@ -13,7 +13,11 @@ from .base import (
     unquote,
 )
 from .rr import RdataParseError
-from .validator import ValidationReason, ValueValidator
+from .validator import (
+    ValidationReason,
+    ValueValidator,
+    values_required_validator,
+)
 
 
 class TlsaValueValidator(ValueValidator):
@@ -35,7 +39,7 @@ class TlsaValueValidator(ValueValidator):
                             validator_id=self.id,
                         )
                     )
-            except ValueError:
+            except (ValueError, TypeError):
                 reasons.append(
                     ValidationReason(
                         f'invalid certificate_usage "{value["certificate_usage"]}"',
@@ -52,7 +56,7 @@ class TlsaValueValidator(ValueValidator):
                             validator_id=self.id,
                         )
                     )
-            except ValueError:
+            except (ValueError, TypeError):
                 reasons.append(
                     ValidationReason(
                         f'invalid selector "{value["selector"]}"',
@@ -69,7 +73,7 @@ class TlsaValueValidator(ValueValidator):
                             validator_id=self.id,
                         )
                     )
-            except ValueError:
+            except (ValueError, TypeError):
                 reasons.append(
                     ValidationReason(
                         f'invalid matching_type "{value["matching_type"]}"',
@@ -220,6 +224,7 @@ class TlsaValueBestPracticeValidator(ValueValidator):
 
 class TlsaValue(EqualityTupleMixin, dict):
     VALIDATORS = [
+        values_required_validator,
         TlsaValueValidator('tlsa-value', sets={'legacy'}),
         TlsaValueRfcValidator('tlsa-value-rfc', sets={'strict'}),
         TlsaValueBestPracticeValidator(

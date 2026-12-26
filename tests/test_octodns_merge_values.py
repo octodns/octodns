@@ -176,6 +176,12 @@ class TestMergeValues(TestCase):
         incoming = self._txt('txt', ['foo'])
         self.assertIsNone(TxtMerger().merge(existing, incoming))
 
+    def test_txt_literal_quotes(self):
+        existing = self._txt('txt', ['""foo""'])
+        incoming = self._txt('txt', ['bar'])
+        merged = TxtMerger().merge(existing, incoming)
+        self.assertEqual(['"foo"', 'bar'], merged.values)
+
     def test_txt_type_guard(self):
         existing = self._caa(
             'caa', [{'flags': 0, 'tag': 'issue', 'value': 'a.com'}]

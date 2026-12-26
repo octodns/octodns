@@ -391,3 +391,30 @@ class TestAutoArpa(TestCase):
             {'4.3.2.1.in-addr.arpa.': [(999, 3600, 'wildcard.unit.tests.')]},
             aa._records,
         )
+
+    def test_wildcard_below_name(self):
+        zone = Zone('unit.tests.', [])
+        for name in ('*.sub', 'www'):
+            record = Record.new(
+                zone, name, {'ttl': 32, 'type': 'A', 'value': '1.2.3.4'}
+            )
+            zone.add_record(record)
+
+        # with defaults, wildcards are ignored wherever they are in the zone,
+        # they aren't valid PTR values
+        aa = AutoArpa('auto-arpa')
+        aa.process_source_zone(zone, [])
+        arpa = Zone('3.2.1.in-addr.arpa.', [])
+        aa.populate(arpa)
+        (ptr,) = arpa.records
+        self.assertEqual(['www.unit.tests.'], ptr.values)
+
+        # with a wildcard fill-in set they are included using it
+        aa = AutoArpa('auto-arpa', wildcard_replacement='wildcard')
+        aa.process_source_zone(zone, [])
+        arpa = Zone('3.2.1.in-addr.arpa.', [])
+        aa.populate(arpa)
+        (ptr,) = arpa.records
+        self.assertEqual(
+            ['wildcard.sub.unit.tests.', 'www.unit.tests.'], ptr.values
+        )
