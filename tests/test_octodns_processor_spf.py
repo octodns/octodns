@@ -478,6 +478,52 @@ class TestSpfDnsLookupProcessor(TestCase):
             processor.process_source_zone(zone, None)
         resolver_mock.assert_not_called()
 
+    @patch('dns.resolver.resolve')
+    def test_processor_limit_on_last_term(self, resolver_mock):
+        processor = SpfDnsLookupProcessor('test')
+
+        def build_zone(value):
+            zone = Zone('unit.tests.', [])
+            zone.add_record(
+                Record.new(
+                    zone, '', {'type': 'TXT', 'ttl': 86400, 'value': value}
+                )
+            )
+            return zone
+
+        nine = ' '.join(['a'] * 9)
+        for term in (
+            'a',
+            'mx',
+            'exists:example.com',
+            'redirect=example.com',
+            'include:%{ir}.example.com',
+        ):
+            # 10 lookups is fine
+            zone = build_zone(f'v=spf1 {nine} {term}')
+            self.assertEqual(zone, processor.process_source_zone(zone, None))
+
+            # 11 is too many, even when nothing follows the last one
+            zone = build_zone(f'v=spf1 {nine} a {term}')
+            with self.assertRaises(SpfDnsLookupException):
+                processor.process_source_zone(zone, None)
+
+        # An include that's over the limit isn't resolved
+        zone = build_zone(f'v=spf1 {nine} a include:example.com')
+        with self.assertRaises(SpfDnsLookupException):
+            processor.process_source_zone(zone, None)
+        resolver_mock.assert_not_called()
+
+        # The last term of an included record can be the one over the limit
+        txt_value_mock = MagicMock()
+        resolver_mock.return_value = [txt_value_mock]
+        zone = build_zone('v=spf1 include:example.com')
+        txt_value_mock.to_text.return_value = f'"v=spf1 {nine}"'
+        self.assertEqual(zone, processor.process_source_zone(zone, None))
+        txt_value_mock.to_text.return_value = f'"v=spf1 {nine} a"'
+        with self.assertRaises(SpfDnsLookupException):
+            processor.process_source_zone(zone, None)
+
     def test_all_is_not_a_lookup(self):
         processor = SpfDnsLookupProcessor('test')
         record = Record.new(
