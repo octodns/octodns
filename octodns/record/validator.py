@@ -464,6 +464,9 @@ class ValuesRequiredValidator(ValueValidator):
 
 
 # Shared by the value types whose own validators only check individual values
+# TODO: w/2.x register this for `*` in both legacy and strict, and remove the
+# types' own checks for having no values. Disabling a `*` validator for a
+# single type needs to work first.
 values_required_validator = ValuesRequiredValidator(
     'values-required', sets={'strict'}
 )
