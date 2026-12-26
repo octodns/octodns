@@ -271,22 +271,19 @@ def _zone_records(zone_name, zone, check_parent):
     # the DS records to publish, by target, and every other one's reason
     publish = []
     emitted = []
-    sources = {}
+    tags = []
     notes = []
     held = []
-    # each target's DS records to publish, those any target holds back, and
-    # whether a target couldn't be read, to check several targets agree
-    publishable = {}
-    blocked = []
-    unread = False
+    # several targets never get a record, octoDNS doesn't support signing a
+    # zone at several providers, each target's DS records are listed instead
     several = len(zone['targets']) > 1
+    would = []
     if not zone['targets']:
         notes.append('No signing targets.')
     for target_id, target in zone['targets'].items():
-        # with several targets each held back DS names its own
+        # with several targets each DS names its own
         where = f', target {_comment_safe(target_id)}' if several else ''
         if target['error'] is not None:
-            unread = True
             notes.append(
                 f'Target {target_id}: unable to get its DNSSEC details: '
                 f'{target["error"]}'
@@ -300,79 +297,43 @@ def _zone_records(zone_name, zone, check_parent):
                 'none with a DS record (only keys with the SEP flag, '
                 'key-signing keys, get one).'
             )
-        own = publishable[target_id] = []
         for key in target['keys']:
             for ds in key['ds']:
                 blocker = publish_blocker(target['state'], key, ds)
+                # a DS record isn't split over lines
                 if blocker:
-                    blocked.append(ds)
-                    # a DS record isn't split over lines
                     held.append(
                         f'# not included{where}: {ds.to_rdata_text()} '
                         f'{blocker}'
                     )
                     continue
-                own.append(ds)
-                tags = sources.setdefault(target_id, [])
+                would.append(f'# would publish{where}: {ds.to_rdata_text()}')
                 if key['key_tag'] not in tags:
                     tags.append(key['key_tag'])
-                # several targets may share a key, its DS goes in once
+                # several targets may share a key, its DS is checked against
+                # the parent once
                 if ds not in emitted:
                     emitted.append(ds)
                     publish.append((key, ds))
 
-    # several targets only get a record when they all agree on it, octoDNS
-    # doesn't support several independent signers
-    disagreement = None
-    if several and emitted:
-        if unread:
-            disagreement = (
-                'not every target\'s DNSSEC details could be read, so they '
-                'can\'t be checked for the same DS records'
-            )
-        elif any(ds in emitted for ds in blocked):
-            disagreement = (
-                'a target holds back a DS record that another target would '
-                'publish'
-            )
-        elif any(set(own) != set(emitted) for own in publishable.values()):
-            disagreement = 'the targets report different DS records'
-
-    if disagreement:
+    if several:
         lines.extend(
             _comment(
-                f'No record: {disagreement}. octoDNS doesn\'t support signing '
-                'a zone at several independent providers, name the one '
-                'signing provider in the zone\'s dnssec.targets.'
+                'No record: the zone has several signing targets. octoDNS '
+                'doesn\'t support signing a zone at several providers, name '
+                'the one signing provider in the zone\'s dnssec.targets.'
             )
         )
-        for target_id, own in publishable.items():
-            for ds in own:
-                # a DS record isn't split over lines
-                lines.append(
-                    f'# would publish, target {_comment_safe(target_id)}: '
-                    f'{ds.to_rdata_text()}'
-                )
+        lines.extend(would)
     elif publish:
-        froms = []
-        for target_id, tags in sources.items():
-            label = 'key tag' if len(tags) == 1 else 'key tags'
-            froms.append(
-                f'target {target_id}, {label} '
-                f'{", ".join(str(t) for t in tags)}'
-            )
-        targets = list(sources)
-        if len(targets) == 1:
-            nameservers = f'{targets[0]}\'s nameservers are'
-        else:
-            nameservers = (
-                f'the nameservers of {", ".join(targets[:-1])} and '
-                f'{targets[-1]} are'
-            )
+        (target_id,) = zone['targets']
+        label = 'key tag' if len(tags) == 1 else 'key tags'
         lines.extend(
             _comment(
-                f'From {"; ".join(froms)}. Publish only once {nameservers} '
-                'the only ones in the zone\'s delegation.'
+                f'From target {target_id}, {label} '
+                f'{", ".join(str(t) for t in tags)}. Publish only once '
+                f'{target_id}\'s nameservers are the only ones in the zone\'s '
+                'delegation.'
             )
         )
     else:
@@ -389,17 +350,21 @@ def _zone_records(zone_name, zone, check_parent):
                     f'# {_parent_marker(key, ds)}: {ds.to_rdata_text()}'
                 )
             # the parent's DS records for reported keys that aren't in the
-            # record, once each since several targets may share a key
+            # record, or with several targets that none would publish, once
+            # each since several targets may share a key
             others = []
             for target in zone['targets'].values():
                 for key in target['keys']:
                     for ds in key['parent_ds']:
                         if ds not in emitted and ds not in others:
                             others.append(ds)
+            label = (
+                'no target would publish it'
+                if several
+                else 'not in this record'
+            )
             for ds in others:
-                lines.append(
-                    f'# at parent, not in this record: {ds.to_rdata_text()}'
-                )
+                lines.append(f'# at parent, {label}: {ds.to_rdata_text()}')
             for ds_list, title in (
                 (
                     zone['parent_ds_unmatched'],
@@ -416,7 +381,7 @@ def _zone_records(zone_name, zone, check_parent):
                     for ds in ds_list:
                         lines.append(f'#   {ds.to_rdata_text()}')
 
-    if publish and not disagreement:
+    if publish and not several:
         values = sorted(emitted)
         record = {'type': 'DS'}
         if len(values) == 1:
@@ -448,9 +413,9 @@ def to_records(details, check_parent):
     by a record holding the DS records that are fine to publish, see
     :func:`publish_blocker`. Every other DS is listed in a comment with its
     reason, a zone with none to publish gets only comments. A zone with
-    several signing targets only gets a record when every target was read
-    and they all report the same DS records to publish, holding none of them
-    back, otherwise it gets comments only, listing each target's DS records.
+    several signing targets never gets a record, octoDNS doesn't support
+    signing a zone at several providers, it gets comments only, listing each
+    target's DS records.
     With ``check_parent`` the parent lookup's findings are added as comments,
     the record is the same either way. Zones are separated by a blank line.
     Text from providers is made safe for a comment, see

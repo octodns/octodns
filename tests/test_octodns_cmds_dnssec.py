@@ -998,7 +998,7 @@ dnssec:
             'keys with the\n# SEP flag, key-signing keys, get one).\n',
             records,
         )
-        self.assertIn('# No record: the targets report different DS ', records)
+        self.assertIn('# No record: the zone has several signing ', records)
         self.assertNotIn('type: DS', records)
 
     def test_to_records_several_targets(self):
@@ -1033,136 +1033,115 @@ dnssec:
             targets.update(deepcopy(others))
             return to_records(details, False)
 
-        held = (
-            '# No record: a target holds back a DS record that another target '
-            'would publish.\n'
-            '# octoDNS doesn\'t support signing a zone at several independent '
-            'providers, name\n'
-            '# the one signing provider in the zone\'s dnssec.targets.\n'
-        )
-        different = (
-            '# No record: the targets report different DS records. octoDNS '
-            'doesn\'t support\n'
-            '# signing a zone at several independent providers, name the one '
-            'signing provider\n'
-            '# in the zone\'s dnssec.targets.\n'
-        )
+        def expected(*body):
+            return '\n'.join(
+                (
+                    '---',
+                    '# Records for the parent zone example.com.',
+                    GROUP_NOTE,
+                    '',
+                    '# DS records for dnssec.example.com.',
+                    '# No record: the zone has several signing targets. '
+                    'octoDNS doesn\'t support',
+                    '# signing a zone at several providers, name the one '
+                    'signing provider in the',
+                    '# zone\'s dnssec.targets.',
+                    *body,
+                    '',
+                )
+            )
 
-        # two targets with the same key agree, the record holds its DS
+        # two targets sharing a KSK, each with its own ZSK, report the same
+        # DS records, that doesn't show they serve the same signed zone
+        second = deepcopy(signer)
+        second['keys'][1]['key_tag'] = 1234
         self.assertEqual(
-            f'''---
-# Records for the parent zone example.com.
-{GROUP_NOTE}
-
-# DS records for dnssec.example.com.
-# From target signer, key tag 55648; target second, key tag 55648. Publish only
-# once the nameservers of signer and second are the only ones in the zone's
-# delegation.
-dnssec:
-  type: DS
-  value:
-    algorithm: 13
-    digest: {DNSSEC_SHA256.digest}
-    digest_type: 2
-    key_tag: 55648
-''',
-            output(second=signer),
+            expected(
+                f'# would publish, target signer: {ds}',
+                f'# would publish, target second: {ds}',
+            ),
+            output(second=second),
         )
 
-        # a second target with the same key, a third with its own, and one
-        # that isn't signing: no record, each target's DS are listed
+        # a third with its own key that isn't signing, as in the docs
+        unsigned_third = deepcopy(third)
+        unsigned_third['state']['signing'] = False
         self.assertEqual(
-            f'''---
-# Records for the parent zone example.com.
-{GROUP_NOTE}
-
-# DS records for dnssec.example.com.
-{held.rstrip()}
-# would publish, target signer: {ds}
-# would publish, target second: {ds}
-# would publish, target third: {other.to_rdata_text()}
-# not included, target unsigned: {ds} don't publish, the target isn't signing
-''',
-            output(second=signer, third=third, unsigned=unsigned),
+            expected(
+                f'# would publish, target signer: {ds}',
+                f'# would publish, target second: {ds}',
+                f'# not included, target third: {other.to_rdata_text()} '
+                'don\'t publish, the target isn\'t signing',
+            ),
+            output(second=signer, third=unsigned_third),
         )
 
-        # targets with unrelated keys, independent signers
-        records = output(third=third)
-        self.assertIn(
-            different + f'# would publish, target signer: {ds}\n'
-            f'# would publish, target third: {other.to_rdata_text()}\n',
-            records,
+        # a second target with the same key, a third with its own, one that
+        # isn't signing, one without keys yet, one that couldn't be read
+        self.assertEqual(
+            expected(
+                f'# would publish, target signer: {ds}',
+                f'# would publish, target second: {ds}',
+                f'# would publish, target third: {other.to_rdata_text()}',
+                '# Target fresh: no keys reported yet.',
+                '# Target broken: unable to get its DNSSEC details: forbidden',
+                f'# not included, target unsigned: {ds} don\'t publish, the '
+                'target isn\'t signing',
+            ),
+            output(
+                second=signer,
+                third=third,
+                unsigned=unsigned,
+                fresh={**third, 'keys': []},
+                broken=broken,
+            ),
         )
-        self.assertNotIn('type: DS', records)
 
-        # a target without keys yet alongside one with a DS
-        records = output(fresh={**third, 'keys': []})
-        self.assertIn(
-            different + f'# would publish, target signer: {ds}\n'
-            '# Target fresh: no keys reported yet.\n',
-            records,
-        )
-        self.assertNotIn('type: DS', records)
-
-        # a target sharing the key where it's only published, a rollover
-        published = deepcopy(signer)
-        published['keys'][0]['state'] = 'published'
-        records = output(second=published)
-        self.assertIn(
-            held + f'# would publish, target signer: {ds}\n'
-            f'# not included, target second: {ds} the key isn\'t active, only '
-            'publish to pre-publish a rollover\n',
-            records,
-        )
-        self.assertNotIn('type: DS', records)
-
-        # a target that couldn't be read
-        records = output(broken=broken)
-        self.assertIn(
-            '# No record: not every target\'s DNSSEC details could be read, so '
-            'they can\'t be\n'
-            '# checked for the same DS records. octoDNS doesn\'t support '
-            'signing a zone at\n'
-            '# several independent providers, name the one signing provider '
-            'in the zone\'s\n'
-            '# dnssec.targets.\n'
-            f'# would publish, target signer: {ds}\n'
-            '# Target broken: unable to get its DNSSEC details: forbidden\n',
-            records,
-        )
-        self.assertNotIn('type: DS', records)
-
-        # several targets with nothing to publish
+        # several targets with nothing to publish still get the note
         targets.clear()
         targets.update(deepcopy({'unsigned': unsigned, 'broken': broken}))
         self.assertEqual(
-            f'''---
-# Records for the parent zone example.com.
-{GROUP_NOTE}
-
-# DS records for dnssec.example.com.
-# Nothing to publish.
-# Target broken: unable to get its DNSSEC details: forbidden
-# not included, target unsigned: {ds} don't publish, the target isn't signing
-''',
+            expected(
+                '# Target broken: unable to get its DNSSEC details: forbidden',
+                f'# not included, target unsigned: {ds} don\'t publish, the '
+                'target isn\'t signing',
+            ),
             to_records(details, False),
         )
 
-        # the parent has the shared key's SHA-1 DS, it's listed once
+        # the parent has the shared key's SHA-1 DS and its SHA-256, each is
+        # listed once, without referring to a record
         output(second=signer, third=third, unsigned=unsigned)
         zone.update(
-            parent_ds=[DNSSEC_SHA1],
+            parent_ds=[DNSSEC_SHA256, DNSSEC_SHA1],
             parent_ds_unmatched=[],
             parent_ds_unverified=[],
         )
         for target in targets.values():
             for key in target['keys']:
                 key['parent_ds'] = (
-                    [DNSSEC_SHA1] if key['key_tag'] == 55648 else []
+                    [DNSSEC_SHA256, DNSSEC_SHA1]
+                    if key['key_tag'] == 55648
+                    else []
                 )
         records = to_records(details, True)
-        self.assertEqual(1, records.count('# at parent, not in this record: '))
-        self.assertEqual(2, records.count('# not published at parent: '))
+        self.assertEqual(
+            expected(
+                f'# would publish, target signer: {ds}',
+                f'# would publish, target second: {ds}',
+                f'# would publish, target third: {other.to_rdata_text()}',
+                f'# not included, target unsigned: {ds} don\'t publish, the '
+                'target isn\'t signing',
+                '# Parent DS lookup found 2 DS record(s), one resolver\'s view, '
+                'it may be cached',
+                f'# published at parent: {ds}',
+                f'# not published at parent: {other.to_rdata_text()}',
+                '# at parent, no target would publish it: '
+                f'{DNSSEC_SHA1.to_rdata_text()}',
+            ),
+            records,
+        )
+        self.assertNotIn('this record', records)
 
     def test_to_records_unsafe_text(self):
         # provider error text, and a target id, with characters that would
