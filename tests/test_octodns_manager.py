@@ -2211,6 +2211,30 @@ zones:
             str(ctx.exception),
         )
 
+        # same when each name is only partly idna
+        with self.assertRaises(ManagerException) as ctx:
+            manager._config_zones(
+                {'déjà.xn--dj-kia8a.vu.': 42, 'xn--dj-kia8a.déjà.vu.': 43}
+            )
+        self.assertEqual(
+            '"déjà.déjà.vu." configured both in utf-8 and idna "xn--dj-kia8a.xn--dj-kia8a.vu."',
+            str(ctx.exception),
+        )
+
+        # names that only differ by case are an error
+        with self.assertRaises(ManagerException) as ctx:
+            manager._config_zones({'unit.tests.': 42, 'Unit.Tests.': 43})
+        self.assertEqual(
+            '"unit.tests." configured more than once, as "unit.tests." and "Unit.Tests."',
+            str(ctx.exception),
+        )
+        with self.assertRaises(ManagerException) as ctx:
+            manager._config_zones({'DÉJÀ.vu.': 42, 'déjà.vu.': 43})
+        self.assertEqual(
+            '"déjà.vu." configured more than once, as "DÉJÀ.vu." and "déjà.vu."',
+            str(ctx.exception),
+        )
+
     def test_auto_arpa(self):
         with TemporaryDirectory() as tmpdir:
             environ['YAML_TMP_DIR'] = tmpdir.dirname
