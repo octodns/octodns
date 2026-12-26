@@ -1091,6 +1091,29 @@ class TestZoneMergers(TestCase):
         copy = zone.copy()
         self.assertEqual(['caa', 'txt'], sorted(m.id for m in copy.mergers))
 
+    def test_dnssec_default(self):
+        zone = Zone('unit.tests.', [])
+        self.assertEqual({}, zone.dnssec)
+        self.assertIsNone(zone.dnssec.get('enabled'))
+
+    def test_dnssec_copied(self):
+        dnssec = {'enabled': True}
+        zone = Zone('unit.tests.', [], dnssec=dnssec)
+        self.assertEqual({'enabled': True}, zone.dnssec)
+        self.assertIsNot(dnssec, zone.dnssec)
+        # mutating the caller's dict doesn't change the zone
+        dnssec['enabled'] = False
+        self.assertEqual({'enabled': True}, zone.dnssec)
+
+    def test_copy_preserves_dnssec(self):
+        zone = Zone('unit.tests.', [], dnssec={'enabled': False})
+        copy = zone.copy()
+        self.assertEqual({'enabled': False}, copy.dnssec)
+        # the copy has its own dict
+        self.assertIsNot(zone.dnssec, copy.dnssec)
+        copy.dnssec['enabled'] = True
+        self.assertEqual({'enabled': False}, zone.dnssec)
+
     def test_caa_merge_with_best_practice_validators(self):
         # reproduces https://github.com/octodns/octodns/pull/1464 as
         # reported: a shared "forbid-all" CAA snippet (issue+issuewild)

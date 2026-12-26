@@ -25,6 +25,8 @@ class BaseSource(object):
     - **SUPPORTS_POOL_VALUE_STATUS**: Support for pool value status flags (default: False)
     - **SUPPORTS_ROOT_NS**: Support for root NS records (default: False)
     - **SUPPORTS_DYNAMIC_SUBNETS**: Support for dynamic subnet-based routing (default: False)
+    - **SUPPORTS_DNSSEC**: Support for managing zone DNSSEC signing (default: False)
+    - **SUPPORTS_DNSSEC_MULTI_SIGNER**: Support for multi-signer DNSSEC setups (default: False)
 
     Example usage::
 
@@ -50,6 +52,8 @@ class BaseSource(object):
     SUPPORTS_POOL_VALUE_STATUS = False
     SUPPORTS_ROOT_NS = False
     SUPPORTS_DYNAMIC_SUBNETS = False
+    SUPPORTS_DNSSEC = False
+    SUPPORTS_DNSSEC_MULTI_SIGNER = False
 
     def __init__(self, id):
         '''
