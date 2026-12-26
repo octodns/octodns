@@ -17,7 +17,11 @@ from .target import (
     _check_target_not_ip,
     _check_target_trailing_dot,
 )
-from .validator import ValidationReason, ValueValidator
+from .validator import (
+    ValidationReason,
+    ValueValidator,
+    values_required_validator,
+)
 
 
 class MxValueValidator(ValueValidator):
@@ -161,6 +165,7 @@ class MxValueNotIpValidator(ValueValidator):
 
 class MxValue(EqualityTupleMixin, dict):
     VALIDATORS = [
+        values_required_validator,
         MxValueValidator('mx-value', sets={'legacy'}),
         MxValueRfcValidator('mx-value-rfc', sets={'strict'}),
         MxValueNotIpValidator(

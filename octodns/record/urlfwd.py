@@ -11,7 +11,11 @@ from .base import (
     unquote,
 )
 from .rr import RdataParseError
-from .validator import ValidationReason, ValueValidator
+from .validator import (
+    ValidationReason,
+    ValueValidator,
+    values_required_validator,
+)
 
 
 class UrlfwdValueValidator(ValueValidator):
@@ -98,7 +102,8 @@ class UrlfwdValue(EqualityTupleMixin, dict):
     VALID_QUERY = (0, 1)
 
     VALIDATORS = [
-        UrlfwdValueValidator('urlfwd-value', sets={'legacy', 'strict'})
+        values_required_validator,
+        UrlfwdValueValidator('urlfwd-value', sets={'legacy', 'strict'}),
     ]
 
     @classmethod
