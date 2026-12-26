@@ -109,13 +109,19 @@ class SpfDnsLookupProcessor(BaseProcessor):
                     f"{record.fqdn} exceeds the 10 DNS lookup limit in the SPF record"
                 )
 
+            # Qualifiers don't change what a mechanism costs, https://datatracker.ietf.org/doc/html/rfc7208#section-4.6.1
+            if term.startswith(('+', '-', '~', '?')):
+                term = term[1:]
+
             if term.startswith('ptr'):
                 raise SpfValueException(
                     f"{record.fqdn} uses the deprecated ptr mechanism"
                 )
 
             # These mechanisms cost one DNS lookup each
-            if term.startswith(('a', 'mx', 'exists:', 'redirect', 'include:')):
+            if term != 'all' and term.startswith(
+                ('a', 'mx', 'exists:', 'redirect', 'include:')
+            ):
                 lookups += 1
 
             # The include mechanism can result in further lookups after resolving the DNS record
