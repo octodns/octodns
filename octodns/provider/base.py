@@ -5,16 +5,18 @@
 from enum import Enum
 
 from ..deprecation import deprecated
+from ..record.dnskey import DnskeyValue, parse_ds
+from ..record.rr import RdataParseError
 from ..source.base import BaseSource
 from ..zone import Zone
 from . import ProviderException, SupportsException
 from .plan import Plan
 
 
-# TODO: switch to enum.StrEnum once Python 3.11 is the minimum supported
-# version, it isn't available in 3.10. __str__ can go then, StrEnum provides
-# it. __repr__ has to stay, pformat uses it and plan output shows the plain
-# value.
+# TODO: switch DnssecOperation and DnssecKeyState to enum.StrEnum once Python
+# 3.11 is the minimum supported version, it isn't available in 3.10. __str__
+# can go then, StrEnum provides it. __repr__ has to stay, pformat uses it and
+# plan output shows the plain value.
 class DnssecOperation(str, Enum):
     '''
     A DNSSEC operation planned in ``plan.meta['dnssec']['operations']``.
@@ -35,6 +37,38 @@ class DnssecOperation(str, Enum):
     ENABLE = 'enable'
     WITHDRAW_DS = 'withdraw_ds'
     STOP_SIGNING = 'stop_signing'
+
+    def __str__(self):
+        return self.value
+
+    def __repr__(self):
+        return repr(self.value)
+
+
+# TODO: switch to enum.StrEnum, see the TODO above DnssecOperation.
+class DnssecKeyState(str, Enum):
+    '''
+    The state of a key in :meth:`BaseProvider._dnssec_keys`'s ``state``.
+
+    Members are ``str`` subclasses that compare, hash, print and serialize as
+    their plain string values, so providers may use, or return, plain strings.
+
+    - ``ACTIVE``: In the zone's DNSKEY RRset and used for signing.
+    - ``PUBLISHED``: In the DNSKEY RRset but not (yet) used for signing, e.g.
+      pre-published for a rollover or a standby key.
+    - ``RETIRED``: No longer used for signing and on its way out, whether or
+      not it's still in the DNSKEY RRset.
+    - ``UNPUBLISHED``: Held by the provider but not in the zone's DNSKEY
+      RRset, whether or not it's used for signing.
+
+    A missing state, or None, means the key is in the RRset and the provider
+    can't tell more, its DS is treated as one to publish.
+    '''
+
+    ACTIVE = 'active'
+    PUBLISHED = 'published'
+    RETIRED = 'retired'
+    UNPUBLISHED = 'unpublished'
 
     def __str__(self):
         return self.value
@@ -75,6 +109,8 @@ class BaseProvider(BaseSource):
       required when ``SUPPORTS_DNSSEC`` is True
     - **_dnssec_operations(zone, state, enabled)**: Choose the DNSSEC operations
       to plan
+    - **_dnssec_keys(zone)**: Report the zone's DNSSEC signing keys held by
+      the provider; required when ``SUPPORTS_DNSSEC`` is True
 
     Example provider configuration::
 
@@ -114,6 +150,10 @@ class BaseProvider(BaseSource):
         'can_stop_signing': True,
         'provider_state': None,
     }
+
+    # Allowed _dnssec_keys role values, see _dnssec_keys, states are
+    # DnssecKeyState.
+    DNSSEC_KEY_ROLES = ('ksk', 'zsk', 'csk')
 
     def __init__(
         self,
@@ -444,10 +484,12 @@ class BaseProvider(BaseSource):
         '''
         Report the observed DNSSEC state of a zone at the provider.
 
-        Only called during planning when the provider has ``SUPPORTS_DNSSEC``
-        set and the zone's ``dnssec.enabled`` is configured, so it costs one
-        extra lookup per zone per plan only when DNSSEC is configured. It
-        isn't called for providers left out of the zone's ``dnssec.targets``.
+        During planning it's only called when the provider has
+        ``SUPPORTS_DNSSEC`` set and the zone's ``dnssec.enabled`` is
+        configured, so it costs one extra lookup per zone per plan only when
+        DNSSEC is configured. It isn't called for providers left out of the
+        zone's ``dnssec.targets``. :meth:`_dnssec_log_ds` also calls it after
+        :attr:`DnssecOperation.ENABLE <octodns.provider.base.DnssecOperation.ENABLE>` is applied.
 
         The returned dict holds observed facts only, it must never depend on
         the zone's desired ``dnssec`` config. Supported keys, all but
@@ -697,6 +739,376 @@ class BaseProvider(BaseSource):
                 'operations': operations,
             }
         }
+
+    def _dnssec_keys(self, zone):
+        '''
+        Report the DNSSEC signing keys the provider holds for a zone.
+
+        Only the provider's own keys that it signs with or publishes are
+        reported, not DNSKEYs imported from other signers and not DS records
+        that merely exist at the registry. A zone that isn't signing has no
+        keys to report. Use :meth:`dnssec_keys` to get the validated result
+        with key tags and DS records.
+
+        Each entry in the returned list is a dict with:
+
+        - **dnskey**: The public key, a
+          :class:`octodns.record.dnskey.DnskeyValue`, a dict with ``flags``,
+          ``protocol``, ``algorithm`` and ``public_key``, or DNSKEY RDATA
+          presentation text, e.g. ``257 3 13 <base64>``.
+        - **ds**: The DS records that refer to the key, a non-empty list whose
+          items are each a :class:`octodns.record.ds.DsValue`, a dict with
+          ``key_tag``, ``algorithm``, ``digest_type`` and ``digest``, or DS
+          RDATA presentation text, e.g. ``55648 13 2 <hex>``.
+        - **role**: One of :attr:`DNSSEC_KEY_ROLES`, ``ksk``, ``zsk`` or
+          ``csk``. Optional, inferred when missing, see :meth:`dnssec_keys`.
+        - **state**: A :class:`DnssecKeyState` or its plain string value. Optional. None, or
+          leaving it out, means the key is in the zone's DNSKEY RRset and the
+          provider can't tell more, its DS is treated as one to publish. The
+          states are:
+
+          - ``active``: In the zone's DNSKEY RRset and used for signing.
+          - ``published``: In the DNSKEY RRset but not (yet) used for
+            signing, e.g. pre-published for a rollover or a standby key.
+          - ``retired``: No longer used for signing and on its way out,
+            whether or not it's still in the DNSKEY RRset.
+          - ``unpublished``: Held by the provider but not in the zone's
+            DNSKEY RRset, whether or not it's used for signing.
+
+          Set it whenever the provider's API can tell. Leave it out, or
+          None, only when every key reported is in the zone's DNSKEY RRset.
+          A key that isn't, or that the provider can't say is, must not be
+          reported without a state: use ``unpublished``, or don't report
+          the key, or its DS will be logged for publishing.
+          When the API only says a key is inactive and can't tell a
+          pre-published key from a leftover one, use ``retired``.
+
+        At least one of ``dnskey`` and ``ds`` is required. Supply ``dnskey``
+        whenever the provider's API has it, :meth:`dnssec_keys` computes the
+        key tag and DS from it. Supply ``ds`` when the API has no DNSKEY for
+        the key, and optionally alongside a DNSKEY so core can check its own
+        computation against the provider's: each DS whose digest type
+        :meth:`octodns.record.dnskey.DnskeyValue.matches_ds` can verify must
+        refer to the DNSKEY, others are ignored.
+
+        A key reported with only ``ds`` can't be checked for the zone key,
+        SEP and revoke flags, so its DS is taken as one to publish. Leave out
+        such keys when they shouldn't be referenced by a DS at the parent,
+        e.g. a revoked key. ``role`` is the only other signal core has for
+        such a key, so one with ``role`` ``zsk`` is rejected, a DS doesn't
+        refer to a ZSK.
+
+        Each provider DS's digest must suit its digest type, see
+        :func:`octodns.record.dnskey.parse_ds`. DS records with a digest type
+        other than SHA-256 or SHA-384, see
+        :attr:`octodns.record.dnskey.DnskeyValue.DS_DIGEST_TYPES`, are
+        accepted, but :meth:`_dnssec_log_ds` doesn't log them for publishing,
+        RFC 8624 section 3.3 says SHA-1 and GOST must not be used for
+        delegation. A key with only such DS records gets a warning instead.
+
+        No other keys are allowed. In particular providers don't supply key
+        tags, :meth:`dnssec_keys` takes them from the DNSKEY or DS.
+
+        A key whose public key or DS isn't available yet, e.g. one the
+        provider is still generating, must be left out of the list.
+
+        The DS to publish at the parent is that of an ``active``, or
+        unknown-state, DS-eligible key. A ``published`` key's DS is only
+        wanted when deliberately pre-publishing it for a rollover, and a
+        ``retired`` or ``unpublished`` key's DS must not be published: a DS
+        that refers to no key in the DNSKEY RRset can't validate it.
+
+        :param zone: The zone to report keys for.
+        :type zone: octodns.zone.Zone
+
+        :return: One entry per key, empty if the zone has no keys, e.g.
+                 because it isn't signing or signing hasn't finished setting
+                 up.
+        :rtype: list[dict]
+
+        :raises NotImplementedError: This base class method must be overridden
+                                     by subclasses that set
+                                     ``SUPPORTS_DNSSEC``.
+        '''
+        raise NotImplementedError(
+            'Abstract base class, _dnssec_keys method missing'
+        )
+
+    def dnssec_keys(self, zone):
+        '''
+        Get the DNSSEC signing keys the provider holds for a zone, with their
+        key tags and DS records.
+
+        Calls :meth:`_dnssec_keys` and validates and normalizes the result.
+        Each entry in the returned list is a dict with exactly:
+
+        - **dnskey**: The public key, a
+          :class:`octodns.record.dnskey.DnskeyValue`, None when the provider
+          only supplied DS records for the key.
+        - **key_tag**: The key's tag, an int, computed from ``dnskey``, or
+          when there's none, from the provider's DS records.
+        - **algorithm**: The key's DNSSEC algorithm number, an int, from
+          ``dnskey`` or the provider's DS records.
+        - **role**: ``ksk``, ``zsk`` or ``csk``, the provider's value, or when
+          it didn't supply one: ``ksk`` if the key is DS-eligible (see
+          :attr:`octodns.record.dnskey.DnskeyValue.ds_eligible`) and ``zsk``
+          otherwise, ``ksk`` for a key without a ``dnskey``.
+        - **state**: ``active``, ``published``, ``retired``, ``unpublished``,
+          or None for a key in the DNSKEY RRset the provider can't tell
+          more about, see :meth:`_dnssec_keys`.
+        - **ds**: A list of :class:`octodns.record.ds.DsValue`. With a
+          ``dnskey``, one SHA-256 DS computed from it for a DS-eligible key,
+          i.e. a zone key with the SEP flag set that isn't revoked, empty for
+          any other, the provider's DS records are only checked against it.
+          Without one, the provider's DS records, ordered by digest type and
+          de-duplicated.
+
+        KSKs and CSKs come before ZSKs, then keys are ordered by key tag and
+        algorithm.
+
+        :param zone: The zone to get keys for.
+        :type zone: octodns.zone.Zone
+
+        :return: The normalized keys, see above.
+        :rtype: list[dict]
+
+        :raises ProviderException: If the :meth:`_dnssec_keys` result is
+                                   invalid.
+        '''
+        keys = self._dnssec_keys(zone)
+        prefix = f'{self.id}: invalid DNSSEC key for {zone.decoded_name}'
+        if not isinstance(keys, list):
+            raise ProviderException(f'{prefix}, expected a list')
+        normalized = []
+        for key in keys:
+            if not isinstance(key, dict):
+                raise ProviderException(f'{prefix}, expected a dict')
+            # This is an allow-list on purpose, some provider APIs return
+            # private key material along with the public key and passing it
+            # through would risk it ending up in output or logs
+            unknown = sorted(
+                str(k) for k in set(key) - {'dnskey', 'ds', 'role', 'state'}
+            )
+            if unknown:
+                raise ProviderException(
+                    f'{prefix}, unknown keys: {", ".join(unknown)}'
+                )
+            if 'dnskey' not in key and 'ds' not in key:
+                raise ProviderException(f'{prefix}, missing dnskey or ds')
+            dnskey = None
+            if 'dnskey' in key:
+                dnskey = key['dnskey']
+                try:
+                    if isinstance(dnskey, str):
+                        dnskey = DnskeyValue.from_rdata_text(dnskey)
+                    dnskey = DnskeyValue(dnskey)
+                except (RdataParseError, TypeError, ValueError) as e:
+                    raise ProviderException(
+                        f'{prefix}, invalid dnskey: {e}'
+                    ) from e
+            provider_ds = None
+            if 'ds' in key:
+                provider_ds = key['ds']
+                if not isinstance(provider_ds, list) or not provider_ds:
+                    raise ProviderException(
+                        f'{prefix}, invalid ds: expected a non-empty list'
+                    )
+                try:
+                    provider_ds = [parse_ds(ds) for ds in provider_ds]
+                except ValueError as e:
+                    raise ProviderException(f'{prefix}, invalid ds: {e}') from e
+            role = key.get('role')
+            if role is not None and role not in self.DNSSEC_KEY_ROLES:
+                raise ProviderException(f'{prefix}, invalid role "{role}"')
+            state = key.get('state')
+            if state is not None:
+                try:
+                    state = DnssecKeyState(state)
+                except ValueError:
+                    raise ProviderException(
+                        f'{prefix}, invalid state "{state}"'
+                    ) from None
+            if dnskey is None:
+                if role == 'zsk':
+                    raise ProviderException(
+                        f"{prefix}, a key reported only by its ds can't have role zsk, a DS doesn't refer to a ZSK"
+                    )
+                # DS only, all we know about the key comes from its DS
+                # records, which must agree on what they refer to
+                if len({(ds.key_tag, ds.algorithm) for ds in provider_ds}) != 1:
+                    raise ProviderException(
+                        f'{prefix}, ds records disagree on key tag or algorithm'
+                    )
+                dss = []
+                for ds in sorted(
+                    provider_ds, key=lambda d: (d.digest_type, d.digest)
+                ):
+                    if ds not in dss:
+                        dss.append(ds)
+                key_tag = dss[0].key_tag
+                algorithm = dss[0].algorithm
+                if role is None:
+                    role = 'ksk'
+            else:
+                # check the provider's DS records, if any, against the key,
+                # the ones whose digest type can't be verified are skipped
+                for ds in provider_ds or []:
+                    if dnskey.matches_ds(zone.name, ds) is False:
+                        raise ProviderException(
+                            f"{prefix}, provider ds {ds.to_rdata_text()} doesn't match its dnskey"
+                        )
+                key_tag = dnskey.key_tag
+                algorithm = dnskey.algorithm
+                if role is None:
+                    role = 'ksk' if dnskey.ds_eligible else 'zsk'
+                dss = [dnskey.ds(zone.name)] if dnskey.ds_eligible else []
+            normalized.append(
+                {
+                    'dnskey': dnskey,
+                    'key_tag': key_tag,
+                    'algorithm': algorithm,
+                    'role': role,
+                    'state': state,
+                    'ds': dss,
+                }
+            )
+        normalized.sort(
+            key=lambda k: (
+                k['role'] == 'zsk',
+                k['key_tag'],
+                k['algorithm'],
+                # then something stable, keys with a DNSKEY first
+                k['dnskey'] is None,
+                '' if k['dnskey'] is None else k['dnskey'].public_key,
+                [ds.to_rdata_text() for ds in k['ds']],
+            )
+        )
+        return normalized
+
+    @staticmethod
+    def dnssec_ds_blocker(state):
+        '''
+        Why a zone's DS records can't be published at its parent, judged from
+        the zone's DNSSEC state at the provider alone: the zone has to be
+        signing, with no DNSSEC operation in progress and no DS withdrawal
+        requested.
+
+        :param state: The zone's normalized state, see
+                      :meth:`_dnssec_normalize_state`.
+        :type state: dict
+
+        :return: The reason, None when the state doesn't stand in the way.
+        :rtype: str or None
+        '''
+        if state['signing'] is False:
+            return 'the target isn\'t signing'
+        if state['signing'] is None:
+            return 'the target\'s signing state is unknown'
+        if state['in_progress']:
+            return 'a DNSSEC operation is in progress'
+        if state['ds_withdrawal_requested']:
+            return 'DS withdrawal requested'
+        return None
+
+    def _dnssec_log_ds(self, zone):
+        '''
+        Log the DS records for a zone's DNSSEC keys, for publishing at the
+        parent.
+
+        Intended to be called by providers from :meth:`_apply` after carrying
+        out :attr:`DnssecOperation.ENABLE <octodns.provider.base.DnssecOperation.ENABLE>`. It first gets the zone's state from
+        :meth:`_dnssec_state`. Unless the zone is signing, with no DNSSEC
+        operation in progress and no DS withdrawal requested, see
+        :meth:`dnssec_ds_blocker`, no DS records are logged, just one INFO
+        line saying why they aren't ready to publish and to run
+        ``octodns-dnssec`` later to get them.
+
+        Otherwise it logs one INFO line per DS record from :meth:`dnssec_keys`
+        of a key that's ``active`` or in an unknown state, as DS RDATA
+        presentation text. ``published``, ``retired`` and ``unpublished``
+        keys are skipped, see :meth:`_dnssec_keys`. DS records whose digest
+        type isn't in
+        :attr:`octodns.record.dnskey.DnskeyValue.DS_DIGEST_TYPES`, SHA-256
+        and SHA-384, only possible for keys reported only by their DS, are
+        skipped too, e.g. RFC 8624 section 3.3 says SHA-1 and GOST must not be
+        used for delegation. A key with no DS records of those digest types
+        gets a warning naming the ones it has instead. When there are no DS
+        records to publish and no such warning, e.g. the provider is still
+        generating keys, it logs that instead.
+
+        Each INFO line says to publish the DS only once the provider's
+        nameservers are the only ones in the zone's delegation, since every
+        nameserver there has to serve the signed zone.
+
+        This is best effort and never raises. If looking up the state or keys
+        fails a warning is logged and nothing else happens, the apply has
+        already succeeded.
+
+        :param zone: The zone DNSSEC was enabled for.
+        :type zone: octodns.zone.Zone
+
+        :return: The DS values logged, empty if there were none or the
+                 lookup failed.
+        :rtype: list[octodns.record.ds.DsValue]
+        '''
+        try:
+            state = self._dnssec_normalize_state(zone, self._dnssec_state(zone))
+            blocker = self.dnssec_ds_blocker(state)
+            if blocker:
+                self.log.info(
+                    'DS records for %s are not ready to publish at the parent, %s; run octodns-dnssec later to get them',
+                    zone.decoded_name,
+                    blocker,
+                )
+                return []
+            keys = self.dnssec_keys(zone)
+        except Exception as e:
+            self.log.warning(
+                'unable to get DNSSEC state or keys for %s, DS records not logged: %s',
+                zone.decoded_name,
+                e,
+            )
+            return []
+        dss = []
+        warned = False
+        for key in keys:
+            if (
+                key['state'] not in (DnssecKeyState.ACTIVE, None)
+                or not key['ds']
+            ):
+                continue
+            key_dss = [
+                ds
+                for ds in key['ds']
+                if ds.digest_type in DnskeyValue.DS_DIGEST_TYPES
+            ]
+            if not key_dss:
+                warned = True
+                self.log.warning(
+                    "%s only reports DS records with digest types that shouldn't be published for %s key %d: %s",
+                    self.id,
+                    zone.decoded_name,
+                    key['key_tag'],
+                    ', '.join(
+                        str(t)
+                        for t in sorted({ds.digest_type for ds in key['ds']})
+                    ),
+                )
+            dss.extend(key_dss)
+        if not dss and not warned:
+            self.log.info(
+                'DNSSEC keys for %s are not available yet, its DS records can be retrieved later',
+                zone.decoded_name,
+            )
+            return []
+        for ds in dss:
+            self.log.info(
+                "DS for %s, publish at the parent only once %s's nameservers are the only ones in the zone's delegation: %s",
+                zone.decoded_name,
+                self.id,
+                ds.to_rdata_text(),
+            )
+        return dss
 
     def supports_warn_or_except(self, msg, fallback):
         '''

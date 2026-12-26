@@ -214,7 +214,7 @@ class DnssecProvider(PlannableProvider):
 
     SUPPORTS_DNSSEC = True
 
-    def __init__(self, *args, dnssec_state=None, **kwargs):
+    def __init__(self, *args, dnssec_state=None, dnssec_keys=None, **kwargs):
         super().__init__(*args, **kwargs)
         # zone name -> observed state dict as returned by _dnssec_state,
         # missing means unsigned
@@ -222,12 +222,20 @@ class DnssecProvider(PlannableProvider):
             k: dict(v) for k, v in (dnssec_state or {}).items()
         }
         self.dnssec_state_calls = []
+        # zone name -> list of key dicts as returned by _dnssec_keys, missing
+        # means no keys
+        self.dnssec_keys_data = dict(dnssec_keys or {})
+        # DS values returned by _dnssec_log_ds on the last enable
+        self.dnssec_logged_ds = None
         # (zone name, operation) in the order they were applied
         self.dnssec_applied = []
 
     def _dnssec_state(self, zone):
         self.dnssec_state_calls.append(zone.name)
         return dict(self.dnssec_state.get(zone.name, {'signing': False}))
+
+    def _dnssec_keys(self, zone):
+        return self.dnssec_keys_data.get(zone.name, [])
 
     def _apply(self, plan):
         dnssec = (plan.meta or {}).get('dnssec')
@@ -240,6 +248,7 @@ class DnssecProvider(PlannableProvider):
             if operation == DnssecOperation.ENABLE:
                 state['signing'] = True
                 state.pop('ds_withdrawal_requested', None)
+                self.dnssec_logged_ds = self._dnssec_log_ds(plan.desired)
             elif operation == DnssecOperation.WITHDRAW_DS:
                 state['ds_withdrawal_requested'] = True
             else:
