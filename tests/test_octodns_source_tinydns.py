@@ -392,6 +392,32 @@ class TestTinyDnsFileSource(TestCase):
             ptrs = {r.name: r.value for r in zone.records if r._type == 'PTR'}
             self.assertEqual(expected, ptrs)
 
+    def test_uppercase_names(self):
+        # names are case-insensitive
+        ip6 = f'{"0." * 23}8.b.d.0.1.0.0.2.ip6.arpa'
+        with TemporaryDirectory() as td:
+            with open(join(td.dirname, 'data'), 'w') as fh:
+                fh.write(f'''^1.2.0.192.IN-ADDR.ARPA:ptr.example.com
+^1.{ip6.upper()}.:ptr.example.com
++WWW.Example.COM:192.0.2.2
+@Example.COM:192.0.2.3:MX.Example.COM
+''')
+            source = TinyDnsFileSource('test', td.dirname)
+            got = {}
+            for name in ('2.0.192.in-addr.arpa.', f'{ip6}.', 'example.com.'):
+                zone = Zone(name, [])
+                source.populate(zone)
+                got[name] = {(r.name, r._type) for r in zone.records}
+
+        self.assertEqual(
+            {
+                '2.0.192.in-addr.arpa.': {('1', 'PTR')},
+                f'{ip6}.': {('1', 'PTR')},
+                'example.com.': {('www', 'A'), ('mx', 'A'), ('', 'MX')},
+            },
+            got,
+        )
+
     def test_ignores_subs(self):
         got = Zone('example.com.', ['sub'])
         self.source.populate(got)

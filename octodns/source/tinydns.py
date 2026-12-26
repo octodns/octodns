@@ -112,7 +112,7 @@ class TinyDnsBaseSource(BaseSource):
     def _ptr_records(self, zone, lines, straight=False):
         names = defaultdict(list)
         for line in lines:
-            if straight and line[0].rstrip('.').endswith(
+            if straight and line[0].lower().rstrip('.').endswith(
                 ('in-addr.arpa', 'ip6.arpa')
             ):
                 # it's a straight PTR record, already in in-addr.arpa format,
