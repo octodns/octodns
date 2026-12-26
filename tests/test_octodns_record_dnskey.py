@@ -439,26 +439,6 @@ class TestDnskeyValue(TestCase):
         with self.assertRaises(ValueError):
             zsk.ds('dskey.example.com.', 1)
 
-    def test_ds_algorithm_warning(self):
-        self.assertEqual(
-            {5: 'RSASHA1', 7: 'RSASHA1-NSEC3-SHA1'},
-            DnskeyValue.NO_DS_ALGORITHMS,
-        )
-        self.assertEqual(
-            'key tag 60485 uses RSASHA1 (algorithm 5), which RFC 9905 says '
-            'not to publish DS records for; move the zone to a current '
-            'algorithm such as 13',
-            DnskeyValue.ds_algorithm_warning(60485, 5),
-        )
-        self.assertEqual(
-            'key tag 1234 uses RSASHA1-NSEC3-SHA1 (algorithm 7), which RFC '
-            '9905 says not to publish DS records for; move the zone to a '
-            'current algorithm such as 13',
-            DnskeyValue.ds_algorithm_warning(1234, 7),
-        )
-        for algorithm in (8, 13, 14, 15):
-            self.assertIsNone(DnskeyValue.ds_algorithm_warning(1, algorithm))
-
 
 class TestParseDs(TestCase):
     def test_parse(self):

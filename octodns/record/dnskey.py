@@ -140,10 +140,6 @@ class DnskeyValue(EqualityTupleMixin, dict):
     # since a parent may still publish one
     MATCH_DS_DIGEST_TYPES = {1: sha1, 2: sha256, 4: sha384}
 
-    # signing algorithms RFC 9905 says DS records must not be created for,
-    # to their mnemonic
-    NO_DS_ALGORITHMS = {5: 'RSASHA1', 7: 'RSASHA1-NSEC3-SHA1'}
-
     _int_fields = (('flags', 65535), ('protocol', 255), ('algorithm', 255))
 
     @classmethod
@@ -318,30 +314,6 @@ class DnskeyValue(EqualityTupleMixin, dict):
                     zone_name, self.MATCH_DS_DIGEST_TYPES[digest_type]
                 ),
             }
-        )
-
-    @classmethod
-    def ds_algorithm_warning(cls, key_tag, algorithm):
-        '''
-        Get the warning for publishing a DS record for a key of a signing
-        algorithm RFC 9905 says DS records must not be created for, see
-        :attr:`NO_DS_ALGORITHMS`.
-
-        :param key_tag: The key's tag.
-        :type key_tag: int
-        :param algorithm: The key's DNSSEC algorithm number.
-        :type algorithm: int
-
-        :return: The warning text, None for any other algorithm.
-        :rtype: str or None
-        '''
-        name = cls.NO_DS_ALGORITHMS.get(algorithm)
-        if name is None:
-            return None
-        return (
-            f'key tag {key_tag} uses {name} (algorithm {algorithm}), which '
-            'RFC 9905 says not to publish DS records for; move the zone to a '
-            'current algorithm such as 13'
         )
 
     def matches_ds(self, zone_name, ds):

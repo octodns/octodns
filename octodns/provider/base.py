@@ -1041,11 +1041,6 @@ class BaseProvider(BaseSource):
         records to publish and no such warning, e.g. the provider is still
         generating keys, it logs that instead.
 
-        After the DS records it logs one WARNING per key of a signing
-        algorithm RFC 9905 says DS records must not be created for, see
-        :meth:`octodns.record.dnskey.DnskeyValue.ds_algorithm_warning`. Its
-        DS records are still logged and returned.
-
         Each INFO line says to publish the DS only once the provider's
         nameservers are the only ones in the zone's delegation, since every
         nameserver there has to serve the signed zone.
@@ -1080,7 +1075,6 @@ class BaseProvider(BaseSource):
             )
             return []
         dss = []
-        algorithm_warnings = []
         warned = False
         for key in keys:
             if (
@@ -1106,12 +1100,6 @@ class BaseProvider(BaseSource):
                     ),
                 )
             dss.extend(key_dss)
-            if key_dss:
-                algorithm_warning = DnskeyValue.ds_algorithm_warning(
-                    key['key_tag'], key['algorithm']
-                )
-                if algorithm_warning:
-                    algorithm_warnings.append(algorithm_warning)
         if not dss and not warned:
             self.log.info(
                 'DNSSEC keys for %s are not available yet, its DS records can be retrieved later',
@@ -1124,10 +1112,6 @@ class BaseProvider(BaseSource):
                 zone.decoded_name,
                 self.id,
                 ds.to_rdata_text(),
-            )
-        for algorithm_warning in algorithm_warnings:
-            self.log.warning(
-                'DS for %s, %s', zone.decoded_name, algorithm_warning
             )
         return dss
 
