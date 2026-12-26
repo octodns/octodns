@@ -3,6 +3,7 @@
 #
 #
 
+from ..record.chunked import escape_chunk_quotes
 from .base import REGISTRY, BaseMerger
 
 
@@ -82,7 +83,8 @@ class TxtMerger(BaseMerger):
             values[key] = value
         if not merged:
             return None
-        return self._merged_record(existing, record, sorted(values.values()))
+        values = [escape_chunk_quotes(v) for v in sorted(values.values())]
+        return self._merged_record(existing, record, values)
 
 
 # register the built-in mergers

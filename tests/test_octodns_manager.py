@@ -1013,6 +1013,96 @@ zones:
                 str(ctx.exception),
             )
 
+    def _sync_and_load(self, config, zone_names, **kwargs):
+        with TemporaryDirectory() as tmpdir:
+            environ['YAML_TMP_DIR'] = tmpdir.dirname
+            Manager(get_config_filename(config)).sync(
+                dry_run=False, force=True, **kwargs
+            )
+            ret = {}
+            for zone_name in zone_names:
+                with open(join(tmpdir.dirname, f'{zone_name}yaml')) as fh:
+                    ret[zone_name] = safe_load(fh, enforce_order=False)
+            return ret
+
+    def test_alias_ownership_processor(self):
+        written = self._sync_and_load(
+            'alias-ownership.yaml', ('alias.tests.', 'src.tests.')
+        )
+
+        owner = {
+            'octodns': {'lenient': True},
+            'ttl': 60,
+            'type': 'TXT',
+            'value': '*octodns*',
+        }
+        for data in written.values():
+            self.assertEqual(
+                {
+                    '_acme-challenge',
+                    '_owner.a.www',
+                    '_owner.txt._acme-challenge',
+                    'www',
+                },
+                set(data),
+            )
+            self.assertEqual(owner, data['_owner.a.www'])
+            self.assertEqual(owner, data['_owner.txt._acme-challenge'])
+
+    def test_alias_acme_managing_processor(self):
+        written = self._sync_and_load(
+            'alias-acme.yaml', ('alias.tests.', 'src.tests.')
+        )
+
+        for data in written.values():
+            self.assertEqual(
+                ['*octoDNS*', 'token'], data['_acme-challenge']['values']
+            )
+
+    def test_alias_auto_arpa(self):
+        written = self._sync_and_load(
+            'alias-arpa.yaml', ('0.0.10.in-addr.arpa.',)
+        )
+
+        self.assertEqual(
+            ['www.alias.tests.', 'www.src.tests.'],
+            written['0.0.10.in-addr.arpa.']['4']['values'],
+        )
+
+    def test_alias_snapshot_only_for_aliased_zones(self):
+        populate_and_plan = Manager._populate_and_plan
+        snapshots = {}
+
+        def spy(manager, zone_name, *args, **kwargs):
+            snapshots[zone_name] = kwargs.get('snapshot', False)
+            return populate_and_plan(manager, zone_name, *args, **kwargs)
+
+        zone_names = ('other.tests.', 'src.tests.')
+        with patch.object(Manager, '_populate_and_plan', spy):
+            aliased = self._sync_and_load('alias-ownership.yaml', zone_names)
+            self.assertEqual(
+                {
+                    'alias.tests.': False,
+                    'other.tests.': False,
+                    'src.tests.': True,
+                },
+                snapshots,
+            )
+
+            # the alias isn't part of this run, nothing needs a snapshot
+            snapshots.clear()
+            alone = self._sync_and_load(
+                'alias-ownership.yaml',
+                zone_names,
+                eligible_zones=list(zone_names),
+            )
+            self.assertEqual(
+                {'other.tests.': False, 'src.tests.': False}, snapshots
+            )
+
+        # aliasing a zone doesn't change what's written for it
+        self.assertEqual(alone, aliased)
+
     def test_aliases_eligible(self):
         with TemporaryDirectory() as tmpdir:
             dump = join(tmpdir.dirname, 'dump')
@@ -1044,6 +1134,61 @@ zones:
                 eligible_sources=['other']
             )
             self.assertEqual(0, tc)
+
+    def test_aliases_processors_and_lenient(self):
+        with TemporaryDirectory() as tmpdir:
+            for zone_name in ('source.tests.', 'last.tests.'):
+                with open(join(tmpdir.dirname, f'{zone_name}yaml'), 'w') as fh:
+                    fh.write('''a:
+  type: A
+  value: 1.2.3.4
+txt:
+  type: TXT
+  value: hello world
+''')
+            config_filename = join(tmpdir.dirname, 'config.yaml')
+            dump = join(tmpdir.dirname, 'dump')
+            with open(config_filename, 'w') as fh:
+                fh.write(f'''providers:
+  in:
+    class: octodns.provider.yaml.YamlProvider
+    directory: {tmpdir.dirname}
+  dump:
+    class: octodns.provider.yaml.YamlProvider
+    directory: {dump}
+processors:
+  no-a:
+    class: octodns.processor.filter.TypeRejectlistFilter
+    rejectlist: [A]
+  no-txt:
+    class: octodns.processor.filter.TypeRejectlistFilter
+    rejectlist: [TXT]
+zones:
+  alias.tests.:
+    alias: source.tests.
+  source.tests.:
+    lenient: true
+    processors: [no-txt]
+    sources: [in]
+    targets: [dump]
+  last.tests.:
+    processors: [no-a]
+    sources: [in]
+    targets: [dump]
+''')
+            manager = Manager(config_filename)
+            with patch.object(
+                manager, '_populate_and_plan', wraps=manager._populate_and_plan
+            ) as mock:
+                # one record in each of the three zones
+                self.assertEqual(3, manager.sync(dry_run=False))
+
+            # the alias is planned like its source zone, not like the last one
+            with open(join(dump, 'alias.tests.yaml')) as fh:
+                self.assertEqual(['a'], list(safe_load(fh)))
+            alias_call = mock.call_args_list[-1]
+            self.assertEqual('alias.tests.', alias_call.args[0])
+            self.assertTrue(alias_call.kwargs['lenient'])
 
     def test_compare(self):
         with TemporaryDirectory() as tmpdir:

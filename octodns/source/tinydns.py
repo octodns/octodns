@@ -41,9 +41,12 @@ class TinyDnsBaseSource(BaseSource):
         # see if we can find a ttl on any of the lines, first one wins
         for line in lines:
             try:
-                return int(line[index])
+                ttl = line[index]
             except IndexError:
-                pass
+                continue
+            # it's empty when omitted on a line that has a timestamp or lo
+            if ttl:
+                return int(ttl)
         # and if we don't use the default
         return self.default_ttl
 
