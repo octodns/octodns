@@ -13,6 +13,9 @@ the list of zones managed at runtime from the yaml zone files in it's
 directory, but any provider that supports the
 :py:meth:`octodns.provider.yaml.YamlProvider.list_zones` method can be used.
 
+When using a `YamlProvider`_ the zone file names must be lowercase, otherwise
+the zones will be listed, but fail to load on case-sensitive filesystems.
+
 Any zone name configured in the *zones* section with a leading * is considered
 dynamic and the information in this document applies. It is possible to include
 multiple dynamic zone configurations in advanced setups utilizing

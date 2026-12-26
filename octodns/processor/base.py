@@ -107,6 +107,8 @@ class BaseProcessor(object):
              may be used with ``replace=True``.
            - May call ``Zone.remove_record`` to remove records from ``desired``.
            - Sources may be empty, as will be the case for aliased zones.
+           - For an alias zone this is called once, with a copy of the records
+             the source zone's sources populated, before any processors ran.
            - Implementations should combine ``self.lenient or lenient`` and pass
              the result to any record and zone calls that accept ``lenient`` as
              a parameter, e.g. ``zone.add_record(..., lenient=lenient)``.
