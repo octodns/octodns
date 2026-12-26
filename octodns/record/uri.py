@@ -3,6 +3,8 @@
 #
 
 import re
+from string import printable
+from urllib.parse import quote, urlsplit, urlunsplit
 
 from ..equality import EqualityTupleMixin
 from ..idna import idna_encode
@@ -185,19 +187,28 @@ class UriValue(EqualityTupleMixin, dict):
     def process(cls, values):
         return [cls(v) for v in values]
 
-    def __init__(self, value):
+    @classmethod
+    def _encode_target(cls, target):
         # unlike the target of other types this is a URI, not a name, and most
-        # of it, e.g. the path, is case-sensitive. Only encode the labels that
-        # need it since idna_encode lowercases what it's given
-        target = '.'.join(
-            p if p.isascii() else idna_encode(p)
-            for p in value['target'].split('.')
-        )
+        # of it, e.g. the path, is case-sensitive
+        if target.isascii():
+            return target
+        # only the host is idna encoded, the rest is percent-encoded, see
+        # RFC 3987 §3.1
+        parts = urlsplit(target)
+        userinfo, at, hostport = parts.netloc.rpartition('@')
+        host, colon, port = hostport.partition(':')
+        netloc = f'{userinfo}{at}{idna_encode(host)}{colon}{port}'
+        # everything that's ascii is safe, that leaves the delimiters, existing
+        # escapes, and template placeholders alone
+        return quote(urlunsplit(parts._replace(netloc=netloc)), safe=printable)
+
+    def __init__(self, value):
         super().__init__(
             {
                 'priority': int(value['priority']),
                 'weight': int(value['weight']),
-                'target': target,
+                'target': self._encode_target(value['target']),
             }
         )
 

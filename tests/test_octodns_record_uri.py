@@ -172,16 +172,62 @@ class TestRecordUri(TestCase):
         self.assertEqual(target, record.data['value']['target'])
         self.assertEqual([f'1 2 "{target}"'], record.to_rrset().rdatas)
 
-        # utf-8 labels are still idna encoded, without touching the others
+    def test_target_encoding(self):
+        for target, expected in (
+            # the host is idna encoded, the case of the path is preserved
+            (
+                'https://www.Déjà.unit.tests/Some/Path',
+                'https://www.xn--dj-kia8a.unit.tests/Some/Path',
+            ),
+            # including its first label
+            (
+                'https://Déjà.unit.tests/Path',
+                'https://xn--dj-kia8a.unit.tests/Path',
+            ),
+            # it's lowercased as a whole, the last letter matters here
+            ('https://www.ΟΔΟΣ.gr/Path', 'https://www.xn--pxavbq.gr/Path'),
+            # user and port are kept
+            (
+                'https://User@Déjà.unit.tests:8443/Path',
+                'https://User@xn--dj-kia8a.unit.tests:8443/Path',
+            ),
+            (
+                'https://Usér:Pass@www.unit.tests:8443/Path',
+                'https://Us%C3%A9r:Pass@www.unit.tests:8443/Path',
+            ),
+            # everything else is percent-encoded
+            (
+                'https://www.unit.tests/a.Été.html?Q=é&b#Fé',
+                'https://www.unit.tests/a.%C3%89t%C3%A9.html?Q=%C3%A9&b#F%C3%A9',
+            ),
+            # there's no host here
+            ('mailto:André@unit.tests', 'mailto:Andr%C3%A9@unit.tests'),
+            # existing escapes are left alone, with and without utf-8
+            (
+                'https://www.unit.tests/%C3%89t%c3%a9/É',
+                'https://www.unit.tests/%C3%89t%c3%a9/%C3%89',
+            ),
+            (
+                'https://www.unit.tests/%C3%89t%c3%a9',
+                'https://www.unit.tests/%C3%89t%c3%a9',
+            ),
+        ):
+            value = UriValue({'priority': 1, 'weight': 2, 'target': target})
+            self.assertEqual(expected, value.target)
+            # encoding it again doesn't change it
+            self.assertEqual(expected, UriValue(value).target)
+
+        # template placeholders still work
         value = UriValue(
             {
                 'priority': 1,
                 'weight': 2,
-                'target': 'https://www.Déjà.unit.tests/Some/Path',
+                'target': 'https://Déjà.{zone_name}/É/{needle}',
             }
         )
         self.assertEqual(
-            'https://www.xn--dj-kia8a.unit.tests/Some/Path', value.target
+            'https://xn--dj-kia8a.unit.tests/%C3%89/42',
+            value.template({'zone_name': 'unit.tests', 'needle': 42}).target,
         )
 
     def test_uri_value(self):
