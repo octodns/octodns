@@ -55,6 +55,7 @@ class TtlClampProcessor(BaseProcessor):
             The modified zone
         """
         self.log.debug('process_source_zone: desired=%s', desired.name)
+        lenient = self.lenient or lenient
 
         for record in desired.records:
             original_ttl = record.ttl
@@ -68,6 +69,10 @@ class TtlClampProcessor(BaseProcessor):
                     original_ttl,
                     clamped_ttl,
                 )
-                record.ttl = clamped_ttl
+                # Records must not be modified in place, they may be shared
+                # with other zones, so clamp a copy and replace the original
+                clamped = record.copy()
+                clamped.ttl = clamped_ttl
+                desired.add_record(clamped, replace=True, lenient=lenient)
 
         return desired
