@@ -1136,7 +1136,7 @@ dnssec:
                 'it may be cached',
                 f'# published at parent: {ds}',
                 f'# not published at parent: {other.to_rdata_text()}',
-                '# at parent, no target would publish it: '
+                '# at parent, not listed as fine to publish: '
                 f'{DNSSEC_SHA1.to_rdata_text()}',
             ),
             records,
@@ -1151,7 +1151,7 @@ dnssec:
         zone.update(parent_ds=[DNSSEC_SHA1])
         records = to_records(details, True)
         self.assertIn(
-            '# at parent, no target would publish it: '
+            '# at parent, not listed as fine to publish: '
             f'{DNSSEC_SHA1.to_rdata_text()}\n',
             records,
         )
