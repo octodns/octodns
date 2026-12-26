@@ -579,7 +579,8 @@ zone is the closest enclosing zone in the config, after dynamic zone configs
 are expanded, so ``a.b.example.com.`` gets the name ``a.b`` when
 ``example.com.`` is configured and ``b.example.com.`` isn't. When no enclosing
 zone is configured, the parent zone is the zone's immediate parent, ``.`` for
-a top-level domain, and the group's comment ends ``not in this config``. An
+a top-level domain, and the comment naming the parent zone, the group's first
+line after ``---``, ends ``not in this config``. An
 internationalized name is written in its UTF-8 form, as ``YamlProvider``
 writes record names.
 
@@ -666,8 +667,9 @@ DS to publish:
    # would publish, target second: 55648 13 2 f619e7c118ec7241ec4090fa707c359cd14df10ef187ea97f674c166bd1832f7
    # not included, target third: 4000 13 2 4444444444444444444444444444444444444444444444444444444444444444 don't publish, the target isn't signing
 
-With ``--check-parent`` such a zone's parent DS records that no target would
-publish are listed as ``at parent, no target would publish it``.
+With ``--check-parent``, a zone with no record, whether it has several targets
+or nothing to publish, lists the parent's DS records for its keys that no
+target would publish as ``at parent, no target would publish it``.
 
 With ``--check-parent``, comments add what the parent lookup found: which of
 the record's DS records are ``published at parent`` or ``not published at

@@ -1143,6 +1143,20 @@ dnssec:
         )
         self.assertNotIn('this record', records)
 
+        # one target with nothing to publish has no record either
+        targets.clear()
+        targets['unsigned'] = deepcopy(unsigned)
+        for key in targets['unsigned']['keys']:
+            key['parent_ds'] = [DNSSEC_SHA1] if key['role'] == 'ksk' else []
+        zone.update(parent_ds=[DNSSEC_SHA1])
+        records = to_records(details, True)
+        self.assertIn(
+            '# at parent, no target would publish it: '
+            f'{DNSSEC_SHA1.to_rdata_text()}\n',
+            records,
+        )
+        self.assertNotIn('this record', records)
+
     def test_to_records_unsafe_text(self):
         # provider error text, and a target id, with characters that would
         # end a comment line or that YAML forbids
@@ -1170,8 +1184,17 @@ dnssec:
         self.assertIn('# not included, target ok : 1: 55648 13 2 ', records)
         self.assertIsNone(safe_load(records))
 
-        # with a record the output loads as a zone file, holding only it
+        # the publishable target's id is made safe on its would publish line
         targets['ok\u2029: 1']['keys'][0]['state'] = 'active'
+        records = to_records(details, False)
+        self.assertIn(
+            f'\n# would publish, target ok : 1: {DNSSEC_SHA256.to_rdata_text()}\n',
+            records,
+        )
+        self.assertNotIn('\u2029', records)
+        self.assertIsNone(safe_load(records))
+
+        # with a record the output loads as a zone file, holding only it
         del targets['signer']
         records = to_records(details, False)
         self.assertIn('# From target ok : 1, key tag 55648. ', records)

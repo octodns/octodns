@@ -342,6 +342,9 @@ def _zone_records(zone_name, zone, check_parent):
         lines.extend(_comment(note))
     lines.extend(held)
 
+    # several targets never get a record
+    record = bool(publish) and not several
+
     if check_parent:
         lines.extend(_comment(_parent_lookup(zone)))
         if zone['parent_ds'] is not None:
@@ -350,8 +353,8 @@ def _zone_records(zone_name, zone, check_parent):
                     f'# {_parent_marker(key, ds)}: {ds.to_rdata_text()}'
                 )
             # the parent's DS records for reported keys that aren't in the
-            # record, or with several targets that none would publish, once
-            # each since several targets may share a key
+            # record, or that no target would publish when there's no record,
+            # once each since several targets may share a key
             others = []
             for target in zone['targets'].values():
                 for key in target['keys']:
@@ -359,9 +362,7 @@ def _zone_records(zone_name, zone, check_parent):
                         if ds not in emitted and ds not in others:
                             others.append(ds)
             label = (
-                'no target would publish it'
-                if several
-                else 'not in this record'
+                'not in this record' if record else 'no target would publish it'
             )
             for ds in others:
                 lines.append(f'# at parent, {label}: {ds.to_rdata_text()}')
@@ -381,7 +382,7 @@ def _zone_records(zone_name, zone, check_parent):
                     for ds in ds_list:
                         lines.append(f'#   {ds.to_rdata_text()}')
 
-    if publish and not several:
+    if record:
         values = sorted(emitted)
         record = {'type': 'DS'}
         if len(values) == 1:
