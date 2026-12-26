@@ -938,10 +938,6 @@ class Manager(object):
                 '_preprocess_zones: name=%s, candidates=%s', name, candidates
             )
 
-            # remove any zones that are already configured, either explicitly or
-            # from a previous dyanmic config
-            candidates -= set(zones.keys())
-
             if glob := config.pop('glob', None):
                 self.log.debug(
                     '_preprocess_zones: name=%s, glob=%s', name, glob
@@ -961,6 +957,11 @@ class Manager(object):
                 self.log.debug(
                     '_preprocess_zones: name=%s, old semantics, catch all', name
                 )
+
+            # remove any zones that are already configured, either explicitly or
+            # from a previous dynamic config. `zones` ignores case and utf-8 vs
+            # idna, sources can list names in any of those forms.
+            candidates = set(z for z in candidates if z not in zones)
 
             self.log.debug(
                 '_preprocess_zones: name=%s, matches=%s', name, candidates
