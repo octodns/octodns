@@ -334,6 +334,64 @@ class TestTinyDnsFileSource(TestCase):
         changes = expected.changes(got, SimpleProvider())
         self.assertEqual([], changes)
 
+    def test_arpa_ptr_trailing_dot(self):
+        # straight PTR lines work for both arpa zones, with or without a
+        # trailing dot on the fqdn
+        ip6 = f'{"0." * 23}8.b.d.0.1.0.0.2.ip6.arpa'
+        with TemporaryDirectory() as td:
+            with open(join(td.dirname, 'data'), 'w') as fh:
+                fh.write(f'''^1.2.0.192.in-addr.arpa:v4-1.example.com
+^2.2.0.192.in-addr.arpa.:v4-2.example.com
+^1.{ip6}:v6-1.example.com
+^2.{ip6}.:v6-2.example.com
+''')
+            source = TinyDnsFileSource('test', td.dirname)
+            v4 = Zone('2.0.192.in-addr.arpa.', [])
+            source.populate(v4)
+            v6 = Zone(f'{ip6}.', [])
+            source.populate(v6)
+
+        self.assertEqual(
+            {'1': 'v4-1.example.com.', '2': 'v4-2.example.com.'},
+            {r.name: r.value for r in v4.records},
+        )
+        self.assertEqual(
+            {'1': 'v6-1.example.com.', '2': 'v6-2.example.com.'},
+            {r.name: r.value for r in v6.records},
+        )
+
+    def test_arpa_host_names(self):
+        # = and 6 lines are always fqdn:ip, a host name under arpa doesn't turn
+        # them into straight PTR lines
+        ip6 = f'{"0." * 23}8.b.d.0.1.0.0.2.ip6.arpa'
+        full = f'20010db8{"0" * 23}'
+        with TemporaryDirectory() as td:
+            with open(join(td.dirname, 'data'), 'w') as fh:
+                fh.write(f'''=ns1.2.0.192.in-addr.arpa:192.0.2.1
+=ns2.2.0.192.in-addr.arpa.:192.0.2.2
+=ns3.{ip6}:192.0.2.3
+=ns4.{ip6}.:192.0.2.4
+6ns1.2.0.192.in-addr.arpa:{full}1
+6ns2.2.0.192.in-addr.arpa.:{full}2
+6ns3.{ip6}:{full}3
+6ns4.{ip6}.:{full}4
+''')
+            source = TinyDnsFileSource('test', td.dirname)
+            v4 = Zone('2.0.192.in-addr.arpa.', [])
+            source.populate(v4)
+            v6 = Zone(f'{ip6}.', [])
+            source.populate(v6)
+
+        expected = {
+            '1': 'ns1.2.0.192.in-addr.arpa.',
+            '2': 'ns2.2.0.192.in-addr.arpa.',
+            '3': f'ns3.{ip6}.',
+            '4': f'ns4.{ip6}.',
+        }
+        for zone in (v4, v6):
+            ptrs = {r.name: r.value for r in zone.records if r._type == 'PTR'}
+            self.assertEqual(expected, ptrs)
+
     def test_ignores_subs(self):
         got = Zone('example.com.', ['sub'])
         self.source.populate(got)
