@@ -9,6 +9,7 @@ from ipaddress import ip_address
 from os import listdir
 from os.path import join
 
+from ..idna import idna_lower
 from ..record import Record
 from .base import BaseSource
 
@@ -391,7 +392,7 @@ class TinyDnsBaseSource(BaseSource):
             # Split on :'s including :: and strip leading/trailing ws
             line = [p.strip() for p in line.split(':')]
             # names are case-insensitive, group them that way
-            data[symbol][line[0].lower()].append(line)
+            data[symbol][idna_lower(line[0])].append(line)
 
         return data
 

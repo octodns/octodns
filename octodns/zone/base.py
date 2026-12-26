@@ -7,7 +7,7 @@ from collections import defaultdict
 from logging import getLogger
 
 from ..deprecation import deprecated
-from ..idna import idna_decode, idna_encode
+from ..idna import idna_decode, idna_encode, idna_lower
 from ..record import Create, Delete
 from .exception import ValidationError, ZoneException
 from .validator import ZoneValidatorRegistry
@@ -430,7 +430,7 @@ class Zone(object):
             return self._idna_name_re.sub('', idna_encode(fqdn))
         except UnicodeEncodeError:
             # it has utf8 chars
-            return self._utf8_name_re.sub('', fqdn.lower())
+            return self._utf8_name_re.sub('', idna_lower(fqdn))
 
     def owns(self, _type, fqdn):
         '''
@@ -456,7 +456,7 @@ class Zone(object):
              if missing)
         '''
         # names are case-insensitive, ours is always lowercase
-        fqdn = fqdn.lower()
+        fqdn = idna_lower(fqdn)
         if fqdn[-1] != '.':
             fqdn = f'{fqdn}.'
 
