@@ -119,9 +119,7 @@ class TinyDnsBaseSource(BaseSource):
 
         names = defaultdict(list)
         for line in lines:
-            if line[0].endswith('in-addr.arpa') or line[0].endswith(
-                'ip6.arpa.'
-            ):
+            if line[0].rstrip('.').endswith(('in-addr.arpa', 'ip6.arpa')):
                 # it's a straight PTR record, already in in-addr.arpa format,
                 # 2nd item is the name it points to
                 name = line[0]
