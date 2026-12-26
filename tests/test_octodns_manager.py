@@ -2234,6 +2234,18 @@ zones:
             '"déjà.vu." configured more than once, as "DÉJÀ.vu." and "déjà.vu."',
             str(ctx.exception),
         )
+        # Σ at the end of a label is an uppercase σ
+        with self.assertRaises(ManagerException) as ctx:
+            manager._config_zones({'ΑΣ.': 42, 'ασ.': 43})
+        self.assertEqual(
+            '"ασ." configured more than once, as "ΑΣ." and "ασ."',
+            str(ctx.exception),
+        )
+        # ς is a different name
+        self.assertEqual(
+            {'xn--mxa0b.': 42, 'xn--mxa8a.': 43},
+            dict(manager._config_zones({'ΑΣ.': 42, 'ας.': 43})),
+        )
 
     def test_auto_arpa(self):
         with TemporaryDirectory() as tmpdir:

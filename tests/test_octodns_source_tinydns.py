@@ -439,6 +439,23 @@ CCNAME.example.com:third.example.com
         self.assertEqual(['192.0.2.1', '192.0.2.2'], records['www'].values)
         self.assertEqual(300, records['www'].ttl)
 
+    def test_uppercase_sigma(self):
+        # names match what the same labels are as record names, e.g. in YAML
+        names = ('ΑΣ', 'ΑΣ-1', 'foo.ΑΣ', 'ας')
+        with TemporaryDirectory() as td:
+            with open(join(td.dirname, 'data'), 'w', encoding='utf-8') as fh:
+                for name in names:
+                    fh.write(f'+{name}.example.com:192.0.2.1\n')
+            source = TinyDnsFileSource('test', td.dirname)
+            zone = Zone('example.com.', [])
+            source.populate(zone)
+
+        data = {'type': 'A', 'ttl': 300, 'value': '192.0.2.1'}
+        self.assertEqual(
+            {Record.new(zone, name, data).name for name in names},
+            {r.name for r in zone.records},
+        )
+
     def test_ignores_subs(self):
         got = Zone('example.com.', ['sub'])
         self.source.populate(got)

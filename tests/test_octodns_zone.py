@@ -44,6 +44,26 @@ class TestZone(TestCase):
         self.assertEqual(encoded, zone.name)
         self.assertEqual(utf8, zone.decoded_name)
 
+    def test_sigma(self):
+        # the same label gets the same name no matter what follows it
+        for name, encoded, decoded in (
+            ('ΑΣ.', 'xn--mxa0b.', 'ασ.'),
+            ('ΑΣ.gr.', 'xn--mxa0b.gr.', 'ασ.gr.'),
+            ('ΑΣ-1.gr.', 'xn---1-b9b6e.gr.', 'ασ-1.gr.'),
+            ('ας.gr.', 'xn--mxa8a.gr.', 'ας.gr.'),
+        ):
+            zone = Zone(name, [])
+            self.assertEqual(encoded, zone.name)
+            self.assertEqual(decoded, zone.decoded_name)
+            self.assertEqual('www', zone.hostname_from_fqdn(f'www.{decoded}'))
+            self.assertEqual('www', zone.hostname_from_fqdn(f'www.{encoded}'))
+            self.assertEqual('www', zone.hostname_from_fqdn(f'www.{name}'))
+
+        # sub-zones match too
+        zone = Zone('unit.tests.', {'ασ-1'})
+        self.assertFalse(zone.owns('A', 'ΑΣ-1.unit.tests.'))
+        self.assertTrue(zone.owns('NS', 'ΑΣ-1.unit.tests.'))
+
     def test_hostname_from_fqdn(self):
         zone = Zone('unit.tests.', [])
         for hostname, fqdn in (
