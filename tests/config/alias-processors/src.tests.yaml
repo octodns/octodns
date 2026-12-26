@@ -1,0 +1,7 @@
+---
+_acme-challenge:
+  type: TXT
+  value: token
+www:
+  type: A
+  value: 10.0.0.4

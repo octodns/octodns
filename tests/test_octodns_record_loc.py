@@ -9,7 +9,7 @@ from helpers import SimpleProvider
 from octodns.record import Record
 from octodns.record.exception import ValidationError
 from octodns.record.loc import LocRecord, LocValue
-from octodns.record.rr import RdataParseError
+from octodns.record.rr import RdataParseError, Rrset
 from octodns.zone import Zone
 
 
@@ -113,7 +113,7 @@ class TestRecordLoc(TestCase):
         a.__repr__()
 
     def test_loc_value_rdata_text(self):
-        # only the exact correct number of words is allowed
+        # a single word is never enough
         for i in tuple(range(0, 12)) + (13,):
             s = ''.join(['word'] * i)
             with self.assertRaises(RdataParseError):
@@ -217,6 +217,57 @@ class TestRecordLoc(TestCase):
         self.assertEqual(8.8, a.values[0].precision_horz)
         self.assertEqual(9.9, a.values[0].precision_vert)
         self.assertEqual(s.replace('"', ''), a.values[0].rdata_text)
+
+    def test_loc_value_rdata_text_optional_fields(self):
+        def parse(rdata):
+            rrset = Rrset('loc.unit.tests.', 'LOC', 42, [rdata])
+            record = Record.from_rrset(self.zone, rrset)
+            return record.to_rrset().rdatas[0]
+
+        # size, horizontal and vertical precision default to 1m, 10000m & 10m
+        for optional, expected in (
+            ('', '1.0m 10000.0m 10.0m'),
+            (' 30m', '30.0m 10000.0m 10.0m'),
+            (' 30m 20m', '30.0m 20.0m 10.0m'),
+            (' 30m 20m 5m', '30.0m 20.0m 5.0m'),
+        ):
+            self.assertEqual(
+                f'42 21 54.0 N 71 6 18.0 W -24.0m {expected}',
+                parse(f'42 21 54 N 71 06 18 W -24m{optional}'),
+            )
+
+        # minutes and seconds default to 0
+        for coordinates, expected in (
+            ('42 N 71 W', '42 0 0.0 N 71 0 0.0 W'),
+            ('42 21 N 71 W', '42 21 0.0 N 71 0 0.0 W'),
+            ('42 S 71 6 E', '42 0 0.0 S 71 6 0.0 E'),
+            ('42 N 71 E', '42 0 0.0 N 71 0 0.0 E'),
+            ('42 S 71 W', '42 0 0.0 S 71 0 0.0 W'),
+            ('42 21 54 "N" 71 "W"', '42 21 54.0 N 71 0 0.0 W'),
+            ('42  21 54 N 71 06  18 W', '42 21 54.0 N 71 6 18.0 W'),
+        ):
+            self.assertEqual(
+                f'{expected} -24.0m 1.0m 10000.0m 10.0m',
+                parse(f'{coordinates} -24m'),
+            )
+
+        # a unit without its number isn't skipped
+        with self.assertRaises(ValidationError):
+            parse('42 21 54 N 71 06 18 W m 30m 20m 5m')
+
+        # altitude and the directions are required and there's nothing after
+        # vertical precision
+        for rdata in (
+            '42 21 54 71 06 18 W -24m 30m 20m 5m',
+            '42 E 71 N -24m',
+            '42 21 54 N 71 06 18 -24m 30m',
+            '42',
+            '42 21 54 N 71 06 18 W',
+            '42 N 71 W',
+            '42 21 54 N 71 06 18 W -24m 30m 20m 5m 1m',
+        ):
+            with self.assertRaises(RdataParseError):
+                LocValue.from_rdata_text(rdata)
 
     def test_loc_value(self):
         a = LocValue(

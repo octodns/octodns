@@ -20,7 +20,7 @@ import dns.exception
 from . import __version__
 from .deprecation import deprecated
 from .dnssec import parent_ds as lookup_parent_ds
-from .idna import IdnaDict, idna_decode, idna_encode
+from .idna import IdnaDict, idna_decode, idna_encode, idna_lower
 from .merge import REGISTRY as merger_registry
 from .merge.base import BaseMerger
 from .processor.arpa import AutoArpa
@@ -213,18 +213,20 @@ class Manager(object):
         self.plan_outputs = self._config_plan_outputs(plan_outputs_config)
 
     def _config_zones(self, zones):
-        # record the set of configured zones we have as they are
-        configured_zones = set([z.lower() for z in zones.keys()])
-        # walk the configured zones
-        for name in configured_zones:
-            if 'xn--' not in name:
-                continue
-            # this is an IDNA format zone name
-            decoded = idna_decode(name)
-            # do we also have a config for its utf-8
-            if decoded in configured_zones:
+        # the names as they are configured, by the name IdnaDict will use
+        configured_zones = {}
+        for name in zones.keys():
+            encoded = idna_encode(name)
+            # always decode, it makes sure that any idna in the name is valid
+            decoded = idna_decode(encoded)
+            existing = configured_zones.setdefault(encoded, name)
+            if idna_lower(existing) != idna_lower(name):
                 raise ManagerException(
-                    f'"{decoded}" configured both in utf-8 and idna "{name}"'
+                    f'"{decoded}" configured both in utf-8 and idna "{encoded}"'
+                )
+            elif existing != name:
+                raise ManagerException(
+                    f'"{decoded}" configured more than once, as "{existing}" and "{name}"'
                 )
 
         # convert the zones portion of things into an IdnaDict
@@ -742,6 +744,7 @@ class Manager(object):
         targets,
         desired=None,
         lenient=False,
+        snapshot=False,
     ):
         zone = self.get_zone(zone_name)
         self.log.debug(
@@ -752,7 +755,8 @@ class Manager(object):
 
         if desired:
             # This is an alias zone, rather than populate it we'll copy the
-            # records over from `desired`.
+            # records over from `desired`, the source zone's records as
+            # populated, before its processors ran.
             for _, records in desired._records.items():
                 for record in records:
                     zone.add_record(record.copy(zone=zone), lenient=lenient)
@@ -772,6 +776,16 @@ class Manager(object):
                         source.__class__.__name__,
                     )
                     source.populate(zone)
+
+        populated = None
+        if snapshot:
+            # this zone has aliases, which need its records from before any
+            # processors run. An unhydrated copy reads through to `zone` and
+            # would see the processors' changes, so hydrate it now. The
+            # snapshot shares its records with `zone`, which is safe as
+            # processors must not modify records directly, see BaseProcessor
+            populated = zone.copy()
+            populated.hydrate()
 
         for processor in processors:
             try:
@@ -859,8 +873,9 @@ class Manager(object):
             if plan:
                 plans.append((target, plan))
 
-        # Return the zone as it's the desired state
-        return plans, zone
+        # Return the zone as it's the desired state, or the pre-processor
+        # snapshot when one was requested for use by alias zones
+        return plans, populated or zone
 
     def _get_sources(self, decoded_zone_name, config, eligible_sources):
         try:
@@ -960,10 +975,6 @@ class Manager(object):
                 '_preprocess_zones: name=%s, candidates=%s', name, candidates
             )
 
-            # remove any zones that are already configured, either explicitly or
-            # from a previous dyanmic config
-            candidates -= set(zones.keys())
-
             if glob := config.pop('glob', None):
                 self.log.debug(
                     '_preprocess_zones: name=%s, glob=%s', name, glob
@@ -983,6 +994,11 @@ class Manager(object):
                 self.log.debug(
                     '_preprocess_zones: name=%s, old semantics, catch all', name
                 )
+
+            # remove any zones that are already configured, either explicitly or
+            # from a previous dynamic config. `zones` ignores case and utf-8 vs
+            # idna, sources can list names in any of those forms.
+            candidates = set(z for z in candidates if z not in zones)
 
             self.log.debug(
                 '_preprocess_zones: name=%s, matches=%s', name, candidates
@@ -1020,6 +1036,12 @@ class Manager(object):
         )
         self.log.debug('sync: force_dnssec_disable=%s', force_dnssec_disable)
 
+        if checksum and not self.enable_checksum:
+            # without a computed checksum there's nothing to compare against
+            raise ManagerException(
+                'checksum provided, but manager.enable_checksum is not enabled'
+            )
+
         zones = self.config['zones']
 
         zones = self._preprocess_zones(zones, eligible_sources)
@@ -1032,7 +1054,8 @@ class Manager(object):
             # it's not safe to mess with auto_arpa when we don't have a complete
             # picture of records, so if any filtering is happening while arpa
             # zones are in play we need to abort
-            if any(e.endswith('arpa.') for e in eligible_zones):
+            if eligible_zones:
+                # zones only has the eligible ones here, so one of them is arpa
                 raise ManagerException(
                     'ARPA zones cannot be synced during partial runs when auto_arpa is enabled'
                 )
@@ -1046,11 +1069,19 @@ class Manager(object):
                 )
 
         aliased_zones = {}
-        # the eligible targets of each zone that is planned, or None when the
-        # zone was skipped for having no eligible sources or targets
-        zone_targets = {}
+        # what each zone is planned with, or None when the zone was skipped for
+        # having no eligible sources or targets
+        zone_kwargs = {}
         delayed_arpa = []
         futures = []
+
+        # the zones that are aliased by a zone in this run, unknown zones have a
+        # config of None and are rejected below
+        alias_sources = {
+            idna_encode(c['alias'])
+            for c in zones.values()
+            if c and 'alias' in c
+        }
 
         for zone_name, config in zones.items():
             if config is None:
@@ -1060,7 +1091,7 @@ class Manager(object):
             decoded_zone_name = idna_decode(zone_name)
             self.log.info('sync:   zone=%s', decoded_zone_name)
             if 'alias' in config:
-                source_zone = config['alias']
+                source_zone = idna_encode(config['alias'])
 
                 # Check that the source zone is defined.
                 if source_zone not in self.config['zones']:
@@ -1095,7 +1126,7 @@ class Manager(object):
 
             if not sources:
                 self.log.info('sync:   no eligible sources, skipping')
-                zone_targets[zone_name] = None
+                zone_kwargs[zone_name] = None
                 continue
 
             if eligible_targets:
@@ -1106,7 +1137,7 @@ class Manager(object):
                 # when we don't have any eligible targets, waste of
                 # time/resources
                 self.log.info('sync:   no eligible targets, skipping')
-                zone_targets[zone_name] = None
+                zone_kwargs[zone_name] = None
                 continue
 
             # Only zones that take part in this run are checked, but against
@@ -1133,7 +1164,6 @@ class Manager(object):
                 raise ManagerException(
                     f'Zone {decoded_zone_name}, unknown ' f'target: {target}'
                 )
-            zone_targets[zone_name] = targets
 
             kwargs = {
                 'zone_name': zone_name,
@@ -1141,7 +1171,9 @@ class Manager(object):
                 'sources': sources,
                 'targets': targets,
                 'lenient': lenient,
+                'snapshot': zone_name in alias_sources,
             }
+            zone_kwargs[zone_name] = kwargs
 
             if self.auto_arpa and zone_name.endswith('arpa.'):
                 delayed_arpa.append(kwargs)
@@ -1151,7 +1183,8 @@ class Manager(object):
                 )
 
         # Wait on all results and unpack/flatten the plans and store the
-        # desired states in case we need them below
+        # desired states, pre-processor snapshots for aliased zones, in case we
+        # need them below
         plans = []
         desired = {}
         for future in futures:
@@ -1163,10 +1196,7 @@ class Manager(object):
         # Populate aliases zones.
         futures = []
         for zone_name, zone_source in aliased_zones.items():
-            if (
-                zone_source in zone_targets
-                and zone_targets[zone_source] is None
-            ):
+            if zone_source in zone_kwargs and zone_kwargs[zone_source] is None:
                 # the source zone was skipped, skip its aliases too
                 self.log.info(
                     'sync:   alias zone=%s, source zone skipped, skipping',
@@ -1177,17 +1207,18 @@ class Manager(object):
                 desired_config = desired[zone_source]
             except KeyError:
                 raise ManagerException(
-                    f'Zone {idna_decode(zone_name)} cannot be synced without zone {zone_source} sinced it is aliased'
+                    f'Zone {idna_decode(zone_name)} cannot be synced without zone {idna_decode(zone_source)} sinced it is aliased'
                 )
+            source_kwargs = zone_kwargs[zone_source]
             futures.append(
                 self._executor.submit(
                     self._populate_and_plan,
                     zone_name,
-                    processors,
+                    source_kwargs['processors'],
                     [],
-                    zone_targets[zone_source],
+                    source_kwargs['targets'],
                     desired=desired_config,
-                    lenient=lenient,
+                    lenient=source_kwargs['lenient'],
                 )
             )
 

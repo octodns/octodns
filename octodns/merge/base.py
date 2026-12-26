@@ -113,6 +113,10 @@ class BaseMerger:
         Build a new record of ``existing``'s class carrying the merged
         ``values`` (a list of value objects).
 
+        TXT and SPF values need to go through
+        :func:`octodns.record.chunked.escape_chunk_quotes` first, otherwise
+        building the record removes quotes that are part of them.
+
         The merged record keeps ``existing``'s ``octodns`` metadata (so any
         per-zone opt-in flags survive), any other top-level data ``existing``
         carries (e.g. ``dynamic``/``geo``, for a merger that combines those

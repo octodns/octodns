@@ -40,9 +40,8 @@ class OwnershipProcessor(BaseProcessor):
     def process_source_zone(self, desired, sources, lenient=False):
         for record in desired.records:
             if self._is_ownership(record):
-                # don't apply ownership to existing ownership recorcs, most
-                # likely to see this in an alias zone that will be proccessed
-                # once as the original and a 2nd time as the alias
+                # don't apply ownership to existing ownership records, which
+                # can be present in the source data
                 continue
             # Then create and add an ownership TXT for each of them
             record_name = record.name.replace('*', '_wildcard')
