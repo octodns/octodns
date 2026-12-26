@@ -670,7 +670,7 @@ DS to publish:
 
 With ``--check-parent``, a zone with no record, whether it has several targets
 or nothing to publish, lists the parent's DS records for its keys that aren't
-fine to publish as ``at parent, not listed as fine to publish``.
+on any target's list of DS records to publish as ``at parent, not listed as fine to publish``.
 
 With ``--check-parent``, comments add what the parent lookup found: which of
 the record's DS records are ``published at parent`` or ``not published at

@@ -353,7 +353,7 @@ def _zone_records(zone_name, zone, check_parent):
                     f'# {_parent_marker(key, ds)}: {ds.to_rdata_text()}'
                 )
             # the parent's DS records for reported keys that aren't in the
-            # record, or that aren't fine to publish when there's no record,
+            # record, or that no target lists to publish when there's no record,
             # once each since several targets may share a key
             others = []
             for target in zone['targets'].values():
