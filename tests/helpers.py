@@ -2,7 +2,9 @@
 #
 #
 
+import socket
 from contextlib import contextmanager
+from functools import wraps
 from logging import getLogger
 from shutil import rmtree
 from tempfile import mkdtemp
@@ -25,6 +27,42 @@ from octodns.record.validator import RecordValidator, ValueValidator
 from octodns.secret.base import BaseSecrets
 from octodns.zone import Zone
 from octodns.zone.validator import ValidationReason, ZoneValidator
+
+# The tests run under pytest-socket's --disable-socket, which swaps a guard in
+# for socket.socket during each test. This is captured at import, before any
+# test runs, so it's the real class.
+_real_socket = socket.socket
+_real_socketpair = socket.socketpair
+
+
+def _socketpair(*args, **kwargs):
+    # socket.socketpair looks socket.socket up when it's called, the real
+    # class is only in place for the duration of that call
+    with patch('socket.socket', _real_socket):
+        return _real_socketpair(*args, **kwargs)
+
+
+def socketpair_only(func):
+    '''
+    Test decorator that allows ``socket.socketpair()`` and nothing else.
+
+    asyncio's event loop creates a socket pair to wake itself up, so anything
+    that runs one fails under ``--disable-socket``. The two ends of a pair are
+    connected to each other and can't reach the network. Everything else stays
+    blocked for the decorated test: creating a socket of any family,
+    ``socket.getaddrinfo``, and ``socket.gethostbyname``.
+
+    Use this rather than pytest-socket's markers and fixtures for enabling
+    sockets or allowing hosts, which open up far more. ``script/lint`` rejects
+    those.
+    '''
+
+    @wraps(func)
+    def wrapper(*args, **kwargs):
+        with patch('socket.socketpair', _socketpair):
+            return func(*args, **kwargs)
+
+    return wrapper
 
 
 def ds_no_answer(zone_name, soa_owner=None, nxdomain=False):
