@@ -1503,6 +1503,52 @@ class TestRecordSvcb(TestCase):
                 record = self._svcb_record(params, lenient=True)
                 self.assertEqual(expected, record.values[0].svcparams)
 
+    def test_svcparams_list_comparison_normalized(self):
+        def value(svcparams):
+            return SvcbValue(
+                {'svcpriority': 1, 'targetname': '.', 'svcparams': svcparams}
+            )
+
+        # mandatory is sorted by key number on the wire
+        a = value({'mandatory': ['ipv4hint', 'alpn', 'key667']})
+        b = value({'mandatory': ['key667', 'key1', 'ipv4hint']})
+        self.assertEqual(a, b)
+        self.assertEqual(hash(a), hash(b))
+        self.assertNotEqual(a, value({'mandatory': ['ipv4hint', 'alpn']}))
+        # rendered as written
+        self.assertEqual(
+            '1 . mandatory=ipv4hint,alpn,key667', a.to_rdata_text()
+        )
+
+        # ipv6 addresses have more than one spelling
+        a = value({'ipv6hint': ['2001:0DB8:0:0::1', '::1']})
+        b = value({'ipv6hint': ['2001:db8::1', '0:0:0:0:0:0:0:1']})
+        self.assertEqual(a, b)
+        self.assertEqual(hash(a), hash(b))
+        # their order is significant
+        self.assertNotEqual(a, value({'ipv6hint': ['::1', '2001:db8::1']}))
+        self.assertNotEqual(a, value({'ipv6hint': ['2001:db8::2', '::1']}))
+        self.assertEqual('1 . ipv6hint=2001:0DB8:0:0::1,::1', a.to_rdata_text())
+
+        # other lists are compared as written
+        self.assertNotEqual(
+            value({'alpn': ['h2', 'h3']}), value({'alpn': ['h3', 'h2']})
+        )
+
+        # things lenient let through are compared as written
+        for svcparams in (
+            {'ipv6hint': ['nope', '::1']},
+            {'ipv6hint': [1]},
+            {'mandatory': [1, 'alpn']},
+            {'mandatory': ['alpn', None]},
+        ):
+            with self.subTest(svcparams=svcparams):
+                self.assertEqual(value(svcparams), value(svcparams))
+        self.assertNotEqual(
+            value({'ipv6hint': ['nope', '::1']}),
+            value({'ipv6hint': ['::1', 'nope']}),
+        )
+
     def test_svcparams_both_spellings_not_converted(self):
         # the generic one isn't a valid port, so it stays as written, but it's
         # still key 3 twice on the wire

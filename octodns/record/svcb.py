@@ -579,6 +579,30 @@ def _dohpath_from_wire(octets):
     return octets.decode('utf-8', 'surrogateescape')
 
 
+def _comparable_list(svcparamkey, items):
+    '''Normalize a list value for comparison.
+
+    Nameservers store these in a canonical form, so spellings that are the same
+    on the wire shouldn't show up as changes.
+
+    :param str svcparamkey: canonical SvcParamKey the list belongs to
+    :param list items: the list value
+    :returns: ``mandatory`` sorted by key number and ``ipv6hint`` addresses in
+              their compressed form, anything else, or anything that can't be
+              normalized, unchanged
+    :rtype: list
+    '''
+    try:
+        if svcparamkey == 'mandatory':
+            return sorted(items, key=lambda item: (svcparamkeysort(item), item))
+        if svcparamkey == 'ipv6hint':
+            return [str(IPv6Address(item)) for item in items]
+    # values that validation would reject, lenient lets them through
+    except (AddressValueError, AttributeError, TypeError):
+        pass
+    return items
+
+
 def svcparamkeysort(svcparamkey):
     if svcparamkey.startswith('key') and svcparamkey[3:].isdecimal():
         return int(svcparamkey[3:])
@@ -922,7 +946,9 @@ class _SvcbValueBase(EqualityTupleMixin, dict):
             # an empty value and no value are the same thing on the wire, and
             # nameservers render both as the bare key
             if isinstance(svcparamvalue, list):
-                svcparamvalue = _join_list(svcparamvalue)
+                svcparamvalue = _join_list(
+                    _comparable_list(svcparamkey, svcparamvalue)
+                )
             if svcparamvalue is not None and svcparamvalue != '':
                 params.append(f'{svcparamkey}={svcparamvalue}')
             else:
