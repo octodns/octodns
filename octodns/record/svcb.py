@@ -197,13 +197,14 @@ def validate_svckey_number(paramkey, validator_id=None):
     return []
 
 
-def _charstring_encode(value):
+def _charstring_encode(value, quote=False):
     '''Encode a decoded SvcParam value as a presentation char-string.
 
     Values that are unambiguous without quotes are returned bare, anything else
     is quoted and escaped per RFC 9460 Appendix A.
 
     :param value: decoded value, converted with ``str`` when it isn't one
+    :param bool quote: quote the value even when it doesn't need it
     :returns: the char-string
     :rtype: str
     '''
@@ -215,7 +216,8 @@ def _charstring_encode(value):
     # that really has them can't be left bare
     single_quoted = len(value) >= 2 and value[0] == value[-1] == "'"
     if (
-        octets
+        not quote
+        and octets
         and not single_quoted
         and all(0x21 <= o <= 0x7E and o not in b'";()\\' for o in octets)
     ):
@@ -314,6 +316,27 @@ def _join_list(items):
     return ','.join(
         str(item).replace('\\', '\\\\').replace(',', '\\,') for item in items
     )
+
+
+def svcparam_value_to_rdata_text(svcparamvalue, quote=False):
+    '''Render one SvcParam value as RDATA presentation text.
+
+    This is the value rendering `SvcbValue.svcparams_to_rdata_text` uses, for
+    providers that build the SvcParams text themselves because their APIs want
+    it in a specific form.
+
+    :param svcparamvalue: octoDNS internal-format value, a list for list
+                          params. Must not be ``None``, a param with no value
+                          is rendered as its key alone.
+    :param bool quote: double-quote the value even when it doesn't need it.
+                       By default only values that need quoting get it.
+    :returns: the value quoted and escaped per RFC 9460 Appendix A, with list
+              items escaped and joined per Appendix A.1
+    :rtype: str
+    '''
+    if isinstance(svcparamvalue, list):
+        svcparamvalue = _join_list(svcparamvalue)
+    return _charstring_encode(svcparamvalue, quote=quote)
 
 
 def _svcparamvalue_list_from_rdata_text(svcparamvalue):
@@ -649,9 +672,9 @@ class _SvcbValueBase(EqualityTupleMixin, dict):
             if svcparamvalue is None:
                 params.append(svcparamkey)
                 continue
-            if isinstance(svcparamvalue, list):
-                svcparamvalue = _join_list(svcparamvalue)
-            params.append(f'{svcparamkey}={_charstring_encode(svcparamvalue)}')
+            params.append(
+                f'{svcparamkey}={svcparam_value_to_rdata_text(svcparamvalue)}'
+            )
         return ' '.join(params)
 
     def template(self, params):

@@ -172,6 +172,10 @@ such as ``alpn`` as a YAML list, and don't escape commas in its items.
 For a provider whose API takes the priority, target, and SvcParams as separate
 fields, ``value.svcparams_to_rdata_text()`` renders only the SvcParams, with
 the same quoting and escaping.
+A provider whose API wants the SvcParams text in a specific form, for example
+with every value quoted, can build it from ``value.svcparams`` using
+``svcparam_value_to_rdata_text()`` from ``octodns.record.svcb``, which renders
+one value and takes a ``quote`` argument.
 
 Record conversion
 .................
