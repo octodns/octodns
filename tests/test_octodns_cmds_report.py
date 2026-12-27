@@ -5,6 +5,7 @@
 from asyncio import Semaphore, run
 from csv import reader
 from io import StringIO
+from json import loads
 from os.path import join
 from tempfile import TemporaryDirectory
 from unittest import TestCase
@@ -49,6 +50,9 @@ www:
           - h3
       svcpriority: 1
       targetname: .
+xn--dj-kia8a:
+  type: A
+  value: 1.2.3.4
 '''
 
 ANSWERS = {
@@ -59,6 +63,7 @@ ANSWERS = {
     ): '"v=DMARC1; p=none; rua=mailto:a@unit.tests,mailto:b@unit.tests"',
     ('www.unit.tests.', 'A'): '1.2.3.4',
     ('www.unit.tests.', 'HTTPS'): '1 . alpn="h2,h3"',
+    ('xn--dj-kia8a.unit.tests.', 'A'): '1.2.3.4',
 }
 
 
@@ -89,9 +94,7 @@ class TestAsyncResolve(TestCase):
 
 
 class TestReport(TestCase):
-    # asyncio's event loop needs a socket pair, no queries are sent
-    @pytest.mark.enable_socket
-    def test_csv_values_with_commas(self):
+    def _report(self, *args):
         with TemporaryDirectory() as directory:
             config_file = join(directory, 'config.yaml')
             with open(config_file, 'w') as fh:
@@ -107,6 +110,7 @@ class TestReport(TestCase):
                 'unit.tests.',
                 '--source',
                 'config',
+                *args,
                 '192.0.2.1',
             ]
             buf = StringIO()
@@ -117,7 +121,12 @@ class TestReport(TestCase):
             ):
                 report_main()
 
-        lines = buf.getvalue().strip().splitlines()
+        return buf.getvalue()
+
+    # asyncio's event loop needs a socket pair, no queries are sent
+    @pytest.mark.enable_socket
+    def test_csv_values_with_commas(self):
+        lines = self._report().strip().splitlines()
         self.assertEqual(
             [
                 'Name,Type,TTL,192.0.2.1,Consistent',
@@ -125,6 +134,7 @@ class TestReport(TestCase):
                 '_dmarc.unit.tests.,TXT,3600,"""v=DMARC1; p=none; rua=mailto:a@unit.tests,mailto:b@unit.tests""",True',
                 'www.unit.tests.,A,3600,1.2.3.4,True',
                 'www.unit.tests.,HTTPS,3600,"1 . alpn=""h2,h3""",True',
+                'déjà.unit.tests.,A,3600,1.2.3.4,True',
             ],
             lines,
         )
@@ -135,3 +145,13 @@ class TestReport(TestCase):
             self.assertEqual(
                 [ANSWERS[(row[0], row[1])], 'True'], row[3:], row[0]
             )
+
+    @pytest.mark.enable_socket
+    def test_json_idn(self):
+        report = loads(self._report('--output-format', 'json'))
+        # the answers and consistent are under the same, decoded, name
+        self.assertEqual(
+            {'A': {'192.0.2.1': ['1.2.3.4'], 'consistent': True}},
+            report['déjà.unit.tests.'],
+        )
+        self.assertNotIn('xn--dj-kia8a.unit.tests.', report)

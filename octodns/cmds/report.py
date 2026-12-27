@@ -209,7 +209,7 @@ def main():
                 jsonout[record.decoded_fqdn][record._type][resolver] = answer
                 values_check[' '.join(answer).lower()] = True
 
-            jsonout[record.fqdn][record._type]['consistent'] = bool(
+            jsonout[record.decoded_fqdn][record._type]['consistent'] = bool(
                 len(values_check) == 1
             )
 
