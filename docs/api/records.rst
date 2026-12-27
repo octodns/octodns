@@ -13,6 +13,7 @@ Records
    octodns.record.chunked
    octodns.record.cname
    octodns.record.dname
+   octodns.record.dnskey
    octodns.record.ds
    octodns.record.dynamic
    octodns.record.exception
