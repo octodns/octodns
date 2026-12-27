@@ -108,6 +108,8 @@ known_first_party="octodns"
 line_length=80
 
 [tool.pytest.ini_options]
+# tests must not use sockets or the network, see AGENTS.md
+addopts = "--disable-socket"
 filterwarnings = [
     'error',
     'ignore:.*DEPRECATED.*2.0',
