@@ -24,6 +24,7 @@ from octodns.record.svcb import (
     _charstring_decode,
     _svcparamvalue_list_from_rdata_text,
     parse_rdata_text_svcparamvalue_list,
+    svcparam_value_to_rdata_text,
     validate_svcparam_alpn,
     validate_svcparam_ech,
     validate_svcparam_mandatory,
@@ -576,6 +577,32 @@ class TestRecordSvcb(TestCase):
         )
         self.assertEqual(expected, v.svcparams_to_rdata_text())
         self.assertEqual(f'1 foo.example.com. {expected}', v.to_rdata_text())
+
+    def test_svcparam_value_to_rdata_text(self):
+        for value, expected, quoted in (
+            ('hello', 'hello', '"hello"'),
+            ('hello world', '"hello world"', '"hello world"'),
+            ('/q{;dns}', '"/q{;dns}"', '"/q{;dns}"'),
+            ('a"b\\c', r'"a\"b\\c"', r'"a\"b\\c"'),
+            ('', '""', '""'),
+            (443, '443', '"443"'),
+            (['h2', 'h3'], 'h2,h3', '"h2,h3"'),
+            (['f,oo', 'h2'], r'"f\\,oo,h2"', r'"f\\,oo,h2"'),
+        ):
+            with self.subTest(value=value):
+                self.assertEqual(expected, svcparam_value_to_rdata_text(value))
+                self.assertEqual(
+                    quoted, svcparam_value_to_rdata_text(value, quote=True)
+                )
+                # either form parses back to the same thing
+                for text in (expected, quoted):
+                    data = SvcbValue.from_rdata_text(f'1 . key667={text}')
+                    got = data['svcparams']['key667']
+                    if isinstance(value, list):
+                        got = _svcparamvalue_list_from_rdata_text(got)
+                    else:
+                        value = str(value)
+                    self.assertEqual(value, got)
 
     def test_svcparams_list_non_string_items(self):
         def value(svcparams):
