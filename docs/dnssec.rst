@@ -313,7 +313,22 @@ Enabling DNSSEC on a zone
    signed zone. If a target left out of ``dnssec.targets`` is in either NS
    set, take it out and wait at least the old NS TTL before you go on.
 
-#. Publish the DS record at the parent, usually through your registrar.
+#. Publish the DS record at the parent, usually through your registrar. If
+   octoDNS manages the parent zone, ``--output-format records`` writes the DS
+   records as an octoDNS record for the parent zone's YAML file, see
+   `Records output`_::
+
+     octodns-dnssec --config-file=./config/production.yaml --output-format records example.com.
+
+   The same cautions apply as for any DS. Only publish it once the signing
+   target's nameservers are the only ones in the zone's delegation, see the
+   step above. A DS belongs at a delegation point, so the parent zone also
+   needs the zone's NS records. If the parent zone already has them, add the
+   DS record to the same entry, see `Adding the record to the parent`_. If it
+   doesn't have them yet, add them along with the DS, in the same entry.
+   Don't publish the DS in the same sync that
+   stops signing the zone, octoDNS refuses that sync, see
+   `Safety checks before stopping signing`_.
 
 #. Verify it. The DS line shows ``; published at parent`` once the lookup
    finds it::
@@ -336,14 +351,15 @@ it doesn't load any zone's records.
 
 .. code-block:: text
 
-   octodns-dnssec --config-file CONFIG_FILE [--output-format {text,json}]
-                  [--check-parent] [zone ...]
+   octodns-dnssec --config-file CONFIG_FILE
+                  [--output-format {text,json,records}] [--check-parent]
+                  [zone ...]
 
 ``--config-file``
   The main config file. Required.
 
 ``--output-format``
-  ``text`` (default) or ``json``.
+  ``text`` (default), ``json``, or ``records``, see `Records output`_.
 
 ``--check-parent``
   Look up each zone's DS records at its parent with a live DNS query and
@@ -485,7 +501,10 @@ DS records. Each key's ``parent_ds`` lists the parent's DS records that match
 the key, and each zone has ``parent_ds``, ``parent_ds_error``,
 ``parent_ds_method``, ``parent_ds_unmatched``, and ``parent_ds_unverified``.
 ``parent_ds_method`` is the `manager.dnssec.ds_lookup`_ setting the lookup
-used. These are ``null`` without ``--check-parent``. Here's the DS-only key from above:
+used. These are ``null`` without ``--check-parent``. Each zone also has
+``parent_zone``, the zone its DS records are published in, see
+`Records output`_, and ``parent_zone_configured``, ``true`` when that zone is
+in the config. Here's the DS-only key from above:
 
 .. code-block:: json
 
@@ -508,6 +527,218 @@ used. These are ``null`` without ``--check-parent``. Here's the DS-only key from
    }
 
 See :meth:`octodns.manager.Manager.dnssec_details` for the full structure.
+
+Records output
+..............
+
+``--output-format records`` writes each zone's DS records as an octoDNS DS
+record for the parent zone's YAML file. Zones are grouped by parent zone, and
+each group is a YAML document that starts with ``---`` and comments naming the
+parent zone and saying how to add the records, see
+`Adding the record to the parent`_. Here's the output for two zones with
+different parents:
+
+.. code-block:: yaml
+
+   ---
+   # Records for the parent zone example.com.
+   # The --- and this group are a complete file only for a parent with no other
+   # records. Where the parent has an entry for a name, normally its NS records,
+   # make it a list holding both records, not a second entry with the same name.
+
+   # DS records for dnssec.example.com.
+   # From target signer, key tag 55648. Publish only once signer's nameservers are
+   # the only ones in the zone's delegation.
+   dnssec:
+     type: DS
+     value:
+       algorithm: 13
+       digest: f619e7c118ec7241ec4090fa707c359cd14df10ef187ea97f674c166bd1832f7
+       digest_type: 2
+       key_tag: 55648
+
+   ---
+   # Records for the parent zone example.net., not in this config
+   # The --- and this group are a complete file only for a parent with no other
+   # records. Where the parent has an entry for a name, normally its NS records,
+   # make it a list holding both records, not a second entry with the same name.
+
+   # DS records for orphan.example.net.
+   # From target signer, key tag 55648. Publish only once signer's nameservers are
+   # the only ones in the zone's delegation.
+   orphan:
+     type: DS
+     value:
+       algorithm: 13
+       digest: 730f222c844b6764f272cae4826beb44b07fc22edfec0f7ce901065412eb3e85
+       digest_type: 2
+       key_tag: 55648
+
+The record's name is the zone's name relative to its parent zone. The parent
+zone is the closest enclosing zone in the config, after dynamic zone configs
+are expanded, so ``a.b.example.com.`` gets the name ``a.b`` when
+``example.com.`` is configured and ``b.example.com.`` isn't. When no enclosing
+zone is configured, the parent zone is the zone's immediate parent, ``.`` for
+a top-level domain, and the comment naming the parent zone, the group's first
+line after ``---``, ends ``not in this config``. An
+internationalized name is written in its UTF-8 form, as ``YamlProvider``
+writes record names.
+
+Groups are in parent zone name order, and within a group the records are in
+octoDNS's default natural order. A group always starts with ``---``, even when
+the output has only one. A group is a complete zone file only for a parent
+zone with no other records. For a parent whose ``YamlProvider`` sets
+``order_mode: simple``, reorder the records to match. The root zone's group,
+``.``, for top-level domains, is for information only: octoDNS doesn't manage
+the root zone, so the group can't be loaded as an octoDNS zone. Its DS
+records go to the TLD's registry.
+
+The record has a ``value`` for one DS and ``values`` for several, in the
+order a zone file has them. It has no ``ttl``, so the parent zone's default
+TTL applies. Add a ``ttl`` if the parent zone needs a different one.
+
+The record only holds DS records that are fine to publish, those with no
+reason not to in the text output. Every other DS is listed in a comment with
+its reason, using the same wording as the text output:
+
+.. code-block:: yaml
+
+   # DS records for a.b.example.com.
+   # From target signer, key tags 3000, 55648. Publish only once signer's
+   # nameservers are the only ones in the zone's delegation.
+   # not included: 2000 13 2 3333333333333333333333333333333333333333333333333333333333333333 don't publish, the key is retired
+   # not included: 3000 13 1 1111111111111111111111111111111111111111 don't publish, SHA-1 must not be used for a DS
+   a.b:
+     type: DS
+     values:
+     - algorithm: 13
+       digest: '2222222222222222222222222222222222222222222222222222222222222222'
+       digest_type: 2
+       key_tag: 3000
+     - algorithm: 13
+       digest: 96ecb40269d0afcba7ac7f9e3887a182d8b92c1adca0eb5232bad9c7b257e0ec
+       digest_type: 2
+       key_tag: 55648
+
+A zone with nothing to publish gets comments only, in its parent's group,
+saying why: no signing targets, a target whose details couldn't be read, with
+the error, a target with no keys yet, a target whose keys have no DS record,
+or the reason for each DS:
+
+.. code-block:: yaml
+
+   # DS records for nosigner.example.com.
+   # Nothing to publish.
+   # No signing targets.
+
+   # DS records for pending.example.com.
+   # Nothing to publish.
+   # not included: 55648 13 2 6f3a1b9f543d62f724f068084f4fe6cc8f4398a3bc39201ca63c11b693883667 don't publish, the target isn't signing
+
+Only keys with the SEP flag, usually the KSK or CSK, get a DS record. A target
+that reports keys but none with a DS, for example only zone-signing keys, gets
+a note naming it, also when another target has DS records:
+
+.. code-block:: yaml
+
+   # DS records for dnssec.example.com.
+   # Nothing to publish.
+   # Target signer: reported 1 key(s), none with a DS record (only keys with the
+   # SEP flag, key-signing keys, get one).
+
+A zone with several signing targets never gets a record, even when the
+targets report the same DS records: matching DS records don't show that the
+targets serve the same signed zone, for example targets that share a KSK but
+have their own ZSKs. octoDNS doesn't support signing a zone at several
+providers, and by default a sync of such a zone with ``enabled: true`` fails,
+see `manager.dnssec.strict`_. The
+zone gets comments only: a ``No record`` comment saying so, each target's DS
+records that would be fine to publish, naming the target, then the other notes
+and the DS records that aren't included, each naming its target. It gets the
+``No record`` comment, not ``Nothing to publish``, even when no target has a
+DS to publish:
+
+.. code-block:: yaml
+
+   # DS records for dnssec.example.com.
+   # No record: the zone has several signing targets. octoDNS doesn't support
+   # signing a zone at several providers, name the one signing provider in the
+   # zone's dnssec.targets.
+   # would publish, target signer: 55648 13 2 f619e7c118ec7241ec4090fa707c359cd14df10ef187ea97f674c166bd1832f7
+   # would publish, target second: 55648 13 2 f619e7c118ec7241ec4090fa707c359cd14df10ef187ea97f674c166bd1832f7
+   # not included, target third: 4000 13 2 4444444444444444444444444444444444444444444444444444444444444444 don't publish, the target isn't signing
+
+With ``--check-parent``, a zone with no record, whether it has several targets
+or nothing to publish, lists the parent's DS records for its keys that aren't
+on any target's list of DS records to publish as ``at parent, not listed as fine to publish``.
+
+With ``--check-parent``, comments add what the parent lookup found: which of
+the record's DS records are ``published at parent`` or ``not published at
+parent``, the parent's DS records for a reported key that aren't in the record,
+and the parent's DS records that match none of the keys or can't be checked
+against them. The record is the same either way:
+
+.. code-block:: yaml
+
+   # DS records for dnssec.example.com.
+   # From target signer, key tag 55648. Publish only once signer's nameservers are
+   # the only ones in the zone's delegation.
+   # Parent DS lookup found 4 DS record(s), one resolver's view, it may be cached
+   # published at parent: 55648 13 2 f619e7c118ec7241ec4090fa707c359cd14df10ef187ea97f674c166bd1832f7
+   # at parent, not in this record: 55648 13 1 b4a76b6e9f14a3e13d16d495511c240227017063
+   # Parent DS records matching none of these keys:
+   #   12345 13 2 cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd
+   # Parent DS records that can't be checked against these keys:
+   #   55648 13 3 efefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefef
+   dnssec:
+     type: DS
+     value:
+       algorithm: 13
+       digest: f619e7c118ec7241ec4090fa707c359cd14df10ef187ea97f674c166bd1832f7
+       digest_type: 2
+       key_tag: 55648
+
+If the lookup failed, a ``Parent DS lookup failed`` comment gives the error.
+
+Text that comes from a provider, such as an error message, is made safe for a
+comment: line breaks and other whitespace become spaces and other characters
+that aren't printable are written as backslash escapes, such as ``\x1b``.
+
+Adding the record to the parent
+,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,
+
+The parent zone's YAML file normally already has an entry for the zone's
+name, holding its NS records. Don't paste the record below it as a second
+entry with the same name: YAML keeps only the last of two entries with the
+same name, so the NS records would be dropped and the next sync would delete
+the delegation. Pasting a group's ``---`` into a file that already has records
+makes the file fail to load. Instead, make the existing entry a list that
+holds both records:
+
+.. code-block:: yaml
+
+   dnssec:
+     - type: DS
+       value:
+         algorithm: 13
+         digest: f619e7c118ec7241ec4090fa707c359cd14df10ef187ea97f674c166bd1832f7
+         digest_type: 2
+         key_tag: 55648
+     - type: NS
+       values:
+         - ns1.example.net.
+         - ns2.example.net.
+
+If the entry already holds a DS record, edit that one record in place rather
+than adding a second entry or a second DS record. The output lists only the
+DS records that are fine to publish now, so a DS at the parent that's missing
+from it isn't a recommendation to remove it: during a key rollover the parent
+can still need the DS of a key that the output holds back, such as a
+pre-published key or the old key. Add the output's values to the record's
+existing ``value`` or ``values``, and only remove an old value as the
+provider's key rollover timing says, once the old key is no longer in use.
+Only paste a whole group, with its ``---``, as the file of a parent zone that
+has no other records.
 
 Exit status
 ...........

@@ -3,15 +3,23 @@
 Octo-DNS DNSSEC Reporter
 '''
 
+from io import StringIO
 from json import dumps
 from logging import WARNING
 from sys import exit, stdout
+from textwrap import wrap
+
+from natsort import natsort_keygen
 
 from octodns.cmds.args import ArgumentParser
 from octodns.idna import idna_decode
 from octodns.manager import Manager
 from octodns.provider.base import BaseProvider, DnssecKeyState
 from octodns.record.dnskey import DnskeyValue
+from octodns.yaml import safe_dump
+
+# the order octodns.yaml loads and dumps a zone file's records in
+_natural = natsort_keygen()
 
 
 def _yes_no(value):
@@ -69,6 +77,42 @@ def publish_blocker(state, key, ds):
     return None
 
 
+def _comment_safe(text):
+    '''
+    Text made safe for a YAML comment line. Whitespace that isn't a space,
+    including line breaks such as CR, LF, NEL (U+0085), and the line and
+    paragraph separators (U+2028, U+2029), becomes a space, so it can't end
+    the comment. Any other character that isn't printable, e.g. a control
+    character such as ESC or DEL, which YAML may forbid, becomes its Python
+    backslash escape, e.g. ``\\x1b``.
+    '''
+    ret = []
+    for c in text:
+        if c.isspace():
+            ret.append(' ')
+        elif c.isprintable():
+            ret.append(c)
+        else:
+            ret.append(c.encode('unicode_escape').decode('ascii'))
+    return ''.join(ret)
+
+
+def _comment(text):
+    return [
+        f'# {line}'
+        for line in wrap(_comment_safe(text), 78, break_long_words=False)
+    ]
+
+
+def _parent_lookup(zone):
+    if zone['parent_ds_error']:
+        return f'Parent DS lookup failed: {zone["parent_ds_error"]}'
+    found = f'Parent DS lookup found {len(zone["parent_ds"])} DS record(s), '
+    if zone['parent_ds_method'] == 'authoritative':
+        return found + 'from the parent\'s authoritative servers'
+    return found + 'one resolver\'s view, it may be cached'
+
+
 def to_json(details):
     '''
     Convert :meth:`octodns.manager.Manager.dnssec_details` output to plain
@@ -123,22 +167,8 @@ def to_text(details, check_parent):
         enabled = 'not set' if enabled is None else str(enabled).lower()
         lines.append(f'  dnssec.enabled: {enabled}')
 
-        parent_ds = zone['parent_ds']
         if check_parent:
-            if zone['parent_ds_error']:
-                lines.append(
-                    f'  Parent DS lookup failed: {zone["parent_ds_error"]}'
-                )
-            elif zone['parent_ds_method'] == 'authoritative':
-                lines.append(
-                    f'  Parent DS lookup found {len(parent_ds)} DS record(s), '
-                    'from the parent\'s authoritative servers'
-                )
-            else:
-                lines.append(
-                    f'  Parent DS lookup found {len(parent_ds)} DS record(s), '
-                    'one resolver\'s view, it may be cached'
-                )
+            lines.append(f'  {_parent_lookup(zone)}')
 
         if not zone['targets']:
             lines.append('  No signing targets')
@@ -220,6 +250,210 @@ def to_text(details, check_parent):
     return '\n'.join(lines) + '\n'
 
 
+def _zone_records(zone_name, zone, check_parent):
+    '''
+    One zone's fragment for :func:`to_records`, its record's name, the
+    decoded name relative to its parent zone, and its lines.
+    '''
+    parent = zone['parent_zone']
+    if parent == '.':
+        name = zone_name[:-1]
+    else:
+        name = zone_name[: -len(parent) - 1]
+    name = idna_decode(name)
+
+    decoded = idna_decode(zone_name)
+    header = f'DS records for {zone_name}'
+    if decoded != zone_name:
+        header += f' ({decoded})'
+    lines = _comment(header)
+
+    # the DS records to publish, by target, and every other one's reason
+    publish = []
+    emitted = []
+    tags = []
+    notes = []
+    held = []
+    # several targets never get a record, octoDNS doesn't support signing a
+    # zone at several providers, each target's DS records are listed instead
+    several = len(zone['targets']) > 1
+    would = []
+    if not zone['targets']:
+        notes.append('No signing targets.')
+    for target_id, target in zone['targets'].items():
+        # with several targets each DS names its own
+        where = f', target {_comment_safe(target_id)}' if several else ''
+        if target['error'] is not None:
+            notes.append(
+                f'Target {target_id}: unable to get its DNSSEC details: '
+                f'{target["error"]}'
+            )
+            continue
+        if not target['keys']:
+            notes.append(f'Target {target_id}: no keys reported yet.')
+        elif not any(key['ds'] for key in target['keys']):
+            notes.append(
+                f'Target {target_id}: reported {len(target["keys"])} key(s), '
+                'none with a DS record (only keys with the SEP flag, '
+                'key-signing keys, get one).'
+            )
+        for key in target['keys']:
+            for ds in key['ds']:
+                blocker = publish_blocker(target['state'], key, ds)
+                # a DS record isn't split over lines
+                if blocker:
+                    held.append(
+                        f'# not included{where}: {ds.to_rdata_text()} '
+                        f'{blocker}'
+                    )
+                    continue
+                would.append(f'# would publish{where}: {ds.to_rdata_text()}')
+                if key['key_tag'] not in tags:
+                    tags.append(key['key_tag'])
+                # several targets may share a key, its DS is checked against
+                # the parent once
+                if ds not in emitted:
+                    emitted.append(ds)
+                    publish.append((key, ds))
+
+    if several:
+        lines.extend(
+            _comment(
+                'No record: the zone has several signing targets. octoDNS '
+                'doesn\'t support signing a zone at several providers, name '
+                'the one signing provider in the zone\'s dnssec.targets.'
+            )
+        )
+        lines.extend(would)
+    elif publish:
+        (target_id,) = zone['targets']
+        label = 'key tag' if len(tags) == 1 else 'key tags'
+        lines.extend(
+            _comment(
+                f'From target {target_id}, {label} '
+                f'{", ".join(str(t) for t in tags)}. Publish only once '
+                f'{target_id}\'s nameservers are the only ones in the zone\'s '
+                'delegation.'
+            )
+        )
+    else:
+        notes.insert(0, 'Nothing to publish.')
+    for note in notes:
+        lines.extend(_comment(note))
+    lines.extend(held)
+
+    # several targets never get a record
+    record = bool(publish) and not several
+
+    if check_parent:
+        lines.extend(_comment(_parent_lookup(zone)))
+        if zone['parent_ds'] is not None:
+            for key, ds in publish:
+                lines.append(
+                    f'# {_parent_marker(key, ds)}: {ds.to_rdata_text()}'
+                )
+            # the parent's DS records for reported keys that aren't in the
+            # record, or that no target lists to publish when there's no record,
+            # once each since several targets may share a key
+            others = []
+            for target in zone['targets'].values():
+                for key in target['keys']:
+                    for ds in key['parent_ds']:
+                        if ds not in emitted and ds not in others:
+                            others.append(ds)
+            label = (
+                'not in this record'
+                if record
+                else 'not listed as fine to publish'
+            )
+            for ds in others:
+                lines.append(f'# at parent, {label}: {ds.to_rdata_text()}')
+            for ds_list, title in (
+                (
+                    zone['parent_ds_unmatched'],
+                    'Parent DS records matching none of these keys:',
+                ),
+                (
+                    zone['parent_ds_unverified'],
+                    'Parent DS records that can\'t be checked against these '
+                    'keys:',
+                ),
+            ):
+                if ds_list:
+                    lines.extend(_comment(title))
+                    for ds in ds_list:
+                        lines.append(f'#   {ds.to_rdata_text()}')
+
+    if record:
+        values = sorted(emitted)
+        record = {'type': 'DS'}
+        if len(values) == 1:
+            record['value'] = dict(values[0])
+        else:
+            record['values'] = [dict(ds) for ds in values]
+        buf = StringIO()
+        safe_dump({name: record}, buf, allow_unicode=True, explicit_start=False)
+        lines.append(buf.getvalue().rstrip('\n'))
+
+    return name, lines
+
+
+def to_records(details, check_parent):
+    '''
+    Render :meth:`octodns.manager.Manager.dnssec_details` output as octoDNS
+    DS records for each zone's parent zone, for its YAML file.
+
+    Zones are grouped by parent zone, in parent name order. Each group is a
+    YAML document, it starts with ``---`` and comments naming the parent
+    zone, saying so when the parent isn't in the config, and saying how to
+    add the records to a parent that already has an entry for the name. Its
+    records are in octoDNS's default natural order, so a group loads on its
+    own as the zone file of a parent with no other records, unless the
+    parent's YamlProvider uses another ``order_mode``. The root zone's group,
+    for top-level domains, is informational, octoDNS doesn't manage the root.
+
+    Each zone gets comments saying where its DS records come from, followed
+    by a record holding the DS records that are fine to publish, see
+    :func:`publish_blocker`. Every other DS is listed in a comment with its
+    reason, a zone with none to publish gets only comments. A zone with
+    several signing targets never gets a record, octoDNS doesn't support
+    signing a zone at several providers, it gets comments only, listing each
+    target's DS records.
+    With ``check_parent`` the parent lookup's findings are added as comments,
+    the record is the same either way. Zones are separated by a blank line.
+    Text from providers is made safe for a comment, see
+    :func:`_comment_safe`.
+    '''
+    groups = {}
+    for zone_name, zone in details.items():
+        parent = (zone['parent_zone'], zone['parent_zone_configured'])
+        groups.setdefault(parent, []).append(
+            _zone_records(zone_name, zone, check_parent)
+        )
+
+    documents = []
+    for (parent, configured), fragments in sorted(groups.items()):
+        header = f'Records for the parent zone {idna_decode(parent)}'
+        if not configured:
+            header += ', not in this config'
+        fragments.sort(key=lambda f: _natural(f[0]))
+        lines = [
+            '---',
+            *_comment(header),
+            *_comment(
+                'The --- and this group are a complete file only for a parent '
+                'with no other records. Where the parent has an entry for a '
+                'name, normally its NS records, make it a list holding both '
+                'records, not a second entry with the same name.'
+            ),
+        ]
+        for _, fragment in fragments:
+            lines.append('')
+            lines.extend(fragment)
+        documents.append('\n'.join(lines) + '\n')
+    return '\n'.join(documents)
+
+
 def main():
     parser = ArgumentParser(description=__doc__.split('\n')[1])
 
@@ -230,9 +464,10 @@ def main():
     )
     parser.add_argument(
         '--output-format',
-        choices=['text', 'json'],
+        choices=['text', 'json', 'records'],
         default='text',
-        help='Output format',
+        help='Output format, records emits each zone\'s publishable DS '
+        'records as an octoDNS record for its parent zone\'s YAML file',
     )
     parser.add_argument(
         '--check-parent',
@@ -262,6 +497,8 @@ def main():
     if args.output_format == 'json':
         stdout.write(dumps(to_json(details), indent=2))
         stdout.write('\n')
+    elif args.output_format == 'records':
+        stdout.write(to_records(details, args.check_parent))
     else:
         stdout.write(to_text(details, args.check_parent))
 
