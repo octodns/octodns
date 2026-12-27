@@ -25,6 +25,13 @@ def _unique(values):
     return [dict(s) for s in set(frozenset(v.items()) for v in values)]
 
 
+class _Line(list):
+    # the fields of a line and its position in file order
+    def __init__(self, fields, position):
+        super().__init__(fields)
+        self.position = position
+
+
 class TinyDnsBaseSource(BaseSource):
     SUPPORTS_GEO = False
     SUPPORTS_DYNAMIC = False
@@ -39,7 +46,9 @@ class TinyDnsBaseSource(BaseSource):
         return set(Record.registered_types().keys())
 
     def _ttl_for(self, lines, index):
-        # see if we can find a ttl on any of the lines, first one wins
+        # see if we can find a non-default ttl on any of the lines, first one
+        # wins. It's returned with its line's position so that it can be compared
+        # to those from other groups of lines
         for line in lines:
             try:
                 ttl = line[index]
@@ -47,9 +56,11 @@ class TinyDnsBaseSource(BaseSource):
                 continue
             # it's empty when omitted on a line that has a timestamp or lo
             if ttl:
-                return int(ttl)
-        # and if we don't use the default
-        return self.default_ttl
+                ttl = int(ttl)
+                if ttl != self.default_ttl:
+                    return line.position, ttl
+        # and if we don't the default will be used
+        return None
 
     def _records_for_at(self, zone, name, lines, arpa=False):
         # @fqdn:ip:x:dist:ttl:timestamp:lo
@@ -84,7 +95,7 @@ class TinyDnsBaseSource(BaseSource):
             # if we have an IP then we need to create an A for the MX
             ip = line[1]
             if ip and zone.owns('A', mx):
-                yield 'A', mx, ttl, [ip]
+                yield 'A', mx, self._ttl_for([line], 4), [ip]
 
             values.append({'preference': dist, 'exchange': mx})
 
@@ -132,12 +143,13 @@ class TinyDnsBaseSource(BaseSource):
 
             if value[-1] != '.':
                 value = f'{value}.'
-            names[name].append(value)
+            names[name].append((value, line))
 
-        ttl = self._ttl_for(lines, 2)
-
-        for name, values in names.items():
+        for name, entries in names.items():
+            # only the lines for this name count towards its ttl
+            ttl = self._ttl_for([line for _, line in entries], 2)
             if zone.owns('PTR', name):
+                values = [value for value, _ in entries]
                 yield 'PTR', name, ttl, values
 
     def _records_for_caret(self, zone, name, lines, arpa=False):
@@ -186,7 +198,7 @@ class TinyDnsBaseSource(BaseSource):
             # if we have an IP then we need to create an A for the MX
             ip = line[1]
             if ip and zone.owns('A', ns):
-                yield 'A', ns, ttl, [ip]
+                yield 'A', ns, self._ttl_for([line], 3), [ip]
 
             values.append(ns)
 
@@ -206,12 +218,15 @@ class TinyDnsBaseSource(BaseSource):
             # if name doesn't live under our zone there's nothing for us to do
             return
 
-        # collect our ip(s)
-        ips = [l[1] for l in lines if l[1] != '0.0.0.0']
+        # ignore lines that don't have a value ip, including their ttls
+        lines = [l for l in lines if l[1] != '0.0.0.0']
 
-        if not ips:
+        if not lines:
             # we didn't find any value ips so nothing to do
             return []
+
+        # collect our ip(s)
+        ips = [l[1] for l in lines]
 
         ttl = self._ttl_for(lines, 2)
 
@@ -291,7 +306,7 @@ class TinyDnsBaseSource(BaseSource):
             # has to be present, but can be empty
             ip = line[1]
             if ip and zone.owns('A', target):
-                yield 'A', target, ttl, [ip]
+                yield 'A', target, self._ttl_for([line], 6), [ip]
 
             # required
             port = int(line[3])
@@ -384,13 +399,13 @@ class TinyDnsBaseSource(BaseSource):
 
     def _process_lines(self, zone, lines):
         data = defaultdict(lambda: defaultdict(list))
-        for line in lines:
+        for position, line in enumerate(lines):
             symbol = line[0]
 
             # Skip type, remove trailing comments, and omit newline
             line = line[1:].split('#', 1)[0]
             # Split on :'s including :: and strip leading/trailing ws
-            line = [p.strip() for p in line.split(':')]
+            line = _Line([p.strip() for p in line.split(':')], position)
             # names are case-insensitive, group them that way
             data[symbol][idna_lower(line[0])].append(line)
 
@@ -398,7 +413,7 @@ class TinyDnsBaseSource(BaseSource):
 
     def _process_symbols(self, zone, symbols, arpa):
         types = defaultdict(lambda: defaultdict(list))
-        ttls = defaultdict(dict)
+        firsts = defaultdict(dict)
         for symbol, names in symbols.items():
             records_for = self.SYMBOL_MAP.get(symbol, None)
             if not records_for:
@@ -415,10 +430,17 @@ class TinyDnsBaseSource(BaseSource):
                     # remove the zone name
                     name = zone.hostname_from_fqdn(name)
                     types[_type][name].extend(values)
-                    # first non-default wins, if we never see anything we'll
-                    # just use the default below
-                    if ttl != self.default_ttl:
-                        ttls[_type][name] = ttl
+                    # first non-default in file order wins, not the first one
+                    # we see here since lines are grouped. If we never see
+                    # anything we'll just use the default below
+                    if ttl is not None:
+                        first = firsts[_type].get(name, ttl)
+                        firsts[_type][name] = min(first, ttl)
+
+        # the positions have done their job, all that's needed now is the ttls
+        ttls = defaultdict(dict)
+        for _type, names in firsts.items():
+            ttls[_type] = {name: ttl for name, (_, ttl) in names.items()}
 
         return types, ttls
 
