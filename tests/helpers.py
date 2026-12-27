@@ -8,7 +8,7 @@ from shutil import rmtree
 from tempfile import mkdtemp
 
 from octodns.processor.base import BaseProcessor
-from octodns.provider.base import BaseProvider
+from octodns.provider.base import BaseProvider, DnssecOperation
 from octodns.provider.yaml import YamlProvider
 from octodns.record import Record
 from octodns.record.validator import RecordValidator, ValueValidator
@@ -160,6 +160,44 @@ class PlannableProvider(BaseProvider):
 
     def __repr__(self):
         return self.__class__.__name__
+
+
+class DnssecProvider(PlannableProvider):
+    log = getLogger('DnssecProvider')
+
+    SUPPORTS_DNSSEC = True
+
+    def __init__(self, *args, dnssec_state=None, **kwargs):
+        super().__init__(*args, **kwargs)
+        # zone name -> observed state dict as returned by _dnssec_state,
+        # missing means unsigned
+        self.dnssec_state = {
+            k: dict(v) for k, v in (dnssec_state or {}).items()
+        }
+        self.dnssec_state_calls = []
+        # (zone name, operation) in the order they were applied
+        self.dnssec_applied = []
+
+    def _dnssec_state(self, zone):
+        self.dnssec_state_calls.append(zone.name)
+        return dict(self.dnssec_state.get(zone.name, {'signing': False}))
+
+    def _apply(self, plan):
+        dnssec = (plan.meta or {}).get('dnssec')
+        if not dnssec:
+            return
+        name = plan.desired.name
+        state = self.dnssec_state.setdefault(name, {'signing': False})
+        for operation in dnssec['operations']:
+            self.dnssec_applied.append((name, operation))
+            if operation == DnssecOperation.ENABLE:
+                state['signing'] = True
+                state.pop('ds_withdrawal_requested', None)
+            elif operation == DnssecOperation.WITHDRAW_DS:
+                state['ds_withdrawal_requested'] = True
+            else:
+                state['signing'] = False
+                state.pop('ds_withdrawal_requested', None)
 
 
 class TestYamlProvider(YamlProvider):
