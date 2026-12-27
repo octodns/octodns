@@ -2,6 +2,7 @@
 #
 #
 
+from asyncio import Semaphore, run
 from csv import reader
 from io import StringIO
 from os.path import join
@@ -12,7 +13,10 @@ from unittest.mock import patch
 import pytest
 from dns.rdata import from_text
 
+from octodns.cmds.report import async_resolve
 from octodns.cmds.report import main as report_main
+from octodns.record import Record
+from octodns.zone import Zone
 
 CONFIG = '''---
 providers:
@@ -60,6 +64,28 @@ ANSWERS = {
 
 async def _resolve(self, qname, rdtype):
     return [from_text('IN', rdtype, ANSWERS[(qname, rdtype)])]
+
+
+class TestAsyncResolve(TestCase):
+    # asyncio's event loop needs a socket pair, no queries are sent
+    @pytest.mark.enable_socket
+    def test_unsupported_types(self):
+        zone = Zone('unit.tests.', [])
+        urlfwd = {
+            'code': 302,
+            'masking': 2,
+            'path': '/',
+            'query': 0,
+            'target': 'http://www.unit.tests/',
+        }
+        for _type, value in (('ALIAS', 'www.unit.tests.'), ('URLFWD', urlfwd)):
+            record = Record.new(
+                zone, '', {'type': _type, 'ttl': 60, 'value': value}
+            )
+            self.assertEqual(
+                [record, '192.0.2.1', ['*unsupported type*']],
+                run(async_resolve(record, '192.0.2.1', 1, Semaphore(1))),
+            )
 
 
 class TestReport(TestCase):
