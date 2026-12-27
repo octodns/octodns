@@ -1125,7 +1125,9 @@ class BaseProvider(BaseSource):
 
         # Decide once, from the zone as configured, which records this target
         # doesn't manage. That way it holds no matter what the hooks,
-        # processors, or _extra_changes do to or with those records.
+        # processors, or _extra_changes do to or with those records. Records
+        # match by name and type, so a record of another type that a processor
+        # puts in an unmanaged one's place isn't covered.
         unmanaged = {r for r in desired.records if not r.managed_by(self.id)}
 
         desired = self._process_desired_zone(desired)

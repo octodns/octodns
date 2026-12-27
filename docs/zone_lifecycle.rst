@@ -59,7 +59,7 @@ Planning Phase
   * Skips these checks for records the target doesn't manage, those that are
     ``ignored``, ``excluded``, or not ``included`` for it. They stay in the
     desired zone, so checks that compare records see the whole zone, unless the
-    target doesn't support their type
+    target doesn't support their type or, for a root NS, root NS records
   * Providers may overide this method to add additional checks or
     modifications, they must always call super to allow the above processing.
     Overrides should use :py:meth:`~octodns.record.base.Record.managed_by` to
@@ -109,7 +109,11 @@ Planning Phase
   record that the target doesn't manage is dropped
 
   * This is decided from the record's flags before desired zone processing, so
-    later steps can't cause a change to an unmanaged record
+    later steps can't cause a change to a record with the same name and type
+    as an unmanaged one
+  * A record of another type that a processor puts in its place is planned like
+    any other record, so such a processor should carry the flags over or skip
+    records the target doesn't manage
   * Processors that modify the plan run after this step
 
 * **Meta changes**: The target provider's
