@@ -2,7 +2,7 @@
 #
 #
 
-from os import makedirs, remove
+from os import listdir, makedirs, remove
 from os.path import dirname, isdir, isfile, join
 from shutil import rmtree
 from unittest import TestCase
@@ -297,6 +297,20 @@ www:
             provider2.populate(zone)
             # Still just 1 record from provider1
             self.assertEqual(1, len(zone.records))
+
+    def test_slash_in_zone_name(self):
+        # RFC 2317
+        zone = Zone('0/25.2.0.192.in-addr.arpa.', [])
+        data = {'type': 'PTR', 'ttl': 60, 'value': 'www.unit.tests.'}
+        zone.add_record(Record.new(zone, '1', data))
+
+        with TemporaryDirectory() as td:
+            provider = YamlProvider('test', td.dirname)
+            provider.apply(provider.plan(zone))
+            self.assertTrue(
+                isfile(join(td.dirname, '0/25.2.0.192.in-addr.arpa.yaml'))
+            )
+            self.assertIsNone(provider.plan(zone))
 
     def test_unsorted(self):
         source = YamlProvider(
@@ -918,6 +932,43 @@ class TestSplitYamlProvider(TestCase):
         # without it we see everything
         with self.assertRaises(ProviderException):
             source.populate(zone)
+
+    def test_slash_in_names(self):
+        # RFC 2317
+        parent = Zone('2.0.192.in-addr.arpa.', [])
+        child = Zone('0/25.2.0.192.in-addr.arpa.', [])
+        for zone, name, _type, value in (
+            (parent, '', 'NS', 'ns1.unit.tests.'),
+            (parent, '0/25', 'NS', 'ns3.unit.tests.'),
+            (child, '', 'NS', 'ns3.unit.tests.'),
+            (child, '1', 'PTR', 'www.unit.tests.'),
+        ):
+            data = {'type': _type, 'ttl': 60, 'value': value}
+            zone.add_record(Record.new(zone, name, data))
+
+        with TemporaryDirectory() as td:
+            provider = YamlProvider('test', td.dirname, split_extension='.tst')
+            for zone in (parent, child):
+                provider.apply(provider.plan(zone))
+
+                # everything can be read back
+                reloaded = Zone(zone.name, [])
+                provider.populate(reloaded)
+                self.assertEqual(
+                    {(r.name, r._type): r.data for r in zone.records},
+                    {(r.name, r._type): r.data for r in reloaded.records},
+                )
+
+            self.assertEqual(
+                ['$2.0.192.in-addr.arpa.yaml', '0%2F25.yaml'],
+                sorted(listdir(join(td.dirname, '2.0.192.in-addr.arpa.tst'))),
+            )
+            self.assertEqual(
+                ['$0%2F25.2.0.192.in-addr.arpa.yaml', '1.yaml'],
+                sorted(
+                    listdir(join(td.dirname, '0/25.2.0.192.in-addr.arpa.tst'))
+                ),
+            )
 
     def test_unsorted(self):
         source = SplitYamlProvider(
