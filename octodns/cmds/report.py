@@ -13,6 +13,7 @@ from logging import getLogger
 from sys import exit
 
 from dns.asyncresolver import Resolver as AsyncResolver
+from dns.rdatatype import UnknownRdatatype
 from dns.resolver import (
     NXDOMAIN,
     YXDOMAIN,
@@ -43,6 +44,9 @@ async def async_resolve(record, resolver, timeout, limit):
             answer = ['*should not exist*']
         except LifetimeTimeout:
             answer = ['*timeout*']
+        except UnknownRdatatype:
+            # types that only exist at providers, e.g. ALIAS, can't be queried
+            answer = ['*unsupported type*']
 
     return [record, resolver, answer]
 
@@ -205,7 +209,7 @@ def main():
                 jsonout[record.decoded_fqdn][record._type][resolver] = answer
                 values_check[' '.join(answer).lower()] = True
 
-            jsonout[record.fqdn][record._type]['consistent'] = bool(
+            jsonout[record.decoded_fqdn][record._type]['consistent'] = bool(
                 len(values_check) == 1
             )
 

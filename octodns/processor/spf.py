@@ -102,6 +102,7 @@ class SpfDnsLookupProcessor(BaseProcessor):
             return lookups
 
         terms = spf[len('v=spf1 ') :].split(' ')
+        has_all = any(term.lstrip('+-~?') == 'all' for term in terms)
 
         for term in terms:
             # Qualifiers don't change what a mechanism costs, https://datatracker.ietf.org/doc/html/rfc7208#section-4.6.1
@@ -113,7 +114,11 @@ class SpfDnsLookupProcessor(BaseProcessor):
                     f"{record.fqdn} uses the deprecated ptr mechanism"
                 )
 
-            # These mechanisms cost one DNS lookup each
+            # A redirect is ignored when there's an all mechanism, https://datatracker.ietf.org/doc/html/rfc7208#section-5.1
+            if has_all and term.startswith('redirect='):
+                continue
+
+            # These terms cost one DNS lookup each
             if term != 'all' and term.startswith(
                 ('a', 'mx', 'exists:', 'redirect', 'include:')
             ):
@@ -123,9 +128,9 @@ class SpfDnsLookupProcessor(BaseProcessor):
                         f"{record.fqdn} exceeds the 10 DNS lookup limit in the SPF record"
                     )
 
-            # The include mechanism can result in further lookups after resolving the DNS record
-            if term.startswith('include:'):
-                domain = term[len('include:') :]
+            # An include or redirect can result in further lookups after resolving the DNS record
+            if term.startswith(('include:', 'redirect=')):
+                domain = term.removeprefix('include:').removeprefix('redirect=')
                 # Macros are expanded for each message, so there's nothing to
                 # resolve, https://datatracker.ietf.org/doc/html/rfc7208#section-7
                 if '%' in domain:

@@ -496,7 +496,7 @@ class TestSpfDnsLookupProcessor(TestCase):
             'a',
             'mx',
             'exists:example.com',
-            'redirect=example.com',
+            'redirect=%{d}.example.com',
             'include:%{ir}.example.com',
         ):
             # 10 lookups is fine
@@ -523,6 +523,55 @@ class TestSpfDnsLookupProcessor(TestCase):
         txt_value_mock.to_text.return_value = f'"v=spf1 {nine} a"'
         with self.assertRaises(SpfDnsLookupException):
             processor.process_source_zone(zone, None)
+
+    @patch('dns.resolver.resolve')
+    def test_processor_redirect(self, resolver_mock):
+        processor = SpfDnsLookupProcessor('test')
+
+        def build_zone(value):
+            zone = Zone('unit.tests.', [])
+            zone.add_record(
+                Record.new(
+                    zone, '', {'type': 'TXT', 'ttl': 86400, 'value': value}
+                )
+            )
+            return zone
+
+        txt_value_mock = MagicMock()
+        resolver_mock.return_value = [txt_value_mock]
+        nine = ' '.join(['a'] * 9)
+
+        # The redirect and the lookups of its target add up to 10
+        zone = build_zone('v=spf1 redirect=example.com')
+        txt_value_mock.to_text.return_value = f'"v=spf1 {nine} -all"'
+        self.assertEqual(zone, processor.process_source_zone(zone, None))
+        resolver_mock.assert_called_once_with('example.com', 'TXT')
+
+        # 11 is too many
+        txt_value_mock.to_text.return_value = f'"v=spf1 {nine} mx -all"'
+        with self.assertRaises(SpfDnsLookupException):
+            processor.process_source_zone(zone, None)
+
+        # A redirect to itself hits the limit
+        txt_value_mock.to_text.return_value = '"v=spf1 redirect=example.com"'
+        with self.assertRaises(SpfDnsLookupException):
+            processor.process_source_zone(zone, None)
+
+        # A redirect that's over the limit isn't resolved
+        resolver_mock.reset_mock()
+        zone = build_zone(f'v=spf1 {nine} a redirect=example.com')
+        with self.assertRaises(SpfDnsLookupException):
+            processor.process_source_zone(zone, None)
+        resolver_mock.assert_not_called()
+
+        # A redirect is ignored when there's an all, wherever it is
+        for value in (
+            f'v=spf1 {nine} a redirect=example.com ~all',
+            f'v=spf1 {nine} a all redirect=example.com',
+        ):
+            zone = build_zone(value)
+            self.assertEqual(zone, processor.process_source_zone(zone, None))
+        resolver_mock.assert_not_called()
 
     def test_all_is_not_a_lookup(self):
         processor = SpfDnsLookupProcessor('test')
