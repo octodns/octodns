@@ -146,7 +146,10 @@ class NaptrValueRfcValidator(ValueValidator):
                         ValidationReason(f'missing {k}', validator_id=self.id)
                     )
 
-            if not value.get('replacement'):
+            # value may be a str, e.g. rdata text, which has no .get
+            if 'replacement' not in value or (
+                isinstance(value, dict) and not value['replacement']
+            ):
                 reasons.append(
                     ValidationReason(
                         'missing replacement', validator_id=self.id
