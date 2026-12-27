@@ -1509,6 +1509,80 @@ class TestRecordSvcb(TestCase):
                 record = self._svcb_record(params, lenient=True)
                 self.assertEqual(expected, record.values[0].svcparams)
 
+    def test_svcparams_generic_numbers_round_trip(self):
+        # numbers and lists under a generic key are converted from the octets
+        # they'd be rendered as, so what's stored is what reading it back gives
+        zone = Zone('unit.tests.', [])
+        for svcparams, expected in (
+            ({'key3': 12}, {'port': '12594'}),
+            ({'key4': 1234}, {'ipv4hint': ['49.50.51.52']}),
+            ({'key4': [1234]}, {'ipv4hint': ['49.50.51.52']}),
+            # not valid for the key, as written
+            ({'key3': 443}, {'key3': 443}),
+            ({'key4': [1, 2]}, {'key4': [1, 2]}),
+            ({'key667': 12}, {'key667': 12}),
+        ):
+            with self.subTest(svcparams=svcparams):
+                record = Record.new(
+                    zone,
+                    'foo',
+                    {
+                        'type': 'SVCB',
+                        'ttl': 300,
+                        'value': {
+                            'svcpriority': 1,
+                            'targetname': 'foo.unit.tests.',
+                            'svcparams': svcparams,
+                        },
+                    },
+                )
+                self.assertEqual(expected, record.values[0].svcparams)
+                again = Record.from_rrset(zone, record.to_rrset())
+                self.assertFalse(record.changes(again, SimpleProvider()))
+                self.assertFalse(again.changes(record, SimpleProvider()))
+
+    def test_svcparams_list_comparison_lenient(self):
+        def value(svcparams):
+            return SvcbValue(
+                {'svcpriority': 1, 'targetname': '.', 'svcparams': svcparams}
+            )
+
+        # a number isn't an address, even though the address class takes one
+        numeric = value({'ipv6hint': [1]})
+        self.assertEqual('1 . ipv6hint=1', numeric.to_rdata_text())
+        self.assertNotEqual(numeric, value({'ipv6hint': ['::1']}))
+        self.assertEqual(numeric, value({'ipv6hint': ['1']}))
+
+        # a key number with more digits than int() takes
+        huge = f'key{"7" * 5000}'
+        a = value({'mandatory': [huge, 'alpn']})
+        b = value({'mandatory': [huge, 'port']})
+        self.assertNotEqual(a, b)
+        self.assertEqual(a, value({'mandatory': [huge, 'alpn']}))
+        # two values, so that they're sorted while the record is created
+        record = Record.new(
+            Zone('unit.tests.', []),
+            'foo',
+            {
+                'type': 'SVCB',
+                'ttl': 300,
+                'values': [
+                    {
+                        'svcpriority': 1,
+                        'targetname': 'foo.unit.tests.',
+                        'svcparams': {'mandatory': [huge, 'alpn']},
+                    },
+                    {
+                        'svcpriority': 1,
+                        'targetname': 'foo.unit.tests.',
+                        'svcparams': {'mandatory': [huge, 'port']},
+                    },
+                ],
+            },
+            lenient=True,
+        )
+        self.assertEqual(2, len(record.values))
+
     def test_svcparams_list_comparison_normalized(self):
         def value(svcparams):
             return SvcbValue(
@@ -1840,8 +1914,14 @@ class TestRecordSvcb(TestCase):
             ('dohpath=a key7=b', 'dohpath'),
             ('key7=a key07=b', 'dohpath'),
             (r'alpn=h2 key1="\002h2"', 'alpn'),
-            ('key3=443 key03=443', 'key3'),
+            # by key number, whether or not the values convert
+            ('key3=443 key03=443', 'port'),
+            ('key7 key7=/q{?dns}', 'dohpath'),
+            ('key7=/q{?dns} key7', 'dohpath'),
+            ('key3=443 port=443', 'port'),
+            ('port=443 key3=443', 'port'),
             ('key667=a key0667=b', 'key667'),
+            ('key667 key667', 'key667'),
         ):
             with self.subTest(text=text):
                 with self.assertRaises(RdataParseError) as ctx:

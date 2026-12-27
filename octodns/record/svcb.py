@@ -481,11 +481,19 @@ def _canonical_svcparam(key, value):
         return key, value
     name = _canonical_svcparamkey(key)
     from_wire = SUPPORTED_PARAMS.get(name, {}).get('from_wire')
-    if from_wire is not None and (value is None or isinstance(value, str)):
+    if from_wire is not None:
+        # the octets the value would be rendered as, so that what's stored
+        # matches what parsing the rendered text gives
+        if value is None:
+            text = ''
+        elif isinstance(value, list):
+            text = _join_list(value)
+        else:
+            text = str(value)
         try:
-            return name, from_wire(
-                (value or '').encode('utf-8', 'surrogateescape')
-            )
+            return name, from_wire(text.encode('utf-8', 'surrogateescape'))
+        # UnicodeEncodeError, a surrogate that doesn't stand for an octet, is
+        # a ValueError
         except ValueError:
             pass
     return f'key{key_num}', value
@@ -494,8 +502,10 @@ def _canonical_svcparam(key, value):
 def _canonical_svcparams(svcparams):
     '''Copy svcparams, using the registered form of params and mandatory items.
 
-    When a param is present in both spellings, which validation rejects but
-    lenient allows, the value written with the registered name is used.
+    When a generic param converts to a registered name that's also present,
+    which validation rejects but lenient allows, the value written with the
+    registered name is used. A generic param that doesn't convert is kept
+    alongside it.
 
     :param dict svcparams: svcparams with keys in either spelling
     :returns: svcparams with canonical keys and values, in the same order
@@ -600,10 +610,14 @@ def _comparable_list(svcparamkey, items):
     try:
         if svcparamkey == 'mandatory':
             return sorted(items, key=lambda item: (svcparamkeysort(item), item))
-        if svcparamkey == 'ipv6hint':
+        # the address class also takes integers, which aren't addresses here
+        if svcparamkey == 'ipv6hint' and all(
+            isinstance(item, str) for item in items
+        ):
             return [str(IPv6Address(item)) for item in items]
-    # values that validation would reject, lenient lets them through
-    except (AddressValueError, AttributeError, TypeError):
+    # values that validation would reject, lenient lets them through.
+    # ValueError is a key number with more digits than int() takes
+    except (AddressValueError, AttributeError, TypeError, ValueError):
         pass
     return items
 
@@ -839,8 +853,16 @@ class _SvcbValueBase(EqualityTupleMixin, dict):
             pass
         targetname = unquote(targetname)
         params = dict()
+        seen = set()
         for svcparam in svcparams:
             paramkey, *paramvalue = svcparam.split('=', maxsplit=1)
+            # by key number, before any conversion, so that a generic key is a
+            # repeat of the name, and of itself, whether or not its value
+            # converts
+            name = _canonical_svcparamkey(paramkey)
+            if name in seen:
+                raise RdataParseError(f'{name} is specified twice')
+            seen.add(name)
             decoded = None
             if len(paramvalue) != 0:
                 decoded = _charstring_decode(paramvalue[0])
@@ -850,8 +872,6 @@ class _SvcbValueBase(EqualityTupleMixin, dict):
                     if param_parser is not None:
                         decoded = param_parser(decoded)
             paramkey, decoded = _canonical_svcparam(paramkey, decoded)
-            if paramkey in params.keys():
-                raise RdataParseError(f'{paramkey} is specified twice')
             params[paramkey] = decoded
         return {
             'svcpriority': svcpriority,
