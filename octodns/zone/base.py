@@ -4,6 +4,7 @@
 
 import re
 from collections import defaultdict
+from copy import deepcopy
 from logging import getLogger
 
 from ..deprecation import deprecated
@@ -205,8 +206,9 @@ class Zone(object):
                     ``{'enabled': True}``. ``enabled`` is tri-state: absent
                     leaves the provider's current signing setting untouched,
                     ``True`` ensures signing is on, and ``False`` ensures it
-                    is off. A shallow copy is stored so callers can't mutate
-                    the zone's config after the fact; ``None`` is stored as an
+                    is off. A deep copy is stored so callers can't mutate
+                    the zone's config after the fact, nested values such as
+                    the ``targets`` list included; ``None`` is stored as an
                     empty dict.
         :type dnssec: dict or None
 
@@ -268,10 +270,11 @@ class Zone(object):
         # duplicate is detected. Forwarded unchanged by copy().
         self.mergers = mergers or []
 
-        # Per-zone DNSSEC config. Always a dict, shallow-copied so a target
-        # can adjust its own copy without affecting the caller's or other
-        # targets'. Forwarded by copy().
-        self.dnssec = dict(dnssec) if dnssec else {}
+        # Per-zone DNSSEC config. Always a dict, deep-copied, nested lists
+        # included, so a target can adjust its own copy without affecting
+        # the caller's or other targets'. Forwarded by copy(), which copies
+        # it again through here.
+        self.dnssec = deepcopy(dnssec) if dnssec else {}
 
         # Copy-on-write semantics support, when `not None` this property will
         # point to a location with records for this `Zone`. Once `hydrated`

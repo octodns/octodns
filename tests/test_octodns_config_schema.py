@@ -771,6 +771,32 @@ class TestConfigSchema(TestCase):
         self._valid(self._dnssec_zone({'enabled': True}))
         self._valid(self._dnssec_zone({'enabled': False}))
         self._valid(self._dnssec_zone({}))
+        self._valid(
+            self._dnssec_zone({'enabled': True, 'targets': ['route53']})
+        )
+
+    def test_zone_dnssec_targets_rejected(self):
+        for targets in ([], 'route53', [42], None):
+            self._invalid(
+                self._dnssec_zone({'enabled': True, 'targets': targets})
+            )
+
+    def test_zone_dnssec_targets_requires_enabled(self):
+        # targets scopes enabled, it's meaningless without it
+        self._invalid(self._dnssec_zone({'targets': ['route53']}))
+        self._valid(
+            self._dnssec_zone({'enabled': False, 'targets': ['route53']})
+        )
+
+    def test_zone_dnssec_targets_duplicates_rejected(self):
+        self._invalid(
+            self._dnssec_zone(
+                {'enabled': True, 'targets': ['route53', 'route53']}
+            )
+        )
+        self._valid(
+            self._dnssec_zone({'enabled': True, 'targets': ['route53', 'ns1']})
+        )
 
     def test_zone_dnssec_bad_type_rejected(self):
         self._invalid(self._dnssec_zone(True))
