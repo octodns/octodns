@@ -11,8 +11,8 @@ from tempfile import TemporaryDirectory
 from unittest import TestCase
 from unittest.mock import patch
 
-import pytest
 from dns.rdata import from_text
+from helpers import socketpair_only
 
 from octodns.cmds.report import async_resolve
 from octodns.cmds.report import main as report_main
@@ -72,8 +72,7 @@ async def _resolve(self, qname, rdtype):
 
 
 class TestAsyncResolve(TestCase):
-    # asyncio's event loop needs a socket pair, no queries are sent
-    @pytest.mark.enable_socket
+    @socketpair_only
     def test_unsupported_types(self):
         zone = Zone('unit.tests.', [])
         urlfwd = {
@@ -123,8 +122,7 @@ class TestReport(TestCase):
 
         return buf.getvalue()
 
-    # asyncio's event loop needs a socket pair, no queries are sent
-    @pytest.mark.enable_socket
+    @socketpair_only
     def test_csv_values_with_commas(self):
         lines = self._report().strip().splitlines()
         self.assertEqual(
@@ -146,7 +144,7 @@ class TestReport(TestCase):
                 [ANSWERS[(row[0], row[1])], 'True'], row[3:], row[0]
             )
 
-    @pytest.mark.enable_socket
+    @socketpair_only
     def test_json_idn(self):
         report = loads(self._report('--output-format', 'json'))
         # the answers and consistent are under the same, decoded, name
