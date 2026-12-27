@@ -38,7 +38,7 @@ class TestRecordHttps(TestCase):
                 {'svcpriority': 1, 'targetname': '.', 'svcparams': svcparams}
             )
 
-        generic = value({'key1': ['h2', 'h3'], 'key7': '/q{?dns}'})
+        generic = value({'key1': '\x02h2\x02h3', 'key7': '/q{?dns}'})
         self.assertEqual(
             generic, value({'alpn': ['h2', 'h3'], 'dohpath': '/q{?dns}'})
         )
@@ -46,7 +46,7 @@ class TestRecordHttps(TestCase):
         self.assertEqual(rdata, generic.to_rdata_text())
         self.assertEqual(
             generic.svcparams,
-            HttpsValue.from_rdata_text('1 . key1=h2,h3 key7=/q{?dns}')[
+            HttpsValue.from_rdata_text(r'1 . key1=\002h2\002h3 key7=/q{?dns}')[
                 'svcparams'
             ],
         )

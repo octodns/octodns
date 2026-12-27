@@ -5,7 +5,7 @@
 #
 
 import re
-from base64 import b64decode
+from base64 import b64decode, b64encode
 from ipaddress import AddressValueError, IPv4Address, IPv6Address
 
 from ..deprecation import deprecated
@@ -49,7 +49,8 @@ def validate_svcparam_port(svcparamvalue, validator_id=None):
                     validator_id=validator_id,
                 )
             )
-    except ValueError:
+    # OverflowError is an infinite float
+    except (OverflowError, TypeError, ValueError):
         reasons.append(
             ValidationReason('port is not a number', validator_id=validator_id)
         )
@@ -123,8 +124,10 @@ def validate_svcparam_mandatory(svcparamvalue, validator_id=None):
     )
     if len(reasons) != 0:
         return reasons
+    # number of times each key has been seen, in either spelling
+    seen = {}
     for mandatory in svcparamvalue:
-        if (
+        if not isinstance(mandatory, str) or (
             mandatory not in SUPPORTED_PARAMS.keys()
             and not mandatory.startswith('key')
         ):
@@ -134,9 +137,20 @@ def validate_svcparam_mandatory(svcparamvalue, validator_id=None):
                     validator_id=validator_id,
                 )
             )
+            continue
         if mandatory.startswith('key'):
             reasons += validate_svckey_number(
                 mandatory, validator_id=validator_id
+            )
+        key = _canonical_svcparamkey(mandatory)
+        seen[key] = seen.get(key, 0) + 1
+        # only once, however many times it's repeated
+        if seen[key] == 2:
+            reasons.append(
+                ValidationReason(
+                    f'SvcParam "{key}" is listed twice in mandatory',
+                    validator_id=validator_id,
+                )
             )
     return reasons
 
@@ -145,8 +159,9 @@ def validate_svcparam_ech(svcparamvalue, validator_id=None):
     try:
         b64decode(svcparamvalue, validate=True)
     # ValueError covers binascii.Error as well as a value with non-ASCII
-    # characters, which b64decode refuses before it gets to decoding
-    except ValueError:
+    # characters, which b64decode refuses before it gets to decoding.
+    # TypeError is a value that isn't a string
+    except (TypeError, ValueError):
         return [
             ValidationReason(
                 'ech SvcParam is invalid Base64', validator_id=validator_id
@@ -378,50 +393,167 @@ def _svcparam_parser(paramkey):
     return parser
 
 
-def _canonical_svcparamkey(key):
-    '''Map a generic ``keyNNNNN`` SvcParamKey to its registered name.
-
-    Both spellings are the same key on the wire.
+def _generic_svcparamkey_num(key):
+    '''Get the key number of a SvcParamKey in the generic ``keyNNNNN`` form.
 
     :param key: SvcParamKey as written
+    :returns: the number, or ``None`` if ``key`` isn't in the generic form or
+              has itself been registered in ``SUPPORTED_PARAMS``
+    '''
+    if not isinstance(key, str) or key in SUPPORTED_PARAMS:
+        return None
+    match = _generic_svcparamkey_re.fullmatch(key)
+    return int(match[1]) if match else None
+
+
+def _canonical_svcparamkey(key, convertible=False):
+    '''Map a generic ``keyNNNNN`` SvcParamKey to its registered name.
+
+    This is for keys on their own, such as the items of ``mandatory``. Use
+    `_canonical_svcparam` when there's a value, it has to be converted too.
+
+    :param key: SvcParamKey as written
+    :param bool convertible: only use the names of entries with a
+                             ``from_wire``, the ones a generic param can be
+                             converted to
     :returns: the name of the ``SUPPORTED_PARAMS`` entry with that key number,
               ``keyN`` without leading zeros if there isn't one, or ``key``
               unchanged if it isn't in the generic form
     '''
-    match = (
-        _generic_svcparamkey_re.fullmatch(key) if isinstance(key, str) else None
-    )
-    if match:
-        key_num = int(match[1])
-        # searched on every call since 3rd-parties can register params at any
-        # time
-        for name, param in SUPPORTED_PARAMS.items():
-            if param.get('key_num') == key_num:
-                return name
-        # no registered name, drop any leading zeros so there's one spelling
-        return f'key{key_num}'
-    return key
+    key_num = _generic_svcparamkey_num(key)
+    if key_num is None:
+        return key
+    # searched on every call since 3rd-parties can register params at any time
+    for name, param in SUPPORTED_PARAMS.items():
+        if param.get('key_num') == key_num and (
+            not convertible or 'from_wire' in param
+        ):
+            return name
+    # no registered name, drop any leading zeros so there's one spelling
+    return f'key{key_num}'
+
+
+def _canonical_svcparam(key, value):
+    '''Convert a generic ``keyNNNNN`` SvcParam to its registered form.
+
+    The value of a generic SvcParam is the wire-format octets, see RFC 9460
+    section 2.1, so the key can only be renamed when its value can be converted
+    along with it.
+
+    :param key: SvcParamKey as written
+    :param value: decoded value, for a generic key a ``str`` holding the octets
+                  as returned by `_charstring_decode`, or ``None``
+    :returns: the registered name and converted value, ``keyN`` without leading
+              zeros and ``value`` unchanged if it can't be converted, or both
+              unchanged if ``key`` isn't in the generic form
+    :rtype: tuple
+    '''
+    key_num = _generic_svcparamkey_num(key)
+    if key_num is None:
+        return key, value
+    name = _canonical_svcparamkey(key)
+    from_wire = SUPPORTED_PARAMS.get(name, {}).get('from_wire')
+    if from_wire is not None and (value is None or isinstance(value, str)):
+        try:
+            return name, from_wire(
+                (value or '').encode('utf-8', 'surrogateescape')
+            )
+        except ValueError:
+            pass
+    return f'key{key_num}', value
 
 
 def _canonical_svcparams(svcparams):
-    '''Copy svcparams, using registered names for keys and mandatory items.
+    '''Copy svcparams, using the registered form of params and mandatory items.
 
-    When a key is present in both spellings, which validation rejects but
+    When a param is present in both spellings, which validation rejects but
     lenient allows, the value written with the registered name is used.
 
     :param dict svcparams: svcparams with keys in either spelling
-    :returns: svcparams with canonical keys, in the same order
+    :returns: svcparams with canonical keys and values, in the same order
     :rtype: dict
     '''
     canonical = {}
     for key, value in svcparams.items():
-        name = _canonical_svcparamkey(key)
+        name, value = _canonical_svcparam(key, value)
         if name != key and name in svcparams:
             continue
         if name == 'mandatory' and isinstance(value, list):
-            value = [_canonical_svcparamkey(item) for item in value]
+            value = [
+                _canonical_svcparamkey(item, convertible=True) for item in value
+            ]
         canonical[name] = value
     return canonical
+
+
+def _wire_chunks(octets, size):
+    '''Split a wire-format list of fixed size items.
+
+    :param bytes octets: the whole value
+    :param int size: number of octets in each item
+    :returns: the items
+    :rtype: list[bytes]
+    :raises ValueError: if there are no items or the last one is incomplete
+    '''
+    if not octets or len(octets) % size:
+        raise ValueError(f'length is not a non-zero multiple of {size}')
+    return [octets[i : i + size] for i in range(0, len(octets), size)]
+
+
+def _mandatory_from_wire(octets):
+    return [
+        _canonical_svcparamkey(
+            f'key{int.from_bytes(chunk, "big")}', convertible=True
+        )
+        for chunk in _wire_chunks(octets, 2)
+    ]
+
+
+def _alpn_from_wire(octets):
+    if not octets:
+        raise ValueError('missing alpn id')
+    alpn_ids = []
+    while octets:
+        # each id is prefixed with its length
+        end = octets[0] + 1
+        if end == 1 or end > len(octets):
+            raise ValueError('invalid alpn id length')
+        alpn_ids.append(octets[1:end].decode('utf-8', 'surrogateescape'))
+        octets = octets[end:]
+    return alpn_ids
+
+
+def _no_value_from_wire(octets):
+    if octets:
+        raise ValueError('unexpected value')
+    return None
+
+
+def _port_from_wire(octets):
+    if len(octets) != 2:
+        raise ValueError('port is not 2 octets')
+    # a string, the same as parsing `port=443` gives
+    return str(int.from_bytes(octets, 'big'))
+
+
+def _ipv4hint_from_wire(octets):
+    return [str(IPv4Address(chunk)) for chunk in _wire_chunks(octets, 4)]
+
+
+def _ipv6hint_from_wire(octets):
+    return [str(IPv6Address(chunk)) for chunk in _wire_chunks(octets, 16)]
+
+
+def _ech_from_wire(octets):
+    if not octets:
+        raise ValueError('missing ech value')
+    return b64encode(octets).decode('ascii')
+
+
+def _dohpath_from_wire(octets):
+    if not octets:
+        raise ValueError('missing dohpath value')
+    return octets.decode('utf-8', 'surrogateescape')
 
 
 def svcparamkeysort(svcparamkey):
@@ -431,33 +563,59 @@ def svcparamkeysort(svcparamkey):
     return SUPPORTED_PARAMS.get(svcparamkey, {}).get('key_num', 65536)
 
 
+# `from_rdata_text` and `from_wire` are optional. `from_rdata_text` takes the
+# decoded presentation value, a str. `from_wire` takes the value's wire-format
+# octets, bytes, and raises ValueError if they aren't valid for the param. Both
+# return the octoDNS value. Without a `from_wire` the param isn't recognized
+# when it's written as `keyNNNNN`, since the value there is the wire-format.
+#
 # cc https://datatracker.ietf.org/doc/html/rfc9460#keys
 SUPPORTED_PARAMS = {
-    'no-default-alpn': {'key_num': 2, 'has_arg': False},
+    'no-default-alpn': {
+        'key_num': 2,
+        'has_arg': False,
+        'from_wire': _no_value_from_wire,
+    },
     'alpn': {
         'key_num': 1,
         'validate': validate_svcparam_alpn,
         'from_rdata_text': _svcparamvalue_list_from_rdata_text,
+        'from_wire': _alpn_from_wire,
     },
-    'port': {'key_num': 3, 'validate': validate_svcparam_port},
+    'port': {
+        'key_num': 3,
+        'validate': validate_svcparam_port,
+        'from_wire': _port_from_wire,
+    },
     'ipv4hint': {
         'key_num': 4,
         'validate': validate_svcparam_ipv4hint,
         'from_rdata_text': _svcparamvalue_list_from_rdata_text,
+        'from_wire': _ipv4hint_from_wire,
     },
     'ipv6hint': {
         'key_num': 6,
         'validate': validate_svcparam_ipv6hint,
         'from_rdata_text': _svcparamvalue_list_from_rdata_text,
+        'from_wire': _ipv6hint_from_wire,
     },
     'mandatory': {
         'key_num': 0,
         'validate': validate_svcparam_mandatory,
         'from_rdata_text': _svcparamvalue_list_from_rdata_text,
+        'from_wire': _mandatory_from_wire,
     },
-    'ech': {'key_num': 5, 'validate': validate_svcparam_ech},
-    'dohpath': {'key_num': 7, 'validate': validate_svcparam_dohpath},
-    'ohttp': {'key_num': 8, 'has_arg': False},
+    'ech': {
+        'key_num': 5,
+        'validate': validate_svcparam_ech,
+        'from_wire': _ech_from_wire,
+    },
+    'dohpath': {
+        'key_num': 7,
+        'validate': validate_svcparam_dohpath,
+        'from_wire': _dohpath_from_wire,
+    },
+    'ohttp': {'key_num': 8, 'has_arg': False, 'from_wire': _no_value_from_wire},
 }
 
 
@@ -516,12 +674,17 @@ class SvcbValueValidator(ValueValidator):
                     )
                 spellings = {}
                 for spelling, svcparamvalue in svcparams.items():
-                    svcparamkey = _canonical_svcparamkey(spelling)
-                    first = spellings.setdefault(svcparamkey, spelling)
+                    svcparamkey, svcparamvalue = _canonical_svcparam(
+                        spelling, svcparamvalue
+                    )
+                    # by key number, a generic param that couldn't be converted
+                    # is still the same key on the wire as the named one
+                    name = _canonical_svcparamkey(svcparamkey)
+                    first = spellings.setdefault(name, spelling)
                     if first != spelling:
                         reasons.append(
                             ValidationReason(
-                                f'SvcParam {svcparamkey} is specified twice, as "{first}" and "{spelling}"',
+                                f'SvcParam {name} is specified twice, as "{first}" and "{spelling}"',
                                 validator_id=self.id,
                             )
                         )
@@ -596,8 +759,9 @@ class _SvcbValueBase(EqualityTupleMixin, dict):
         '''Parse SVCB/HTTPS RDATA presentation text into internal field data.
 
         SvcParam values are unquoted and unescaped per RFC 9460 Appendix A, the
-        returned ``svcparams`` hold the decoded values. Keys written as
-        ``keyNNNNN`` are returned as their registered name, if they have one.
+        returned ``svcparams`` hold the decoded values. SvcParams written as
+        ``keyNNNNN`` are converted to their registered name and value when the
+        key has one and the value is valid for it.
 
         :param str value: RDATA in DNS master-file presentation format
         :returns: octoDNS internal-format SVCB/HTTPS field mapping
@@ -616,21 +780,23 @@ class _SvcbValueBase(EqualityTupleMixin, dict):
         params = dict()
         for svcparam in svcparams:
             paramkey, *paramvalue = svcparam.split('=', maxsplit=1)
-            paramkey = _canonical_svcparamkey(paramkey)
-            if paramkey in params.keys():
-                raise RdataParseError(f'{paramkey} is specified twice')
+            decoded = None
             if len(paramvalue) != 0:
                 decoded = _charstring_decode(paramvalue[0])
-                param_parser = _svcparam_parser(paramkey)
-                if param_parser is not None:
-                    decoded = param_parser(decoded)
-                params[paramkey] = decoded
-            else:
-                params[paramkey] = None
+                # a generic value is wire-format, not what the parser expects
+                if _generic_svcparamkey_num(paramkey) is None:
+                    param_parser = _svcparam_parser(paramkey)
+                    if param_parser is not None:
+                        decoded = param_parser(decoded)
+            paramkey, decoded = _canonical_svcparam(paramkey, decoded)
+            if paramkey in params.keys():
+                raise RdataParseError(f'{paramkey} is specified twice')
+            params[paramkey] = decoded
         return {
             'svcpriority': svcpriority,
             'targetname': targetname,
-            # the keys already are canonical, but mandatory's items may not be
+            # the params already are canonical, but mandatory's items may not
+            # be
             'svcparams': _canonical_svcparams(params),
         }
 

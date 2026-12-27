@@ -169,9 +169,15 @@ such as ``alpn`` as a YAML list, and don't escape commas in its items.
 ``to_rdata_text()`` adds the quoting and escaping that RFC 9460 requires, and
 ``from_rdata_text()`` removes it.
 
-You can write a SvcParam by name or as ``keyNNNNN``. octoDNS treats the two as
-the same key and uses the registered name, so ``key7`` becomes ``dohpath``. A
-``keyNNNNN`` with no registered name is kept, without any leading zeros.
+You can write a SvcParam by name or as ``keyNNNNN``. The value of a
+``keyNNNNN`` is the param's wire-format octets, as described in RFC 9460
+section 2.1. When the key has a registered name, octoDNS converts it to the
+named form, so that both spellings are the same key: ``key7`` becomes
+``dohpath``, and ``key1: "\x02h2"`` becomes ``alpn: [h2]``. A ``keyNNNNN`` that
+has no registered name, or whose value isn't valid for the registered key, is
+kept as written, without any leading zeros. Text is encoded as UTF-8. Write an
+octet that isn't part of valid UTF-8 as ``\udcNN``, where ``NN`` is its hex
+value: port 443 is ``key3: "\x01\udcbb"``.
 
 For a provider whose API takes the priority, target, and SvcParams as separate
 fields, ``value.svcparams_to_rdata_text()`` renders only the SvcParams, with
