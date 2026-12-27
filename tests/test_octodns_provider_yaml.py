@@ -2,7 +2,7 @@
 #
 #
 
-from os import makedirs, remove
+from os import listdir, makedirs, remove
 from os.path import dirname, isdir, isfile, join
 from shutil import rmtree
 from unittest import TestCase
@@ -907,6 +907,54 @@ class TestSplitYamlProvider(TestCase):
                     dyna = data.pop(record_name)
                     self.assertIn('value', dyna)
                     self.assertIn('dynamic', dyna)
+
+    def test_deletes_remove_files(self):
+        def build(*records):
+            zone = Zone('unit.tests.', [])
+            for name, _type, value in records:
+                data = {'type': _type, 'ttl': 60, 'value': value}
+                zone.add_record(Record.new(zone, name, data))
+            return zone
+
+        root = ('', 'A', '1.2.3.4')
+        wildcard = ('*', 'A', '1.2.3.4')
+        www = ('www', 'A', '1.2.3.4')
+        www_txt = ('www', 'TXT', 'hello')
+        other = ('münchen', 'A', '1.2.3.4')
+        other_txt = ('münchen', 'TXT', 'hello')
+
+        for split_catchall, catchalls in (
+            (True, ['$unit.tests.yaml'] * 2),
+            (False, ['.yaml', '*.yaml']),
+        ):
+            with TemporaryDirectory() as td:
+                provider = YamlProvider(
+                    'test',
+                    td.dirname,
+                    split_extension='.',
+                    split_catchall=split_catchall,
+                )
+                for records, expected in (
+                    (
+                        (root, wildcard, www, www_txt, other, other_txt),
+                        catchalls + ['www.yaml', 'münchen.yaml'],
+                    ),
+                    # one of the two types at www, and the wildcard
+                    (
+                        (root, www, other, other_txt),
+                        catchalls[:1] + ['www.yaml', 'münchen.yaml'],
+                    ),
+                    # everything at the root and münchen
+                    ((www,), ['www.yaml']),
+                ):
+                    desired = build(*records)
+                    provider.apply(provider.plan(desired))
+                    self.assertEqual(
+                        sorted(set(expected)),
+                        sorted(listdir(join(td.dirname, 'unit.tests.'))),
+                    )
+                    # nothing left to do
+                    self.assertIsNone(provider.plan(desired))
 
     def test_empty(self):
         source = SplitYamlProvider(
