@@ -4,7 +4,6 @@
 #
 
 from base64 import b64decode
-from binascii import Error as binascii_error
 from ipaddress import AddressValueError, IPv4Address, IPv6Address
 
 from ..deprecation import deprecated
@@ -130,7 +129,9 @@ def validate_svcparam_mandatory(svcparamvalue, validator_id=None):
 def validate_svcparam_ech(svcparamvalue, validator_id=None):
     try:
         b64decode(svcparamvalue, validate=True)
-    except binascii_error:
+    # ValueError covers binascii.Error as well as a value with non-ASCII
+    # characters, which b64decode refuses before it gets to decoding
+    except ValueError:
         return [
             ValidationReason(
                 'ech SvcParam is invalid Base64', validator_id=validator_id
@@ -202,9 +203,13 @@ def _charstring_decode(raw):
     :rtype: str
     :raises octodns.record.rr.RdataParseError: if ``raw`` has a bad escape
     '''
-    # not part of the presentation format, but has always been accepted
+    # not part of the presentation format, but has always been accepted. A
+    # final quote that's escaped, an odd number of backslashes before it, is
+    # part of the value and doesn't close anything
     if len(raw) >= 2 and raw[0] == raw[-1] == "'":
-        raw = raw[1:-1]
+        body = raw[:-1]
+        if (len(body) - len(body.rstrip('\\'))) % 2 == 0:
+            raw = body[1:]
     octets = bytearray()
     i = 0
     while i < len(raw):
@@ -304,7 +309,9 @@ def _svcparamvalue_list_from_rdata_text(svcparamvalue):
 # custom svcparams, so the pre-1.22.0 name is retained as an alias throughout
 # 1.x. It will be removed in 2.0. It has always been handed, and unquoted, the
 # raw presentation text, so it keeps doing that for anything calling it
-# directly. Stripping quotes from an already decoded value is harmless.
+# directly. When it's registered as a param's parser the value has already been
+# decoded, so a list whose first item starts with a quote character and whose
+# last item ends with the same one loses them.
 def parse_rdata_text_svcparamvalue_list(svcparamvalue):
     return _svcparamvalue_list_from_rdata_text(unquote(svcparamvalue))
 

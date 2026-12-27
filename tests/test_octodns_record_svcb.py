@@ -19,6 +19,7 @@ from octodns.record.svcb import (
     SvcbRecord,
     SvcbValue,
     SvcbValueBestPracticeValidator,
+    _charstring_decode,
     _svcparamvalue_list_from_rdata_text,
     parse_rdata_text_svcparamvalue_list,
     validate_svcparam_alpn,
@@ -416,8 +417,6 @@ class TestRecordSvcb(TestCase):
             ('1 . key667="a b', 'unterminated quoted string'),
             (r'1 . key667="a\"', 'unterminated quoted string'),
             ('1 . key667=a\\', 'trailing backslash'),
-            # stripping the single quotes leaves a lone backslash
-            (r"1 . key667='a\'", 'trailing backslash'),
             (r'1 . key667=a\12', 'invalid escape'),
             (r'1 . key667="a\12"', 'invalid escape'),
             (r'1 . key667=\1x2', 'invalid escape'),
@@ -482,6 +481,53 @@ class TestRecordSvcb(TestCase):
         self.assertEqual(value(['f,oo', 'h2']), value(['f,oo', 'h2']))
         self.assertNotEqual(value(['f,oo', 'h2']), value(['f', 'oo', 'h2']))
         self.assertNotEqual(value(['f\\', 'oo']), value(['f,oo']))
+
+    def test_svcparams_single_quote_stripping(self):
+        for rdata, expected in (
+            ("1 . key667='abc'", 'abc'),
+            ("1 . key667=''", ''),
+            ("1 . key667='", "'"),
+            ("1 . key667='abc", "'abc"),
+            # an escaped final quote is part of the value, so nothing wraps it
+            (r"1 . key667='abc\'", "'abc'"),
+            (r"1 . key667='\'", "''"),
+            # an escaped backslash before the final quote doesn't escape it
+            (r"1 . key667='abc\\'", 'abc\\'),
+            (r"1 . key667='abc\\\'", "'abc\\'"),
+        ):
+            with self.subTest(rdata=rdata):
+                got = SvcbValue.from_rdata_text(rdata)['svcparams']['key667']
+                self.assertEqual(expected, got)
+                # matches the wire octets a nameserver would use, other than
+                # where the quotes are stripped
+                value = SvcbValue(
+                    {
+                        'svcpriority': 1,
+                        'targetname': '.',
+                        'svcparams': {'key667': got},
+                    }
+                )
+                again = SvcbValue.from_rdata_text(value.to_rdata_text())
+                self.assertEqual(got, again['svcparams']['key667'])
+
+    def test_charstring_decode_trailing_backslash(self):
+        # _split_fields catches this first when parsing a whole value
+        with self.assertRaises(RdataParseError) as ctx:
+            _charstring_decode('a\\')
+        self.assertIn('trailing backslash', str(ctx.exception))
+
+    def test_svcparam_ech_not_ascii(self):
+        # decodes to an octet that isn't Base64, or even ASCII
+        zone = Zone('unit.tests.', [])
+        for _type in ('SVCB', 'HTTPS'):
+            rrset = Rrset('foo.unit.tests.', _type, 300, [r'1 . ech="\255"'])
+            with self.assertRaises(ValidationError) as ctx:
+                Record.from_rrset(zone, rrset)
+            self.assertEqual(
+                ['ech SvcParam is invalid Base64'], ctx.exception.reasons
+            )
+            record = Record.from_rrset(zone, rrset, lenient=True)
+            self.assertEqual({'ech': '\udcff'}, record.values[0].svcparams)
 
     def test_svcparams_non_utf8_yaml_round_trip(self):
         # octets that aren't valid UTF-8 survive a trip through YAML
