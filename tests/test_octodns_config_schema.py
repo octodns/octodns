@@ -104,6 +104,20 @@ class TestConfigSchema(TestCase):
         # mergers must be a list of ids, not a bare string
         self._invalid(self._base(manager={'mergers': 'caa'}))
 
+    def test_manager_dnssec_valid(self):
+        self._valid(self._base(manager={'dnssec': {'strict': True}}))
+        self._valid(self._base(manager={'dnssec': {'strict': False}}))
+        self._valid(self._base(manager={'dnssec': {}}))
+
+    def test_manager_dnssec_bad_type_rejected(self):
+        self._invalid(self._base(manager={'dnssec': True}))
+        self._invalid(self._base(manager={'dnssec': {'strict': 'no'}}))
+
+    def test_manager_dnssec_unknown_key_rejected(self):
+        self._invalid(
+            self._base(manager={'dnssec': {'strict': True, 'force': True}})
+        )
+
     def test_auto_arpa_as_boolean(self):
         self._valid(self._base(manager={'auto_arpa': True}))
         self._valid(self._base(manager={'auto_arpa': False}))

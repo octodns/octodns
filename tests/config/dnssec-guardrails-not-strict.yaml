@@ -1,0 +1,35 @@
+manager:
+  dnssec:
+    strict: false
+providers:
+  in:
+    class: octodns.provider.yaml.YamlProvider
+    directory: tests/config
+    ignore_missing_zones: true
+  signer:
+    class: helpers.DnssecProvider
+  plain:
+    class: helpers.PlannableProvider
+    strict_supports: false
+zones:
+  mixed.tests.:
+    dnssec:
+      enabled: true
+    sources:
+      - in
+    targets:
+      - signer
+      - plain
+
+  mixed-alias.tests.:
+    alias: mixed.tests.
+
+  '*dynamic':
+    glob: dynamic.tests.
+    dnssec:
+      enabled: true
+    sources:
+      - in
+    targets:
+      - signer
+      - plain
