@@ -63,10 +63,12 @@ class TtlRestrictionFilter(BaseProcessor):
         for record in zone.records:
             if record.lenient:
                 continue
-            if self.allowed_ttls and record.ttl not in self.allowed_ttls:
-                raise RestrictionException(
-                    f'{record.fqdn} ttl={record.ttl} not an allowed value, allowed_ttls={self.allowed_ttls}'
-                )
+            if self.allowed_ttls:
+                # min and max don't apply when there's a list of allowed values
+                if record.ttl not in self.allowed_ttls:
+                    raise RestrictionException(
+                        f'{record.fqdn} ttl={record.ttl} not an allowed value, allowed_ttls={self.allowed_ttls}'
+                    )
             elif record.ttl < self.min_ttl:
                 raise RestrictionException(
                     f'{record.fqdn} ttl={record.ttl} too low, min_ttl={self.min_ttl}'
