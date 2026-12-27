@@ -520,38 +520,46 @@ CCNAME.example.com:third.example.com
                 '=b.example.com:10.0.0.9:60\n',
                 ':b.example.com:A:10.0.0.9:60\n',
             ):
-                data = f'{unrelated}{first}:42\n{second}:300\n'
-                with self.subTest(data=data):
-                    self.assertEqual(42, self._ttls(data)[('www', 'A')])
+                # it's the first that wins, not the lowest
+                for ttls in ((42, 300), (300, 42)):
+                    data = f'{unrelated}{first}:{ttls[0]}\n{second}:{ttls[1]}\n'
+                    with self.subTest(data=data):
+                        self.assertEqual(
+                            ttls[0], self._ttls(data)[('www', 'A')]
+                        )
 
     def test_first_ttl_other_types(self):
         ip6 = f'20010db8{"0" * 23}'
         for first, second in (
-            (f'3www.example.com:{ip6}1:42', f'6www.example.com:{ip6}2:300'),
+            (f'3www.example.com:{ip6}1', f'6www.example.com:{ip6}2'),
             (
-                '.www.example.com::ns1.other.com:42',
-                '&www.example.com::ns2.other.com:300',
+                '.www.example.com::ns1.other.com',
+                '&www.example.com::ns2.other.com',
             ),
             (
-                '&www.example.com::ns1.other.com:42',
-                '.www.example.com::ns2.other.com:300',
+                '&www.example.com::ns1.other.com',
+                '.www.example.com::ns2.other.com',
             ),
             (
-                '@www.example.com::mx1.other.com:10:42',
-                ':www.example.com:MX:20 mx2.other.com.:300',
+                '@www.example.com::mx1.other.com:10',
+                ':www.example.com:MX:20 mx2.other.com.',
             ),
             (
-                'S_www._tcp.example.com::a.other.com:80:1:1:42',
-                ':_www._tcp.example.com:SRV:1 1 81 b.other.com.:300',
+                'S_www._tcp.example.com::a.other.com:80:1:1',
+                ':_www._tcp.example.com:SRV:1 1 81 b.other.com.',
             ),
-            ("'www.example.com:one:42", ':www.example.com:TXT:two:300'),
+            ("'www.example.com:one", ':www.example.com:TXT:two'),
         ):
             # the 2nd line's symbol seen first, so that its group is too
             for unrelated in ('', f'{second[0]}b.other.com:x\n'):
-                data = f'{unrelated}{first}\n{second}\n'
-                with self.subTest(data=data):
-                    # a single record, with the first ttl
-                    self.assertEqual([42], list(self._ttls(data).values()))
+                # it's the first that wins, not the lowest
+                for ttls in ((42, 300), (300, 42)):
+                    data = f'{unrelated}{first}:{ttls[0]}\n{second}:{ttls[1]}\n'
+                    with self.subTest(data=data):
+                        # a single record, with the first ttl
+                        self.assertEqual(
+                            [ttls[0]], list(self._ttls(data).values())
+                        )
 
     def test_first_ttl_generated_a(self):
         # every symbol that can create an A for a.example.com
@@ -567,15 +575,19 @@ CCNAME.example.com:third.example.com
             for second in lines:
                 # the 2nd line's symbol seen first, so that its group is too
                 for unrelated in ('', f'{second[0]}other.com:x:y:80\n'):
-                    data = (
-                        unrelated
-                        + first.format(n=1, ttl=42)
-                        + '\n'
-                        + second.format(n=2, ttl=300)
-                        + '\n'
-                    )
-                    with self.subTest(data=data):
-                        self.assertEqual(42, self._ttls(data)[('a', 'A')])
+                    # it's the first that wins, not the lowest
+                    for ttls in ((42, 300), (300, 42)):
+                        data = (
+                            unrelated
+                            + first.format(n=1, ttl=ttls[0])
+                            + '\n'
+                            + second.format(n=2, ttl=ttls[1])
+                            + '\n'
+                        )
+                        with self.subTest(data=data):
+                            self.assertEqual(
+                                ttls[0], self._ttls(data)[('a', 'A')]
+                            )
 
     def test_generated_a_ttl_is_from_own_line(self):
         # the MX, NS and SRV use the first ttl of all their lines, but each A
@@ -653,18 +665,20 @@ S_x._tcp.example.com:10.0.0.3:c.example.com:80:1:1:300
                 for second in lines:
                     # the 2nd line's symbol seen first, so that its group is too
                     for unrelated in ('', f'{second[0]}b.other.com:10.0.0.9\n'):
-                        data = (
-                            unrelated
-                            + first.format(host='a', ttl=42)
-                            + '\n'
-                            + second.format(host='b', ttl=300)
-                            + '\n'
-                        )
-                        with self.subTest(data=data):
-                            self.assertEqual(
-                                {('3', 'PTR'): 42},
-                                self._ttls(data, f'{zone_name}.'),
+                        # it's the first that wins, not the lowest
+                        for ttls in ((42, 300), (300, 42)):
+                            data = (
+                                unrelated
+                                + first.format(host='a', ttl=ttls[0])
+                                + '\n'
+                                + second.format(host='b', ttl=ttls[1])
+                                + '\n'
                             )
+                            with self.subTest(data=data):
+                                self.assertEqual(
+                                    {('3', 'PTR'): ttls[0]},
+                                    self._ttls(data, f'{zone_name}.'),
+                                )
 
     def test_ptr_ttl_is_from_own_lines(self):
         # lines for the same host, but different ips are different PTRs
