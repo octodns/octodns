@@ -152,8 +152,145 @@ def validate_svckey_number(paramkey, validator_id=None):
     return []
 
 
+def _charstring_encode(value):
+    '''Encode a decoded SvcParam value as a presentation char-string.
+
+    Values that are unambiguous without quotes are returned bare, anything else
+    is quoted and escaped per RFC 9460 Appendix A.
+
+    :param value: decoded value, converted with ``str`` when it isn't one
+    :returns: the char-string
+    :rtype: str
+    '''
+    value = str(value)
+    # surrogateescape carries octets that aren't valid UTF-8, see
+    # _charstring_decode
+    octets = value.encode('utf-8', 'surrogateescape')
+    # _charstring_decode strips a surrounding pair of single quotes, so a value
+    # that really has them can't be left bare
+    single_quoted = len(value) >= 2 and value[0] == value[-1] == "'"
+    if (
+        octets
+        and not single_quoted
+        and all(0x21 <= o <= 0x7E and o not in b'";()\\' for o in octets)
+    ):
+        return value
+    pieces = []
+    for octet in octets:
+        if octet in b'"\\':
+            pieces.append(f'\\{chr(octet)}')
+        elif 0x20 <= octet <= 0x7E:
+            pieces.append(chr(octet))
+        else:
+            pieces.append(f'\\{octet:03d}')
+    return f'"{"".join(pieces)}"'
+
+
+def _charstring_decode(raw):
+    '''Decode a presentation char-string, the inverse of `_charstring_encode`.
+
+    :param str raw: char-string, quoted or not, with its escapes intact
+    :returns: the decoded value, octets that aren't valid UTF-8 are represented
+              using ``surrogateescape``
+    :rtype: str
+    :raises octodns.record.rr.RdataParseError: if ``raw`` has a bad escape
+    '''
+    # not part of the presentation format, but has always been accepted
+    if len(raw) >= 2 and raw[0] == raw[-1] == "'":
+        raw = raw[1:-1]
+    octets = bytearray()
+    i = 0
+    while i < len(raw):
+        char = raw[i]
+        i += 1
+        if char == '"':
+            continue
+        if char == '\\':
+            char = raw[i : i + 1]
+            if not char:
+                raise RdataParseError(f'trailing backslash in {raw}')
+            if char in '0123456789':
+                ddd = raw[i : i + 3]
+                if (
+                    len(ddd) != 3
+                    or not (ddd.isascii() and ddd.isdigit())
+                    or int(ddd) > 255
+                ):
+                    raise RdataParseError(f'invalid escape \\{ddd} in {raw}')
+                octets.append(int(ddd))
+                i += 3
+                continue
+            i += 1
+        octets += char.encode('utf-8', 'surrogateescape')
+    return octets.decode('utf-8', 'surrogateescape')
+
+
+def _split_fields(value):
+    '''Split RDATA presentation text on whitespace outside of double quotes.
+
+    :param str value: RDATA in DNS master-file presentation format
+    :returns: the fields, with their quotes and escapes intact
+    :rtype: list[str]
+    :raises octodns.record.rr.RdataParseError: if ``value`` has an unterminated
+        quoted section or ends with a lone backslash
+    '''
+    fields = []
+    field = ''
+    quoted = False
+    escaped = False
+    for char in value:
+        if char in ' \t' and not quoted and not escaped:
+            if field:
+                fields.append(field)
+                field = ''
+            continue
+        field += char
+        if escaped:
+            escaped = False
+        elif char == '\\':
+            escaped = True
+        elif char == '"':
+            quoted = not quoted
+    if escaped:
+        raise RdataParseError(f'trailing backslash in {value}')
+    if quoted:
+        raise RdataParseError(f'unterminated quoted string in {value}')
+    if field:
+        fields.append(field)
+    return fields
+
+
+def _join_list(items):
+    '''Join list items per RFC 9460 Appendix A.1, escaping ``\\`` and ``,``.'''
+    return ','.join(
+        item.replace('\\', '\\\\').replace(',', '\\,') for item in items
+    )
+
+
 def _svcparamvalue_list_from_rdata_text(svcparamvalue):
-    return unquote(svcparamvalue).split(',')
+    '''Split a decoded value-list per RFC 9460 Appendix A.1.
+
+    :param str svcparamvalue: value with its char-string quoting and escaping
+                              already decoded
+    :returns: the list items
+    :rtype: list[str]
+    '''
+    items = ['']
+    escaped = False
+    for char in svcparamvalue:
+        if escaped:
+            # other escapes aren't defined for lists, keep them as-is
+            items[-1] += char if char in '\\,' else f'\\{char}'
+            escaped = False
+        elif char == '\\':
+            escaped = True
+        elif char == ',':
+            items.append('')
+        else:
+            items[-1] += char
+    if escaped:
+        items[-1] += '\\'
+    return items
 
 
 # ``SUPPORTED_PARAMS`` is the extension point 3rd-parties use to register
@@ -327,13 +464,16 @@ class _SvcbValueBase(EqualityTupleMixin, dict):
     def from_rdata_text(cls, value):
         '''Parse SVCB/HTTPS RDATA presentation text into internal field data.
 
+        SvcParam values are unquoted and unescaped per RFC 9460 Appendix A, the
+        returned ``svcparams`` hold the decoded values.
+
         :param str value: RDATA in DNS master-file presentation format
         :returns: octoDNS internal-format SVCB/HTTPS field mapping
         :rtype: dict
         :raises octodns.record.rr.RdataParseError: if ``value`` is invalid
         '''
         try:
-            svcpriority, targetname, *svcparams = value.split(' ')
+            svcpriority, targetname, *svcparams = _split_fields(value)
         except ValueError:
             raise RdataParseError()
         try:
@@ -347,10 +487,11 @@ class _SvcbValueBase(EqualityTupleMixin, dict):
             if paramkey in params.keys():
                 raise RdataParseError(f'{paramkey} is specified twice')
             if len(paramvalue) != 0:
+                decoded = _charstring_decode(paramvalue[0])
                 param_parser = _svcparam_parser(paramkey)
-                if param_parser is None:
-                    param_parser = unquote
-                params[paramkey] = param_parser(paramvalue[0])
+                if param_parser is not None:
+                    decoded = param_parser(decoded)
+                params[paramkey] = decoded
             else:
                 params[paramkey] = None
         return {
@@ -409,6 +550,9 @@ class _SvcbValueBase(EqualityTupleMixin, dict):
     def to_rdata_text(self):
         '''Render this internal SVCB/HTTPS value as RDATA presentation text.
 
+        SvcParam values are quoted and escaped, when they need to be, per RFC
+        9460 Appendix A.
+
         :returns: RDATA in DNS master-file presentation format
         :rtype: str
         '''
@@ -419,9 +563,8 @@ class _SvcbValueBase(EqualityTupleMixin, dict):
             svcparamvalue = self.svcparams.get(svcparamkey, None)
             if svcparamvalue is not None:
                 if isinstance(svcparamvalue, list):
-                    params += f'={",".join(svcparamvalue)}'
-                else:
-                    params += f'={svcparamvalue}'
+                    svcparamvalue = _join_list(svcparamvalue)
+                params += f'={_charstring_encode(svcparamvalue)}'
         return f'{self.svcpriority} {self.targetname}{params}'
 
     def template(self, params):
@@ -437,7 +580,7 @@ class _SvcbValueBase(EqualityTupleMixin, dict):
         for svcparamkey, svcparamvalue in self.svcparams.items():
             if svcparamvalue is not None:
                 if isinstance(svcparamvalue, list):
-                    params.append(f'{svcparamkey}={",".join(svcparamvalue)}')
+                    params.append(f'{svcparamkey}={_join_list(svcparamvalue)}')
                 else:
                     params.append(f'{svcparamkey}={svcparamvalue}')
             else:

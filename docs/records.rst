@@ -159,6 +159,14 @@ Call ``TxtValue.normalize_raw_text()`` on the way in and ``value.to_raw_text()``
 on the way out, which apply the escaping rules directly with no parsing and no
 ambiguity.
 
+SvcParam values in SVCB and HTTPS records
++++++++++++++++++++++++++++++++++++++++++
+
+In octoDNS internal format, ``svcparams`` values are the literal, decoded
+values. Write ``/q{;dns}``, not ``"/q{;dns}"`` or ``/q{\;dns}``.
+``to_rdata_text()`` adds the quoting and escaping that RFC 9460 requires, and
+``from_rdata_text()`` removes it.
+
 Record conversion
 .................
 
