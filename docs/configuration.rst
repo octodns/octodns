@@ -355,6 +355,10 @@ Validators active in ``strict`` only (stricter replacements):
 +--------------------------------+-------------------------------------------------------+
 | ``openpgpkey-value-not-empty`` | OPENPGPKEY values must not be empty (RFC 7929 §2.1)   |
 +--------------------------------+-------------------------------------------------------+
+| ``values-required``            | CAA, DS, HTTPS, LOC, MX, NAPTR, SRV, SSHFP, SVCB,     |
+|                                | TLSA, URI, and URLFWD records must have at least one  |
+|                                | value                                                 |
++--------------------------------+-------------------------------------------------------+
 
 Alias zones copy record values unchanged, so in-bailiwick glue in the source
 zone (``ns1.sub.unit.tests.``) becomes ``ns1.sub.alias.tests.`` in the alias
@@ -748,6 +752,33 @@ configured in YAML as follows::
       class: whatever.TheProvider
       ...
       strict_supports: true
+
+DNSSEC
+------
+
+A zone's ``dnssec`` key turns DNSSEC signing on or off at the zone's targets.
+``dnssec.enabled`` is ``true``, ``false``, or absent to leave signing alone,
+and the optional ``dnssec.targets`` list limits the setting to some of the
+zone's targets::
+
+  zones:
+    example.com.:
+      sources:
+        - config
+      targets:
+        - signer
+      dnssec:
+        enabled: true
+
+``manager.dnssec.strict``, ``true`` by default, makes the DNSSEC guardrails
+raise errors instead of logging warnings::
+
+  manager:
+    dnssec:
+      strict: true
+
+See :doc:`dnssec` for the details, the runbooks, and the ``octodns-dnssec``
+command.
 
 .. _automatic-ptr-generation:
 

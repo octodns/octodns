@@ -4,6 +4,7 @@
 
 from collections import deque
 from concurrent.futures import ThreadPoolExecutor
+from copy import deepcopy
 from fnmatch import filter as fnmatch_filter
 from hashlib import sha256
 from importlib import import_module
@@ -14,17 +15,22 @@ from logging import INFO, getLogger
 from re import compile as re_compile
 from sys import stdout
 
+import dns.exception
+
 from . import __version__
 from .deprecation import deprecated
-from .idna import IdnaDict, idna_decode, idna_encode
+from .dnssec import METHODS as DS_LOOKUP_METHODS
+from .dnssec import parent_ds as lookup_parent_ds
+from .idna import IdnaDict, idna_decode, idna_encode, idna_lower
 from .merge import REGISTRY as merger_registry
 from .merge.base import BaseMerger
 from .processor.arpa import AutoArpa
 from .processor.meta import MetaProcessor
-from .provider.base import BaseProvider
-from .provider.plan import Plan
+from .provider.base import BaseProvider, DnssecOperation
+from .provider.plan import DnssecDisableUnsafe, Plan
 from .provider.yaml import SplitYamlProvider, YamlProvider
-from .record import Record
+from .record import Create, Record, Update
+from .record.dnskey import parse_ds
 from .record.exception import RecordException
 from .record.validator import RecordValidator, ValueValidator
 from .secret.environ import EnvironSecrets
@@ -96,6 +102,12 @@ class Manager(object):
     @classmethod
     def _plan_keyer(cls, p):
         plan = p[1]
+        # A plan with only DNSSEC operations, e.g. a child zone that only
+        # starts signing, keys on its zone so it still sorts ahead of its
+        # parent. Everything else keeps the original keying so existing
+        # plan order doesn't change.
+        if not plan.changes and plan.dnssec_meta:
+            return len(plan.desired.name)
         return len(plan.changes[0].record.zone.name) if plan.changes else 0
 
     def __init__(
@@ -127,6 +139,9 @@ class Manager(object):
         )
         self.enable_checksum = self._config_enable_checksum(
             manager_config, enable_checksum
+        )
+        self.dnssec_strict, self.dnssec_ds_lookup = self._config_dnssec(
+            manager_config
         )
 
         # add our hard-coded environ handler first so that other secret
@@ -201,18 +216,20 @@ class Manager(object):
         self.plan_outputs = self._config_plan_outputs(plan_outputs_config)
 
     def _config_zones(self, zones):
-        # record the set of configured zones we have as they are
-        configured_zones = set([z.lower() for z in zones.keys()])
-        # walk the configured zones
-        for name in configured_zones:
-            if 'xn--' not in name:
-                continue
-            # this is an IDNA format zone name
-            decoded = idna_decode(name)
-            # do we also have a config for its utf-8
-            if decoded in configured_zones:
+        # the names as they are configured, by the name IdnaDict will use
+        configured_zones = {}
+        for name in zones.keys():
+            encoded = idna_encode(name)
+            # always decode, it makes sure that any idna in the name is valid
+            decoded = idna_decode(encoded)
+            existing = configured_zones.setdefault(encoded, name)
+            if idna_lower(existing) != idna_lower(name):
                 raise ManagerException(
-                    f'"{decoded}" configured both in utf-8 and idna "{name}"'
+                    f'"{decoded}" configured both in utf-8 and idna "{encoded}"'
+                )
+            elif existing != name:
+                raise ManagerException(
+                    f'"{decoded}" configured more than once, as "{existing}" and "{name}"'
                 )
 
         # convert the zones portion of things into an IdnaDict
@@ -242,6 +259,37 @@ class Manager(object):
             '_config_enable_checksum: enable_checksum=%s', enable_checksum
         )
         return enable_checksum
+
+    def _config_dnssec(self, manager_config):
+        # There's deliberately no way to turn the DNSSEC guardrails off
+        # entirely, strict: false only downgrades violations to warnings.
+        dnssec = manager_config.get('dnssec')
+        if dnssec is None:
+            dnssec = {}
+        if not isinstance(dnssec, dict):
+            raise ManagerException(
+                'Invalid manager dnssec config, must be a mapping'
+            )
+        unknown = sorted(set(dnssec) - {'strict', 'ds_lookup'})
+        if unknown:
+            raise ManagerException(
+                f'Invalid manager dnssec config, unknown keys: {", ".join(unknown)}'
+            )
+        strict = dnssec.get('strict', True)
+        if not isinstance(strict, bool):
+            raise ManagerException(
+                'Invalid manager dnssec config, strict must be a boolean'
+            )
+        ds_lookup = dnssec.get('ds_lookup', 'resolver')
+        if not isinstance(ds_lookup, str) or ds_lookup not in DS_LOOKUP_METHODS:
+            raise ManagerException(
+                'Invalid manager dnssec config, ds_lookup must be one of: '
+                f'{", ".join(sorted(DS_LOOKUP_METHODS))}'
+            )
+        self.log.debug(
+            '_config_dnssec: strict=%s, ds_lookup=%s', strict, ds_lookup
+        )
+        return strict, ds_lookup
 
     def _config_auto_arpa(self, manager_config, auto_arpa=False):
         auto_arpa = auto_arpa or manager_config.get('auto_arpa', False)
@@ -938,10 +986,6 @@ class Manager(object):
                 '_preprocess_zones: name=%s, candidates=%s', name, candidates
             )
 
-            # remove any zones that are already configured, either explicitly or
-            # from a previous dyanmic config
-            candidates -= set(zones.keys())
-
             if glob := config.pop('glob', None):
                 self.log.debug(
                     '_preprocess_zones: name=%s, glob=%s', name, glob
@@ -962,11 +1006,18 @@ class Manager(object):
                     '_preprocess_zones: name=%s, old semantics, catch all', name
                 )
 
+            # remove any zones that are already configured, either explicitly or
+            # from a previous dynamic config. `zones` ignores case and utf-8 vs
+            # idna, sources can list names in any of those forms.
+            candidates = set(z for z in candidates if z not in zones)
+
             self.log.debug(
                 '_preprocess_zones: name=%s, matches=%s', name, candidates
             )
 
-            for match in candidates:
+            # sorted so dynamic zones are inserted, and thus planned, in a
+            # consistent order from run to run
+            for match in sorted(candidates):
                 zones[match] = config
 
             # remove the dynamic config element so we don't try and populate it
@@ -983,6 +1034,7 @@ class Manager(object):
         force=False,
         plan_output_fh=stdout,
         checksum=None,
+        force_dnssec_disable=False,
     ):
         self.log.info(
             'sync: eligible_zones=%s, eligible_targets=%s, dry_run=%s, force=%s, plan_output_fh=%s, checksum=%s',
@@ -993,6 +1045,7 @@ class Manager(object):
             getattr(plan_output_fh, 'name', plan_output_fh.__class__.__name__),
             checksum,
         )
+        self.log.debug('sync: force_dnssec_disable=%s', force_dnssec_disable)
 
         if checksum and not self.enable_checksum:
             # without a computed checksum there's nothing to compare against
@@ -1012,7 +1065,8 @@ class Manager(object):
             # it's not safe to mess with auto_arpa when we don't have a complete
             # picture of records, so if any filtering is happening while arpa
             # zones are in play we need to abort
-            if any(e.endswith('arpa.') for e in eligible_zones):
+            if eligible_zones:
+                # zones only has the eligible ones here, so one of them is arpa
                 raise ManagerException(
                     'ARPA zones cannot be synced during partial runs when auto_arpa is enabled'
                 )
@@ -1035,7 +1089,9 @@ class Manager(object):
         # the zones that are aliased by a zone in this run, unknown zones have a
         # config of None and are rejected below
         alias_sources = {
-            c['alias'] for c in zones.values() if c and 'alias' in c
+            idna_encode(c['alias'])
+            for c in zones.values()
+            if c and 'alias' in c
         }
 
         for zone_name, config in zones.items():
@@ -1046,7 +1102,7 @@ class Manager(object):
             decoded_zone_name = idna_decode(zone_name)
             self.log.info('sync:   zone=%s', decoded_zone_name)
             if 'alias' in config:
-                source_zone = config['alias']
+                source_zone = idna_encode(config['alias'])
 
                 # Check that the source zone is defined.
                 if source_zone not in self.config['zones']:
@@ -1094,6 +1150,14 @@ class Manager(object):
                 self.log.info('sync:   no eligible targets, skipping')
                 zone_kwargs[zone_name] = None
                 continue
+
+            # Only zones that take part in this run are checked, but against
+            # all of their configured targets, not just the eligible ones, so
+            # that a partial run can't sign with one target while another
+            # serves the zone unsigned. Alias zones (skipped above) are covered
+            # by their source zone's check since they share its targets and
+            # dnssec config and can't be synced without it.
+            self._dnssec_guardrails(zone_name, config)
 
             self.log.info('sync:     targets=%s', targets)
 
@@ -1154,7 +1218,7 @@ class Manager(object):
                 desired_config = desired[zone_source]
             except KeyError:
                 raise ManagerException(
-                    f'Zone {idna_decode(zone_name)} cannot be synced without zone {zone_source} sinced it is aliased'
+                    f'Zone {idna_decode(zone_name)} cannot be synced without zone {idna_decode(zone_source)} sinced it is aliased'
                 )
             source_kwargs = zone_kwargs[zone_source]
             futures.append(
@@ -1219,6 +1283,10 @@ class Manager(object):
             self.log.debug('sync:   checking safety')
             for target, plan in plans:
                 plan.raise_if_unsafe()
+
+        # Deliberately independent of force, stopping DNSSEC signing has its
+        # own override
+        self._dnssec_check_disables(plans, force_dnssec_disable)
 
         if dry_run and not checksum:
             return 0
@@ -1378,6 +1446,10 @@ class Manager(object):
 
             zone.validate(lenient=lenient)
 
+            # dump is a record export, DNSSEC signing intent isn't something
+            # the output provider should act on (or reject), drop it
+            zone.dnssec = {}
+
             plan = target.plan(zone)
             if plan is None:
                 plan = Plan(zone, zone, [], False)
@@ -1411,6 +1483,10 @@ class Manager(object):
                 # https://github.com/nedbat/coveragepy/issues/198
                 source_zone = source_zone
                 continue
+
+            # Alias zones (skipped above) are covered by their source zone's
+            # check since they share its targets and dnssec config.
+            self._dnssec_guardrails(zone_name, config)
 
             try:
                 sources = config['sources']
@@ -1454,6 +1530,672 @@ class Manager(object):
                     f'Zone {decoded_zone_name}, unknown processor: {processor}'
                 )
 
+    def _dnssec_ds_change(self, plans, zone_name):
+        '''
+        Find a plan in the batch that changes ``zone_name``'s DS records in
+        its parent, either publishing them (a create or update) or removing
+        them (a delete). The batch can hold plans for many zones, DS changes
+        for any other zone are ignored.
+
+        A plan that publishes ``zone_name``'s DS records is preferred over one
+        that removes them.
+
+        :param plans: The (target, plan) pairs being synced.
+        :type plans: list[tuple]
+        :param zone_name: The child zone's (IDNA encoded) name.
+        :type zone_name: str
+
+        :return: The (target, plan, publishes) of the first plan that
+                 publishes DS records for ``zone_name``, ``publishes`` True, or
+                 failing that of the first plan that removes them,
+                 ``publishes`` False, None if there isn't one.
+        :rtype: tuple or None
+        '''
+        remover = None
+        for target, plan in plans:
+            for change in plan.changes:
+                record = change.record
+                if record._type != 'DS' or record.fqdn != zone_name:
+                    continue
+                if isinstance(change, (Create, Update)):
+                    return target, plan, True
+                if remover is None:
+                    remover = (target, plan, False)
+        return remover
+
+    def _dnssec_check_disables(self, plans, force_dnssec_disable=False):
+        '''
+        Refuse plans that stop DNSSEC signing while the zone's parent may
+        still have DS records for it.
+
+        Stopping signing while a DS record exists at the parent makes the
+        zone bogus to validating resolvers. Only plans whose
+        :attr:`Plan.dnssec_meta <octodns.provider.plan.Plan.dnssec_meta>`
+        operations include :attr:`DnssecOperation.STOP_SIGNING <octodns.provider.base.DnssecOperation.STOP_SIGNING>` are
+        checked, enabling and DS withdrawal requests never are. For each zone that stops signing,
+        before any plan applies:
+
+        - Any plan in the batch that creates or updates the zone's DS records
+          is refused.
+        - Any plan in the batch that deletes the zone's DS records is
+          refused. Child zones' plans apply before their parents', so
+          signing would stop before the DS is removed, and without waiting
+          for its TTL to expire. The DS removal has to be synced first and
+          signing disabled in a later sync.
+        - A plan whose observed state reports ``parent_ds_seen`` True, the
+          provider's own view that the parent publishes a DS for the zone,
+          is refused, without a DNS query. The default
+          :meth:`BaseProvider._dnssec_operations` doesn't plan
+          :attr:`DnssecOperation.STOP_SIGNING <octodns.provider.base.DnssecOperation.STOP_SIGNING>` while it's True, it
+          holds the disable with a warning instead, so this only refuses a
+          provider whose own override plans it.
+        - Otherwise one live DS lookup, :func:`octodns.dnssec.parent_ds`
+          with the ``manager.dnssec.ds_lookup`` method, is made, shared
+          across the zone's targets. A failed lookup, or one that finds DS
+          records, is refused. A "no DS" answer from the child side
+          of the delegation, e.g. a server authoritative for the zone with
+          split DNS, counts as a failed lookup, as does an NXDOMAIN from the
+          public parent with ``ds_lookup: authoritative``, e.g. a zone whose
+          parent only exists in internal DNS.
+
+        These are safety checks with a limited view. A negative lookup is one
+        resolver's view of the parent, or with ``ds_lookup: authoritative``
+        the parent's servers' current answer, it doesn't prove resolvers no
+        longer have the DS records cached. The operator must still confirm
+        removal at the parent and let the old DS TTL expire before signing
+        stops.
+
+        :param plans: The (target, plan) pairs being synced.
+        :type plans: list[tuple]
+        :param force_dnssec_disable: Skip all of these checks, logging a
+                                     warning for each plan that stops
+                                     signing.
+        :type force_dnssec_disable: bool
+
+        :raises DnssecDisableUnsafe: When a zone that stops signing has its
+                                     DS records published or removed in the
+                                     same sync, a provider reports DS
+                                     records at its parent, or the lookup
+                                     finds, or fails to rule out, DS records
+                                     there.
+        '''
+        stopping = []
+        for target, plan in plans:
+            # only core's DNSSEC operations, a provider's own meta is never
+            # checked
+            dnssec_meta = plan.dnssec_meta
+            if not dnssec_meta:
+                continue
+            dnssec = dnssec_meta['dnssec']
+            operations = dnssec['operations']
+            if (
+                not isinstance(operations, list)
+                or DnssecOperation.STOP_SIGNING not in operations
+            ):
+                continue
+
+            if force_dnssec_disable:
+                self.log.warning(
+                    '_dnssec_check_disables: zone=%s, target=%s, stopping DNSSEC signing without the DS safety checks, force_dnssec_disable is set',
+                    plan.desired.decoded_name,
+                    target.id,
+                )
+                continue
+            state = dnssec.get('state')
+            parent_ds_seen = (
+                isinstance(state, dict) and state.get('parent_ds_seen') is True
+            )
+            stopping.append((target, plan, parent_ds_seen))
+
+        checked = set()
+        for _, plan, _ in stopping:
+            zone_name = plan.desired.name
+            if zone_name in checked:
+                # already checked and found safe, an unsafe result would
+                # have raised
+                continue
+            checked.add(zone_name)
+            decoded_zone_name = idna_decode(zone_name)
+
+            ds_change = self._dnssec_ds_change(plans, zone_name)
+            if ds_change:
+                ds_target, ds_plan, publishes = ds_change
+                changer = (ds_target.id, ds_plan.desired.decoded_name)
+                if publishes:
+                    raise DnssecDisableUnsafe(
+                        decoded_zone_name, publisher=changer
+                    )
+                raise DnssecDisableUnsafe(decoded_zone_name, remover=changer)
+
+            # the providers' own view, checked across all of the zone's
+            # targets before making the live query
+            for target, other, parent_ds_seen in stopping:
+                if other.desired.name == zone_name and parent_ds_seen:
+                    raise DnssecDisableUnsafe(
+                        decoded_zone_name, reporter=target.id
+                    )
+
+            try:
+                ds = lookup_parent_ds(zone_name, self.dnssec_ds_lookup)
+            except dns.exception.DNSException as e:
+                raise DnssecDisableUnsafe(decoded_zone_name, error=e)
+            if ds:
+                raise DnssecDisableUnsafe(decoded_zone_name, ds=ds)
+
+    def _zone_dnssec_config(self, zone_name, zone_config):
+        '''
+        Resolve and validate a zone's `dnssec` config.
+
+        Alias zones follow their source zone's setting and can't set their
+        own; a missing source is treated as unset here since sync and
+        validate_configs raise their own errors for bad aliases. Errors name
+        the zone the config came from, the alias's source zone when it's an
+        alias.
+
+        `dnssec.targets` scopes `dnssec.enabled` to the listed targets, which
+        must all be targets of the zone (the source zone's for an alias).
+
+        :return: The validated `dnssec` mapping or None if it isn't set.
+        '''
+        dnssec_config = zone_config
+        alias = zone_config.get('alias')
+        if alias:
+            if 'dnssec' in zone_config:
+                raise ManagerException(
+                    f'Invalid dnssec config for zone {zone_name}, alias zones follow their source zone and cannot set dnssec'
+                )
+            dnssec_config = self.config['zones'].get(alias) or {}
+            zone_name = alias
+        dnssec = dnssec_config.get('dnssec')
+        if dnssec is not None:
+            if not isinstance(dnssec, dict):
+                raise ManagerException(
+                    f'Invalid dnssec config for zone {zone_name}, must be a mapping'
+                )
+            unknown = sorted(set(dnssec) - {'enabled', 'targets'})
+            if unknown:
+                raise ManagerException(
+                    f'Invalid dnssec config for zone {zone_name}, unknown keys: {", ".join(unknown)}'
+                )
+            if 'enabled' in dnssec and not isinstance(dnssec['enabled'], bool):
+                raise ManagerException(
+                    f'Invalid dnssec config for zone {zone_name}, enabled must be a boolean'
+                )
+            if 'targets' in dnssec:
+                self._zone_dnssec_targets(zone_name, dnssec, dnssec_config)
+        return dnssec
+
+    def _zone_dnssec_targets(self, zone_name, dnssec, zone_config):
+        '''
+        Validate a zone's `dnssec.targets` list.
+
+        :param zone_name: The zone's name.
+        :param dnssec: The zone's `dnssec` mapping, which has `targets`.
+        :param zone_config: The config the `dnssec` mapping came from, the
+                            source zone's for an alias.
+        '''
+        targets = dnssec['targets']
+        if (
+            not isinstance(targets, list)
+            or not targets
+            or not all(isinstance(t, str) for t in targets)
+        ):
+            raise ManagerException(
+                f'Invalid dnssec config for zone {zone_name}, targets must be a non-empty list of strings'
+            )
+        duplicates = sorted({t for t in targets if targets.count(t) > 1})
+        if duplicates:
+            raise ManagerException(
+                f'Invalid dnssec config for zone {zone_name}, duplicate targets: {", ".join(duplicates)}'
+            )
+        if 'enabled' not in dnssec:
+            raise ManagerException(
+                f'Invalid dnssec config for zone {zone_name}, targets requires enabled'
+            )
+        configured = zone_config.get('targets') or []
+        missing = [t for t in targets if t not in configured]
+        if missing:
+            raise ManagerException(
+                f'Invalid dnssec config for zone {zone_name}, targets that aren\'t targets of the zone: {", ".join(missing)}'
+            )
+
+    def _dnssec_active_targets(self, zone_name, targets, dnssec):
+        '''
+        Filter a zone's configured targets down to those its `dnssec` setting
+        applies to.
+
+        With a `dnssec.targets` list only the listed targets are active, the
+        others are left alone, records only. Without one every configured
+        target is active. DNSSEC guardrail logic must go through this rather
+        than assuming configured targets are active.
+
+        A target left out of `dnssec.targets` is left out of the signing
+        checks, that every active target must sign and that at most one may,
+        and is never asked for its DNSSEC state, whether it signs or not.
+        It's still covered by the unknown-target check. It must not serve the
+        zone's delegation, i.e. be one of the nameservers the parent's NS
+        records point at, while a DS is published for the zone, or
+        validating resolvers that reach it will treat the zone as bogus.
+        octoDNS can't verify this, it's up to the operator.
+
+        :param zone_name: The zone's name.
+        :param targets: The zone's configured target provider objects.
+        :param dnssec: The zone's validated `dnssec` mapping.
+        :return: The targets the zone's `dnssec` setting applies to.
+        '''
+        listed = dnssec.get('targets')
+        if listed is None:
+            return targets
+        return [t for t in targets if t.id in listed]
+
+    def _dnssec_guardrails(self, zone_name, zone_config):
+        '''
+        Check a zone's active targets for DNSSEC configurations that would
+        break validation.
+
+        A resolver that gets an unsigned answer from one nameserver while a DS
+        exists at the parent treats the zone as bogus, so every active target
+        must sign. Two targets signing with unrelated keys fail validation as
+        well, and multi-signer configuration isn't supported yet, so at most
+        one active target may sign. See :meth:`_dnssec_active_targets` for
+        which targets are active. Targets left out of `dnssec.targets` are
+        left out of the signing checks and never asked for their DNSSEC
+        state. They must not serve the zone's delegation while a DS is
+        published, which octoDNS can't verify.
+
+        Whenever the zone's resolved `dnssec.enabled` is set, True or False,
+        every configured target, active or not, must be a known provider. An
+        unknown one always raises a ManagerException, whatever
+        `manager.dnssec.strict` says.
+
+        The signing checks only apply when `dnssec.enabled` is True.
+        Violations raise a ManagerException when `manager.dnssec.strict` is
+        True (the default) and are logged as warnings otherwise.
+
+        :param zone_name: The zone's name.
+        :param zone_config: The zone's config; alias zones are checked against
+                            their source zone's targets.
+        '''
+        dnssec = self._zone_dnssec_config(zone_name, zone_config)
+
+        if not dnssec or dnssec.get('enabled') is None:
+            return
+
+        decoded_zone_name = idna_decode(zone_name)
+        targets_config = zone_config
+        alias = zone_config.get('alias')
+        if alias:
+            targets_config = self.config['zones'].get(alias) or {}
+        # This check applies whenever `enabled` is set, False included: every
+        # configured target must resolve. Sync only reports unknown targets
+        # that are eligible for the run, and a partial run must not change
+        # signing, in either direction, while part of the zone's
+        # configuration is unknown.
+        targets = []
+        for name in targets_config.get('targets') or []:
+            try:
+                targets.append(self.providers[name])
+            except KeyError:
+                raise ManagerException(
+                    f'Zone {decoded_zone_name}, unknown target: {name}'
+                )
+
+        # The rest only applies to a zone that's being signed
+        if dnssec['enabled'] is not True:
+            return
+
+        targets = self._dnssec_active_targets(zone_name, targets, dnssec)
+
+        unsigned = []
+        signing = []
+        for target in targets:
+            if getattr(target, 'SUPPORTS_DNSSEC', False):
+                signing.append(target.id)
+            else:
+                unsigned.append(target.id)
+
+        violations = []
+        if unsigned:
+            violations.append(
+                f'Zone {decoded_zone_name} has dnssec enabled, but targets cannot sign it: {", ".join(unsigned)}; every active target must sign a DNSSEC-enabled zone'
+            )
+        if len(signing) > 1:
+            violations.append(
+                f'Zone {decoded_zone_name} has dnssec enabled with multiple signing targets: {", ".join(signing)}; multi-signer DNSSEC is not yet supported'
+            )
+
+        if not violations:
+            return
+        if self.dnssec_strict:
+            raise ManagerException('; '.join(violations))
+        for violation in violations:
+            self.log.warning(violation)
+
+    def dnssec_details(self, eligible_zones=None, check_parent=False):
+        '''
+        Report the DNSSEC state, keys and DS records of zones at their signing
+        targets.
+
+        This is a read-only reporting call: nothing is planned or applied and
+        no source is populated.
+
+        Zones are selected after dynamic zone expansion, done afresh for each
+        call on a copy of the zones config, which is left unchanged. With
+        ``eligible_zones`` each named zone is reported, whether or not it
+        configures ``dnssec``. Without it every zone whose resolved
+        ``dnssec.enabled`` is True is, in name order. Alias zones follow their
+        source zone's ``dnssec`` config and targets.
+
+        A zone's signing targets are those in its ``dnssec.targets`` when set,
+        otherwise all of its targets, keeping only targets with
+        ``SUPPORTS_DNSSEC``. Others are skipped.
+
+        Each zone's entry is a dict with:
+
+        - **enabled**: The zone's resolved ``dnssec.enabled``, None if it isn't
+          set.
+        - **targets**: A dict, in the zone's configured target order, of
+          target id to a dict with:
+
+          - **state**: The target's observed state, see
+            :meth:`octodns.provider.base.BaseProvider._dnssec_state`, with
+            defaults filled in. None when ``error`` is set.
+          - **keys**: The target's keys, see
+            :meth:`octodns.provider.base.BaseProvider.dnssec_keys`, each with
+            an added **parent_ds**: the entries of the zone's ``parent_ds``
+            that refer to the key, None when the zone's ``parent_ds`` is. For
+            a key with a ``dnskey`` those of any digest type
+            :meth:`octodns.record.dnskey.DnskeyValue.matches_ds` can verify,
+            for a key without one, reported only by its DS records, those
+            equal to one of its ``ds``. Empty when ``error`` is set.
+          - **error**: Why getting the target's state or keys failed, a str,
+            None when it didn't. The failure is logged as a warning and the
+            report carries on with the other targets.
+
+          Empty when the zone has no signing targets.
+        - **parent_ds**: The DS records a live lookup found for the zone at
+          its parent, a list of :class:`octodns.record.ds.DsValue`, empty if
+          none were found. None when ``check_parent`` is False or the lookup
+          failed. The records are parsed leniently, see
+          :func:`octodns.record.dnskey.parse_ds`.
+        - **parent_ds_error**: Why the lookup failed, a str, otherwise None.
+          A DS record in the answer that can't be parsed at all fails the
+          lookup, the message names the record.
+        - **parent_ds_method**: How the lookup was made, the
+          ``manager.dnssec.ds_lookup`` setting, ``resolver`` or
+          ``authoritative``. None when ``check_parent`` is False.
+        - **parent_ds_unmatched**: The entries of ``parent_ds`` that verifiably
+          refer to none of the keys in ``targets``, None when ``parent_ds``
+          is.
+        - **parent_ds_unverified**: The entries of ``parent_ds`` that refer to
+          none of the keys in ``targets`` but couldn't be fully checked: those
+          with the key tag and algorithm of a key with a ``dnskey`` and a
+          digest type that can't be verified, see
+          :meth:`octodns.record.dnskey.DnskeyValue.matches_ds`, those with
+          the key tag and algorithm of a key without a ``dnskey`` but a digest
+          type it has no DS for, and all of them when a target has an
+          ``error``, since its keys aren't known. A key without a ``dnskey``
+          is compared by its DS records directly, whatever their digest type,
+          so a DS with its tag, algorithm and a digest type it has a DS for
+          but another digest is in ``parent_ds_unmatched``. So is a DS with a
+          digest type that can't be verified and no key's tag and algorithm.
+          None when ``parent_ds`` is.
+        - **parent_zone**: The IDNA encoded name of the zone the DS records
+          are published in: the closest enclosing zone in the config, after
+          dynamic zone expansion, when there is one, otherwise the zone's
+          immediate parent, ``.`` for a top-level domain.
+        - **parent_zone_configured**: Whether ``parent_zone`` is a zone in
+          the config, a bool.
+
+        The lookup, :func:`octodns.dnssec.parent_ds`, is one resolver's view
+        of the parent and may come from its cache, or with ``ds_lookup:
+        authoritative`` the current answer of the parent's authoritative
+        servers. A "no DS" answer from the child side of the delegation, e.g.
+        a server authoritative for the zone with split DNS, is a failed
+        lookup, reported in ``parent_ds_error``, and so is an NXDOMAIN from
+        the public parent with ``ds_lookup: authoritative``.
+
+        Errors from a target's state or keys, e.g. an invalid state or keys
+        or a provider API error, don't raise, they're reported in the
+        target's ``error``.
+
+        :param eligible_zones: The names of the zones to report, all
+                               DNSSEC-enabled zones when empty or None.
+        :type eligible_zones: list[str] or None
+        :param check_parent: Look up each zone's DS records at its parent.
+        :type check_parent: bool
+
+        :return: The IDNA encoded zone name to the zone's entry, see above.
+        :rtype: dict
+
+        :raises ManagerException: If a named zone isn't configured, an alias
+                                  zone's source is missing or is an alias, a
+                                  target is unknown, or a zone's ``dnssec``
+                                  config is invalid.
+        '''
+        self.log.info(
+            'dnssec_details: eligible_zones=%s, check_parent=%s',
+            eligible_zones,
+            check_parent,
+        )
+
+        # Expand dynamic zones on a copy, _preprocess_zones rewrites what it's
+        # given and the manager's config must keep its dynamic entries so
+        # later calls see the sources' current zones
+        zones_config = self.config['zones']
+        zones = self._preprocess_zones(deepcopy(zones_config))
+
+        # get_zone, its sub-zones, and alias and dnssec lookups read the
+        # manager's config, they see the expanded zones for the duration of
+        # the report, then the config and sub-zone cache are put back
+        configured_sub_zones = self._configured_sub_zones
+        self.config['zones'] = zones
+        self._configured_sub_zones = None
+        try:
+            selected = {}
+            if eligible_zones:
+                for name in eligible_zones:
+                    config = zones.get(name)
+                    if config is None:
+                        raise ManagerException(
+                            f'Requested zone "{name}" not found in config'
+                        )
+                    selected[idna_encode(name)] = config
+            else:
+                for name in sorted(zones.keys()):
+                    config = zones[name]
+                    dnssec = self._zone_dnssec_config(name, config)
+                    if dnssec and dnssec.get('enabled') is True:
+                        selected[name] = config
+
+            details = {}
+            for zone_name, config in selected.items():
+                details[zone_name] = self._dnssec_zone_details(
+                    zone_name, config, check_parent
+                )
+            return details
+        finally:
+            self.config['zones'] = zones_config
+            self._configured_sub_zones = configured_sub_zones
+
+    def _dnssec_zone_details(self, zone_name, config, check_parent):
+        '''
+        Build one zone's entry for :meth:`dnssec_details`.
+
+        :param zone_name: The zone's (IDNA encoded) name.
+        :param config: The zone's config.
+        :param check_parent: Look up the zone's DS records at its parent.
+        :return: The zone's entry, see :meth:`dnssec_details`.
+        '''
+        decoded_zone_name = idna_decode(zone_name)
+        targets_config = config
+        alias = config.get('alias')
+        if alias:
+            if alias not in self.config['zones']:
+                raise ManagerException(
+                    f'Invalid alias zone {decoded_zone_name}: source zone {idna_decode(alias)} does not exist'
+                )
+            targets_config = self.config['zones'][alias]
+            if 'alias' in targets_config:
+                raise ManagerException(
+                    f'Invalid alias zone {decoded_zone_name}: source zone {idna_decode(alias)} is an alias zone'
+                )
+
+        dnssec = self._zone_dnssec_config(zone_name, config) or {}
+
+        targets = []
+        for name in targets_config.get('targets') or []:
+            try:
+                targets.append(self.providers[name])
+            except KeyError:
+                raise ManagerException(
+                    f'Zone {decoded_zone_name}, unknown target: {name}'
+                )
+        targets = self._dnssec_active_targets(zone_name, targets, dnssec)
+
+        zone = self.get_zone(zone_name)
+        target_details = {}
+        for target in targets:
+            if not getattr(target, 'SUPPORTS_DNSSEC', False):
+                self.log.info(
+                    'dnssec_details: zone=%s, target=%s, skipping, no DNSSEC support',
+                    decoded_zone_name,
+                    target.id,
+                )
+                continue
+            try:
+                state = target._dnssec_normalize_state(
+                    zone, target._dnssec_state(zone)
+                )
+                # copies, with the parent's DS records that refer to each key
+                # added below
+                keys = [
+                    {**key, 'parent_ds': None}
+                    for key in target.dnssec_keys(zone)
+                ]
+            except Exception as e:
+                # one target's failure doesn't stop the report for the others
+                error = str(e) or e.__class__.__name__
+                self.log.warning(
+                    'dnssec_details: zone=%s, target=%s, unable to get DNSSEC details: %s',
+                    decoded_zone_name,
+                    target.id,
+                    error,
+                )
+                target_details[target.id] = {
+                    'state': None,
+                    'keys': [],
+                    'error': error,
+                }
+                continue
+            target_details[target.id] = {
+                'state': state,
+                'keys': keys,
+                'error': None,
+            }
+
+        parent_ds = None
+        parent_ds_error = None
+        parent_ds_unmatched = None
+        parent_ds_unverified = None
+        parent_ds_method = None
+        if check_parent:
+            parent_ds_method = self.dnssec_ds_lookup
+            try:
+                found = lookup_parent_ds(zone_name, self.dnssec_ds_lookup)
+            except dns.exception.DNSException as e:
+                parent_ds_error = str(e)
+            else:
+                # lenient, the parent's records are what they are, only one
+                # that can't be parsed at all fails the lookup
+                try:
+                    parent_ds = [parse_ds(ds, strict=False) for ds in found]
+                except ValueError as e:
+                    parent_ds_error = f'unparseable DS at the parent: {e}'
+            if parent_ds is not None:
+                parent_ds_unmatched = []
+                parent_ds_unverified = []
+                keys = [
+                    key
+                    for target in target_details.values()
+                    for key in target['keys']
+                ]
+                for key in keys:
+                    key['parent_ds'] = []
+                # a target whose keys couldn't be had may hold the key a DS
+                # refers to, nothing is known to match none of the keys then
+                complete = not any(
+                    target['error'] for target in target_details.values()
+                )
+                for ds in parent_ds:
+                    matched = False
+                    verifiable = complete
+                    for key in keys:
+                        if key['dnskey'] is not None:
+                            match = key['dnskey'].matches_ds(zone_name, ds)
+                            # the key's tag and algorithm with a digest type
+                            # that can't be verified
+                            if match is None:
+                                verifiable = False
+                        elif ds in key['ds']:
+                            match = True
+                        else:
+                            match = False
+                            # the key's DS records are all there is to go
+                            # on, one for its key of a digest type it has no
+                            # DS for can't be verified
+                            if (
+                                ds.key_tag == key['key_tag']
+                                and ds.algorithm == key['algorithm']
+                                and ds.digest_type
+                                not in {d.digest_type for d in key['ds']}
+                            ):
+                                verifiable = False
+                        if match:
+                            key['parent_ds'].append(ds)
+                            matched = True
+                    if matched:
+                        continue
+                    if verifiable:
+                        parent_ds_unmatched.append(ds)
+                    else:
+                        parent_ds_unverified.append(ds)
+
+        parent_zone, parent_zone_configured = self._dnssec_parent_zone(
+            zone_name
+        )
+
+        return {
+            'enabled': dnssec.get('enabled'),
+            'targets': target_details,
+            'parent_ds': parent_ds,
+            'parent_ds_error': parent_ds_error,
+            'parent_ds_method': parent_ds_method,
+            'parent_ds_unmatched': parent_ds_unmatched,
+            'parent_ds_unverified': parent_ds_unverified,
+            'parent_zone': parent_zone,
+            'parent_zone_configured': parent_zone_configured,
+        }
+
+    def _dnssec_parent_zone(self, zone_name):
+        '''
+        Find the zone a zone's DS records are published in, see
+        ``parent_zone`` in :meth:`dnssec_details`.
+
+        :param zone_name: The zone's (IDNA encoded) name, a configured zone.
+        :return: The parent zone's IDNA encoded name and whether it's a
+                 configured zone.
+        :rtype: tuple[str, bool]
+        '''
+        labels = zone_name[:-1].split('.')
+        # walk up from the immediate parent, the first configured zone that
+        # has this one as a sub-zone is the closest enclosing one
+        for i in range(1, len(labels)):
+            parent = '.'.join(labels[i:]) + '.'
+            if '.'.join(labels[:i]) in self.configured_sub_zones(parent):
+                return parent, True
+        return '.'.join(labels[1:]) + '.', False
+
     def get_zone(self, zone_name):
         if not zone_name[-1] == '.':
             raise ManagerException(
@@ -1489,6 +2231,8 @@ class Manager(object):
                     )
                 mergers.append(merger)
 
+            dnssec = self._zone_dnssec_config(zone_name, zone)
+
             return Zone(
                 idna_encode(zone_name),
                 sub_zones,
@@ -1498,6 +2242,7 @@ class Manager(object):
                 context=context,
                 validators=validators,
                 mergers=mergers,
+                dnssec=dnssec,
             )
 
         raise ManagerException(f'Unknown zone name {idna_decode(zone_name)}')

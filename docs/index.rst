@@ -31,6 +31,7 @@ Documentation
    include_directive.rst
    dynamic_zone_config.rst
    dynamic_records.rst
+   dnssec.rst
    auto_arpa.rst
    examples/README.rst
    api.rst

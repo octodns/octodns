@@ -27,8 +27,9 @@ class OpenpgpkeyValueNotEmptyValidator(ValueValidator):
     '''
     Checks that no OPENPGPKEY value is empty. RFC 7929 section 2.1 requires
     each value to be a transferable public key, which can't be zero-length.
+    A value of only whitespace holds no key data, so it counts as empty too.
 
-    Records with no values, or only empty ones, are left to
+    Records with no values, or only zero-length ones, are left to
     ``OpenpgpkeyValueValidator`` so that they aren't reported twice.
     '''
 
@@ -38,7 +39,7 @@ class OpenpgpkeyValueNotEmptyValidator(ValueValidator):
         return [
             ValidationReason('empty value', validator_id=self.id)
             for value in data
-            if not value
+            if not value or (isinstance(value, str) and not value.strip())
         ]
 
 

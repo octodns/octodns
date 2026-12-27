@@ -44,6 +44,26 @@ class TestZone(TestCase):
         self.assertEqual(encoded, zone.name)
         self.assertEqual(utf8, zone.decoded_name)
 
+    def test_sigma(self):
+        # the same label gets the same name no matter what follows it
+        for name, encoded, decoded in (
+            ('ΑΣ.', 'xn--mxa0b.', 'ασ.'),
+            ('ΑΣ.gr.', 'xn--mxa0b.gr.', 'ασ.gr.'),
+            ('ΑΣ-1.gr.', 'xn---1-b9b6e.gr.', 'ασ-1.gr.'),
+            ('ας.gr.', 'xn--mxa8a.gr.', 'ας.gr.'),
+        ):
+            zone = Zone(name, [])
+            self.assertEqual(encoded, zone.name)
+            self.assertEqual(decoded, zone.decoded_name)
+            self.assertEqual('www', zone.hostname_from_fqdn(f'www.{decoded}'))
+            self.assertEqual('www', zone.hostname_from_fqdn(f'www.{encoded}'))
+            self.assertEqual('www', zone.hostname_from_fqdn(f'www.{name}'))
+
+        # sub-zones match too
+        zone = Zone('unit.tests.', {'ασ-1'})
+        self.assertFalse(zone.owns('A', 'ΑΣ-1.unit.tests.'))
+        self.assertTrue(zone.owns('NS', 'ΑΣ-1.unit.tests.'))
+
     def test_hostname_from_fqdn(self):
         zone = Zone('unit.tests.', [])
         for hostname, fqdn in (
@@ -65,6 +85,9 @@ class TestZone(TestCase):
             ('xn--dj-kia8a.foo', 'xn--dj-kia8a.foo.unit.tests'),
             ('bar.xn--dj-kia8a', 'bar.xn--dj-kia8a.unit.tests'),
             ('bar.xn--dj-kia8a.foo', 'bar.xn--dj-kia8a.foo.unit.tests'),
+            # case doesn't matter
+            ('foo', 'Foo.Unit.TESTS.'),
+            ('déjà', 'DÉJÀ.Unit.TESTS.'),
         ):
             self.assertEqual(hostname, zone.hostname_from_fqdn(fqdn))
 
@@ -308,6 +331,13 @@ class TestZone(TestCase):
         self.assertFalse(zone.owns('A', 'foo-unit.tests.'))
         # we do something that ends with the sub-zone, but isn't at a boundary
         self.assertTrue(zone.owns('A', 'foo-sub.unit.tests.'))
+
+        # case doesn't matter
+        self.assertTrue(zone.owns('A', 'Unit.TESTS.'))
+        self.assertTrue(zone.owns('A', 'WWW.Unit.TESTS'))
+        self.assertTrue(zone.owns('NS', 'SUB.Unit.TESTS.'))
+        self.assertFalse(zone.owns('A', 'SUB.Unit.TESTS.'))
+        self.assertFalse(zone.owns('A', 'www.SUB.Unit.TESTS.'))
 
     def test_sub_zones(self):
         # NS for exactly the sub is allowed
@@ -1090,6 +1120,44 @@ class TestZoneMergers(TestCase):
         zone = Zone('unit.tests.', [], mergers=[CaaMerger(), TxtMerger()])
         copy = zone.copy()
         self.assertEqual(['caa', 'txt'], sorted(m.id for m in copy.mergers))
+
+    def test_dnssec_default(self):
+        zone = Zone('unit.tests.', [])
+        self.assertEqual({}, zone.dnssec)
+        self.assertIsNone(zone.dnssec.get('enabled'))
+
+    def test_dnssec_copied(self):
+        dnssec = {'enabled': True}
+        zone = Zone('unit.tests.', [], dnssec=dnssec)
+        self.assertEqual({'enabled': True}, zone.dnssec)
+        self.assertIsNot(dnssec, zone.dnssec)
+        # mutating the caller's dict doesn't change the zone
+        dnssec['enabled'] = False
+        self.assertEqual({'enabled': True}, zone.dnssec)
+
+    def test_copy_preserves_dnssec(self):
+        zone = Zone('unit.tests.', [], dnssec={'enabled': False})
+        copy = zone.copy()
+        self.assertEqual({'enabled': False}, copy.dnssec)
+        # the copy has its own dict
+        self.assertIsNot(zone.dnssec, copy.dnssec)
+        copy.dnssec['enabled'] = True
+        self.assertEqual({'enabled': False}, zone.dnssec)
+
+    def test_dnssec_targets_not_shared(self):
+        dnssec = {'enabled': True, 'targets': ['signer']}
+        zone = Zone('unit.tests.', [], dnssec=dnssec)
+        # the zone has its own targets list, not the caller's
+        dnssec['targets'].append('caller')
+        self.assertEqual(['signer'], zone.dnssec['targets'])
+
+        # and so does a copy, not the source zone's
+        copy = zone.copy()
+        self.assertEqual({'enabled': True, 'targets': ['signer']}, copy.dnssec)
+        self.assertIsNot(zone.dnssec['targets'], copy.dnssec['targets'])
+        copy.dnssec['targets'].append('other')
+        self.assertEqual(['signer'], zone.dnssec['targets'])
+        self.assertEqual(['signer', 'caller'], dnssec['targets'])
 
     def test_caa_merge_with_best_practice_validators(self):
         # reproduces https://github.com/octodns/octodns/pull/1464 as
