@@ -411,14 +411,28 @@ class TestDnskeyValue(TestCase):
 
         self.assertEqual([1, 2, 4], sorted(DnskeyValue.MATCH_DS_DIGEST_TYPES))
 
-        # digest types that can't be computed can't be verified, whatever the
-        # rest says
+        # digest types that can't be computed can't be verified for the key's
+        # tag and algorithm, another key tag or algorithm is still no match
         for digest_type in (0, 3, 5, 6, 255):
             self.assertIsNone(
                 p256.matches_ds(
                     'example.net.',
                     ds(f'55648 13 {digest_type} {RFC6605_P256_DS}'),
                 )
+            )
+            self.assertIs(
+                False,
+                p256.matches_ds(
+                    'example.net.',
+                    ds(f'55649 13 {digest_type} {RFC6605_P256_DS}'),
+                ),
+            )
+            self.assertIs(
+                False,
+                p256.matches_ds(
+                    'example.net.',
+                    ds(f'55648 8 {digest_type} {RFC6605_P256_DS}'),
+                ),
             )
 
         # ds() still refuses SHA-1
