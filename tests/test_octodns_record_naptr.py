@@ -754,6 +754,26 @@ class TestRecordNaptr(TestCase):
                 ),
             )
 
+        # empty replacement
+        for replacement in ('', None):
+            self.assertEqual(
+                ['missing replacement'],
+                validate(
+                    NaptrValue,
+                    [
+                        {
+                            'order': 10,
+                            'preference': 20,
+                            'flags': 'U',
+                            'service': 'svc',
+                            'regexp': '!^.*$!sip:info@example.com!',
+                            'replacement': replacement,
+                        }
+                    ],
+                    'NAPTR',
+                ),
+            )
+
         # missing all fields
         self.assertEqual(
             [

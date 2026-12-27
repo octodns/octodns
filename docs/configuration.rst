@@ -319,8 +319,8 @@ Validators active in ``strict`` only (stricter replacements):
 |                                | fingerprint must be hex; SHA-1/SHA-256 length         |
 |                                | enforced (RFC 4255/6594); replaces ``sshfp-value``    |
 +--------------------------------+-------------------------------------------------------+
-| ``uri-value-rfc``              | URI priority/weight uint16 [0, 65535] (RFC 7553 §4);  |
-|                                | replaces ``uri-value``                                |
+| ``uri-value-rfc``              | URI priority/weight uint16 [0, 65535]; target must    |
+|                                | not be empty (RFC 7553 §4); replaces ``uri-value``    |
 +--------------------------------+-------------------------------------------------------+
 | ``root-cname``                 | CNAME must not be at the zone apex                    |
 +--------------------------------+-------------------------------------------------------+

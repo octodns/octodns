@@ -104,6 +104,7 @@ class UriValueRfcValidator(ValueValidator):
 
     - ``priority`` must be an integer in [0, 65535] (uint16).
     - ``weight`` must be an integer in [0, 65535] (uint16).
+    - ``target`` must not be empty.
 
     Enabled as part of the ``strict`` validator set::
 
@@ -139,7 +140,7 @@ class UriValueRfcValidator(ValueValidator):
                                 validator_id=self.id,
                             )
                         )
-            if value.get('target') is None:
+            if not value.get('target'):
                 reasons.append(
                     ValidationReason('missing target', validator_id=self.id)
                 )
