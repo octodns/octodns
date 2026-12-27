@@ -257,6 +257,39 @@ class TestBaseProvider(TestCase):
             provider.plan(ignored)
         self.assertEqual('foo', str(ctx.exception))
 
+    def test_plan_skips_unmanaged_records_before_support_checks(self):
+        data = {'ttl': 30, 'type': 'A', 'value': '1.2.3.4'}
+
+        class Provider(HelperProvider):
+            def populate(self, zone, target=False, lenient=False):
+                zone.add_record(Record.new(zone, 'a', data))
+                return True
+
+            def _process_desired_zone(self, desired):
+                for record in desired.records:
+                    self.supports_warn_or_except(
+                        'unsupported', 'omitting record'
+                    )
+                    desired.remove_record(record)
+                return desired
+
+        provider = Provider()
+        for options in (
+            {'ignored': True},
+            {'excluded': ['test']},
+            {'included': ['other']},
+        ):
+            with self.subTest(options=options):
+                zone = Zone('unit.tests.', [])
+                zone.add_record(
+                    Record.new(zone, 'a', dict(data, octodns=options))
+                )
+                provider.strict_supports = True
+                self.assertIsNone(provider.plan(zone))
+                provider.strict_supports = False
+                self.assertIsNone(provider.plan(zone))
+                self.assertEqual(1, len(zone.records))
+
     def test_plan_with_unsupported_type(self):
         zone = Zone('unit.tests.', [])
 

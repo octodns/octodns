@@ -1099,7 +1099,20 @@ class BaseProvider(BaseSource):
         if dnssec_targets is not None and self.id not in dnssec_targets:
             desired.dnssec = {}
 
+        unmanaged = [
+            record
+            for record in desired.records
+            if record.ignored
+            or self.id in record.excluded
+            or (record.included and self.id not in record.included)
+        ]
+        for record in unmanaged:
+            desired.remove_record(record)
+
         desired = self._process_desired_zone(desired)
+
+        for record in unmanaged:
+            desired.add_record(record, lenient=True)
 
         existing = self._process_existing_zone(
             existing, desired, lenient=lenient
