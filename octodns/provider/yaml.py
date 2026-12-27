@@ -187,7 +187,7 @@ and internally (with the custom overrides) with
 
 import logging
 from collections import defaultdict
-from os import listdir, makedirs
+from os import listdir, makedirs, remove
 from os.path import isdir, isfile, join, split
 
 from ..deprecation import deprecated
@@ -521,6 +521,23 @@ class YamlProvider(BaseProvider):
                 )
                 with open(filename, 'w') as fh:
                     safe_dump(catchall, fh, order_mode=self.order_mode)
+
+            # populate loads every file in the directory, so the ones that no
+            # longer have any records have to go
+            for change in changes:
+                record = change.record.decoded_name
+                if record in data:
+                    continue
+                if self.split_catchall and record in self.CATCHALL_RECORD_NAMES:
+                    if catchall:
+                        continue
+                    record = f'${decoded_name}'
+                # the same filename it was written to above
+                filename = record.replace('/', '%2F')
+                filename = join(directory, f'{filename}.yaml')
+                if isfile(filename):
+                    self.log.debug('_apply:   removing filename=%s', filename)
+                    remove(filename)
 
         else:
             # single large file
