@@ -290,7 +290,7 @@ Validators active in ``strict`` only (stricter replacements):
 | ``srv-name-rfc``               | SRV name strict per RFC 2782 + RFC 6335 §5.1;         |
 |                                | replaces ``srv-name``                                 |
 +--------------------------------+-------------------------------------------------------+
-| ``srv-value-rfc``              | SRV rdata strict per RFC 2782 (range, null target);   |
+| ``srv-value-rfc``              | SRV rdata strict per RFC 2782 (fields, null target);  |
 |                                | replaces ``srv-value``                                |
 +--------------------------------+-------------------------------------------------------+
 | ``uri-name-rfc``               | URI name strict per RFC 7553 §4.1 (RFC 6335 and       |
@@ -319,8 +319,8 @@ Validators active in ``strict`` only (stricter replacements):
 |                                | fingerprint must be hex; SHA-1/SHA-256 length         |
 |                                | enforced (RFC 4255/6594); replaces ``sshfp-value``    |
 +--------------------------------+-------------------------------------------------------+
-| ``uri-value-rfc``              | URI priority/weight uint16 [0, 65535] (RFC 7553 §4);  |
-|                                | replaces ``uri-value``                                |
+| ``uri-value-rfc``              | URI priority/weight uint16 [0, 65535]; target must    |
+|                                | not be empty (RFC 7553 §4); replaces ``uri-value``    |
 +--------------------------------+-------------------------------------------------------+
 | ``root-cname``                 | CNAME must not be at the zone apex                    |
 +--------------------------------+-------------------------------------------------------+

@@ -521,6 +521,14 @@ class TestRecordUri(TestCase):
             validate(UriValue, [{'priority': 1, 'weight': 2}], 'URI'),
         )
 
+        # empty target
+        self.assertEqual(
+            ['missing target'],
+            validate(
+                UriValue, [{'priority': 1, 'weight': 2, 'target': ''}], 'URI'
+            ),
+        )
+
         # missing all fields
         self.assertEqual(
             ['missing priority', 'missing weight', 'missing target'],

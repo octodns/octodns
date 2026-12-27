@@ -7,6 +7,7 @@ from itertools import product
 from logging import getLogger
 from re import compile as re_compile
 
+from ..idna import idna_encode
 from ..record import value_to_rdata_text
 from ..record.exception import ValidationError
 from .base import BaseProcessor
@@ -125,7 +126,8 @@ class _NameBaseFilter(_FilterProcessor):
             if pattern.startswith('/'):
                 regex.append(re_compile(pattern[1:-1]))
             else:
-                exact.add(pattern)
+                # record names are always lowercase and IDNA encoded
+                exact.add(idna_encode(pattern))
         self.exact = exact
         self.regex = regex
 

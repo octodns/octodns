@@ -754,6 +754,50 @@ class TestRecordNaptr(TestCase):
                 ),
             )
 
+        # empty replacement
+        for replacement in ('', None):
+            self.assertEqual(
+                ['missing replacement'],
+                validate(
+                    NaptrValue,
+                    [
+                        {
+                            'order': 10,
+                            'preference': 20,
+                            'flags': 'U',
+                            'service': 'svc',
+                            'regexp': '!^.*$!sip:info@example.com!',
+                            'replacement': replacement,
+                        }
+                    ],
+                    'NAPTR',
+                ),
+            )
+
+        # a str value, e.g. rdata text, is reported and doesn't raise
+        self.assertEqual(
+            [
+                'missing order',
+                'missing preference',
+                'missing flags',
+                'missing service',
+                'missing regexp',
+                'missing replacement',
+            ],
+            validate(NaptrValue, ['10 100 "S" "SIP+D2U" "" .'], 'NAPTR'),
+        )
+        # including one that contains the field name
+        self.assertEqual(
+            [
+                'missing order',
+                'missing preference',
+                'missing flags',
+                'missing service',
+                'missing regexp',
+            ],
+            validate(NaptrValue, ['replacement'], 'NAPTR'),
+        )
+
         # missing all fields
         self.assertEqual(
             [

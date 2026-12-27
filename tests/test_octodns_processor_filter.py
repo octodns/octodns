@@ -128,6 +128,23 @@ class TestNameAllowListFilter(TestCase):
         self.assertEqual(1, len(filtered.records))
         self.assertEqual(['matches'], [r.name for r in filtered.records])
 
+    def test_exact_case_and_idna(self):
+        zone = Zone('unit.tests.', [])
+        for name in ('www', 'münchen', '*.zürich', 'other'):
+            zone.add_record(
+                Record.new(
+                    zone, name, {'type': 'A', 'ttl': 42, 'value': '1.2.3.4'}
+                )
+            )
+        names = ('WWW', 'München', '*.xn--zrich-kva')
+
+        allows = NameAllowlistFilter('exact', names)
+        filtered = allows.process_source_zone(zone.copy(), None)
+        self.assertEqual(
+            ['*.zürich', 'münchen', 'www'],
+            sorted(r.decoded_name for r in filtered.records),
+        )
+
     def test_regex(self):
         allows = NameAllowlistFilter('exact', ('/^start-.+-end$/',))
 
@@ -168,6 +185,22 @@ class TestNameRejectListFilter(TestCase):
         self.assertEqual(
             ['doesnt', 'start-a3b444c-end', 'start-f43ad96-end'],
             sorted([r.name for r in filtered.records]),
+        )
+
+    def test_exact_case_and_idna(self):
+        zone = Zone('unit.tests.', [])
+        for name in ('www', 'münchen', '*.zürich', 'other'):
+            zone.add_record(
+                Record.new(
+                    zone, name, {'type': 'A', 'ttl': 42, 'value': '1.2.3.4'}
+                )
+            )
+        names = ('WWW', 'München', '*.xn--zrich-kva')
+
+        rejects = NameRejectlistFilter('exact', names)
+        filtered = rejects.process_source_zone(zone.copy(), None)
+        self.assertEqual(
+            ['other'], sorted(r.decoded_name for r in filtered.records)
         )
 
     def test_regex(self):
