@@ -174,8 +174,9 @@ You can write a SvcParam by name or as ``keyNNNNN``. The value of a
 section 2.1. When the key has a registered name, octoDNS converts it to the
 named form, so that both spellings are the same key: ``key7`` becomes
 ``dohpath``, and ``key1: "\x02h2"`` becomes ``alpn: [h2]``. A ``keyNNNNN`` that
-has no registered name, or whose value isn't valid for the registered key, is
-kept as written, without any leading zeros. Text is encoded as UTF-8. Write an
+has no registered name, or whose octets can't be decoded as the registered
+key's wire format, is kept as written, without any leading zeros. A converted
+value gets the named key's validation. Text is encoded as UTF-8. Write an
 octet that isn't part of valid UTF-8 as ``\udcNN``, where ``NN`` is its hex
 value: port 443 is ``key3: "\x01\udcbb"``.
 

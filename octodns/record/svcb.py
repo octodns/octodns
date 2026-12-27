@@ -836,7 +836,7 @@ class _SvcbValueBase(EqualityTupleMixin, dict):
         SvcParam values are unquoted and unescaped per RFC 9460 Appendix A, the
         returned ``svcparams`` hold the decoded values. SvcParams written as
         ``keyNNNNN`` are converted to their registered name and value when the
-        key has one and the value is valid for it.
+        key has one and the octets can be decoded as its wire format.
 
         :param str value: RDATA in DNS master-file presentation format
         :returns: octoDNS internal-format SVCB/HTTPS field mapping
