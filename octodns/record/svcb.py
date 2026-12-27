@@ -1,8 +1,10 @@
 #
 # This file describes the SVCB records as defined in RFC 9460
-# It also supports the 'ech' SvcParam as defined in draft-ietf-tls-svcb-ech-02
+# It also supports the 'ech' SvcParam as defined in draft-ietf-tls-svcb-ech-02,
+# 'dohpath' as defined in RFC 9461, and 'ohttp' as defined in RFC 9540
 #
 
+import re
 from base64 import b64decode
 from ipaddress import AddressValueError, IPv4Address, IPv6Address
 
@@ -25,6 +27,11 @@ from .validator import (
 )
 
 SUPPORTED_PARAMS = {}
+
+# an RFC 6570 expression with a variable named `dns`, e.g. `{?dns}`
+_dohpath_dns_variable_re = re.compile(
+    r'\{[+#./;?&]?(?:[^{},]*,)*dns(?::\d+|\*)?(?:,[^{}]*)?\}'
+)
 
 
 def validate_svcparam_port(svcparamvalue, validator_id=None):
@@ -138,6 +145,32 @@ def validate_svcparam_ech(svcparamvalue, validator_id=None):
             )
         ]
     return []
+
+
+def validate_svcparam_dohpath(svcparamvalue, validator_id=None):
+    # cc https://datatracker.ietf.org/doc/html/rfc9461#name-new-svcparamkey-dohpath
+    if not isinstance(svcparamvalue, str):
+        return [
+            ValidationReason(
+                'dohpath is not a string', validator_id=validator_id
+            )
+        ]
+    reasons = []
+    if not svcparamvalue.startswith('/'):
+        reasons.append(
+            ValidationReason(
+                f'dohpath "{svcparamvalue}" does not start with "/"',
+                validator_id=validator_id,
+            )
+        )
+    if not _dohpath_dns_variable_re.search(svcparamvalue):
+        reasons.append(
+            ValidationReason(
+                f'dohpath "{svcparamvalue}" does not contain a "dns" variable',
+                validator_id=validator_id,
+            )
+        )
+    return reasons
 
 
 def validate_svckey_number(paramkey, validator_id=None):
@@ -338,9 +371,10 @@ def _svcparam_parser(paramkey):
 
 
 def svcparamkeysort(svcparamkey):
-    if svcparamkey.startswith('key'):
+    if svcparamkey.startswith('key') and svcparamkey[3:].isdecimal():
         return int(svcparamkey[3:])
-    return SUPPORTED_PARAMS[svcparamkey]['key_num']
+    # unknown keys are possible with lenient, sort them after all others
+    return SUPPORTED_PARAMS.get(svcparamkey, {}).get('key_num', 65536)
 
 
 # cc https://datatracker.ietf.org/doc/html/rfc9460#keys
@@ -368,6 +402,8 @@ SUPPORTED_PARAMS = {
         'from_rdata_text': _svcparamvalue_list_from_rdata_text,
     },
     'ech': {'key_num': 5, 'validate': validate_svcparam_ech},
+    'dohpath': {'key_num': 7, 'validate': validate_svcparam_dohpath},
+    'ohttp': {'key_num': 8, 'has_arg': False},
 }
 
 

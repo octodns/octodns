@@ -274,6 +274,70 @@ class TestRecordSvcb(TestCase):
         )
         self.assertEqual(f'1 svcb.unit.tests. ech={ech}', value.to_rdata_text())
 
+    def test_svcb_value_rdata_text_dohpath_ohttp(self):
+        # dnspython quotes values, and renders key7 and key8 with these names
+        rdata = '1 svcb.unit.tests. alpn="h2,h3" dohpath="/dns-query{?dns}" ohttp key3333="foobar"'
+        value = SvcbValue.from_rdata_text(rdata)
+        self.assertEqual(
+            {
+                'svcpriority': 1,
+                'targetname': 'svcb.unit.tests.',
+                'svcparams': {
+                    'alpn': ['h2', 'h3'],
+                    'dohpath': '/dns-query{?dns}',
+                    'ohttp': None,
+                    'key3333': 'foobar',
+                },
+            },
+            value,
+        )
+        record = Record.new(
+            self.zone, 'foo', {'type': 'SVCB', 'ttl': 600, 'value': value}
+        )
+        self.assertEqual(
+            rdata.replace('"', ''), record.values[0].to_rdata_text()
+        )
+
+        # they can be mandatory, and are sorted by their key numbers
+        value['svcparams'] = {
+            'key9': 'foo',
+            'ohttp': None,
+            'dohpath': '/{?dns}',
+            'ipv6hint': ['2001:db8::1'],
+            'mandatory': ['ohttp', 'dohpath'],
+        }
+        record = Record.new(
+            self.zone, 'foo', {'type': 'SVCB', 'ttl': 600, 'value': value}
+        )
+        self.assertEqual(
+            '1 svcb.unit.tests. mandatory=ohttp,dohpath ipv6hint=2001:db8::1 dohpath=/{?dns} ohttp key9=foo',
+            record.values[0].to_rdata_text(),
+        )
+
+    def test_svcb_value_unknown_svcparam_lenient(self):
+        # an unknown SvcParam comes after the ones that have a key number
+        value = {
+            'svcpriority': 1,
+            'targetname': 'svcb.unit.tests.',
+            'svcparams': {
+                'nope': 'foo',
+                'keyfoo': 'baz',
+                'key3333': 'bar',
+                'port': 8080,
+            },
+        }
+        record = Record.new(
+            self.zone,
+            'foo',
+            {'type': 'SVCB', 'ttl': 600, 'value': value},
+            lenient=True,
+        )
+        self.assertEqual(
+            '1 svcb.unit.tests. port=8080 key3333=bar nope=foo keyfoo=baz',
+            record.values[0].to_rdata_text(),
+        )
+        self.assertIn('nope=foo', repr(record))
+
     def test_svcb_value_rdata_text_equals_in_value(self):
         # only the first `=` separates the key from the value, any others are
         # part of the value
@@ -1137,6 +1201,49 @@ class TestRecordSvcb(TestCase):
                 'SvcParam key "keyXXX" has wrong format',
             ],
             ctx.exception.reasons,
+        )
+
+    def test_validation_dohpath_ohttp(self):
+        def new(svcparams):
+            return Record.new(
+                self.zone,
+                'foo',
+                {
+                    'type': 'SVCB',
+                    'ttl': 600,
+                    'value': {
+                        'svcpriority': 1,
+                        'targetname': 'foo.bar.com.',
+                        'svcparams': svcparams,
+                    },
+                },
+            )
+
+        def reasons(svcparams):
+            with self.assertRaises(ValidationError) as ctx:
+                new(svcparams)
+            return ctx.exception.reasons
+
+        self.assertEqual(
+            ['dohpath "dns-query{?dns}" does not start with "/"'],
+            reasons({'dohpath': 'dns-query{?dns}'}),
+        )
+        for value in ('/dns-query', '/q{?other}', '/q{?foo.dns}', '/q{?dns2}'):
+            self.assertEqual(
+                [f'dohpath "{value}" does not contain a "dns" variable'],
+                reasons({'dohpath': value}),
+            )
+        for value in (None, 42, ['/dns-query{?dns}']):
+            self.assertEqual(
+                ['dohpath is not a string'], reasons({'dohpath': value})
+            )
+        # any RFC 6570 expression with the variable will do
+        for value in ('/{dns}', '/q{?dns}', '/q{?foo,dns}', '/q{&dns,foo}'):
+            record = new({'dohpath': value})
+            self.assertEqual({'dohpath': value}, record.values[0].svcparams)
+        self.assertEqual(
+            ['SvcParam ohttp has value when it should not'],
+            reasons({'ohttp': 'foobar'}),
         )
 
     def test_validation_ech(self):
