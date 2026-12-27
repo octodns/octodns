@@ -577,7 +577,8 @@ class BaseProvider(BaseSource):
           :attr:`DnssecOperation.STOP_SIGNING <octodns.provider.base.DnssecOperation.STOP_SIGNING>` while ``parent_ds_seen`` is True.
           Signing stops in a later sync, once the provider no longer sees a
           DS for the zone at its parent. :attr:`DnssecOperation.WITHDRAW_DS <octodns.provider.base.DnssecOperation.WITHDRAW_DS>` is
-          still planned while it's True.
+          still planned while it's True. ``--dnssec-force-disable`` doesn't
+          override this hold, the provider itself reports the DS.
 
         Providers may override this to plan their own sequence. A
         provider-side precondition for enabling, e.g. a server capability or
