@@ -33,6 +33,10 @@ _dohpath_dns_variable_re = re.compile(
     r'\{[+#./;?&]?(?:[^{},]*,)*dns(?::\d+|\*)?(?:,[^{}]*)?\}'
 )
 
+# the generic form of a SvcParamKey. Key numbers have at most 5 digits, anything
+# longer can't be a registered key
+_generic_svcparamkey_re = re.compile(r'key0*([0-9]{1,5})')
+
 
 def validate_svcparam_port(svcparamvalue, validator_id=None):
     reasons = []
@@ -370,6 +374,52 @@ def _svcparam_parser(paramkey):
     return parser
 
 
+def _canonical_svcparamkey(key):
+    '''Map a generic ``keyNNNNN`` SvcParamKey to its registered name.
+
+    Both spellings are the same key on the wire.
+
+    :param key: SvcParamKey as written
+    :returns: the name of the ``SUPPORTED_PARAMS`` entry with that key number,
+              ``keyN`` without leading zeros if there isn't one, or ``key``
+              unchanged if it isn't in the generic form
+    '''
+    match = (
+        _generic_svcparamkey_re.fullmatch(key) if isinstance(key, str) else None
+    )
+    if match:
+        key_num = int(match[1])
+        # searched on every call since 3rd-parties can register params at any
+        # time
+        for name, param in SUPPORTED_PARAMS.items():
+            if param.get('key_num') == key_num:
+                return name
+        # no registered name, drop any leading zeros so there's one spelling
+        return f'key{key_num}'
+    return key
+
+
+def _canonical_svcparams(svcparams):
+    '''Copy svcparams, using registered names for keys and mandatory items.
+
+    When a key is present in both spellings, which validation rejects but
+    lenient allows, the value written with the registered name is used.
+
+    :param dict svcparams: svcparams with keys in either spelling
+    :returns: svcparams with canonical keys, in the same order
+    :rtype: dict
+    '''
+    canonical = {}
+    for key, value in svcparams.items():
+        name = _canonical_svcparamkey(key)
+        if name != key and name in svcparams:
+            continue
+        if name == 'mandatory' and isinstance(value, list):
+            value = [_canonical_svcparamkey(item) for item in value]
+        canonical[name] = value
+    return canonical
+
+
 def svcparamkeysort(svcparamkey):
     if svcparamkey.startswith('key') and svcparamkey[3:].isdecimal():
         return int(svcparamkey[3:])
@@ -460,7 +510,17 @@ class SvcbValueValidator(ValueValidator):
                             validator_id=self.id,
                         )
                     )
-                for svcparamkey, svcparamvalue in svcparams.items():
+                spellings = {}
+                for spelling, svcparamvalue in svcparams.items():
+                    svcparamkey = _canonical_svcparamkey(spelling)
+                    first = spellings.setdefault(svcparamkey, spelling)
+                    if first != spelling:
+                        reasons.append(
+                            ValidationReason(
+                                f'SvcParam {svcparamkey} is specified twice, as "{first}" and "{spelling}"',
+                                validator_id=self.id,
+                            )
+                        )
                     # XXX: Should we test for keys existing when set in 'mandatory'?
                     if svcparamkey.startswith('key'):
                         reasons += validate_svckey_number(
@@ -518,7 +578,8 @@ class _SvcbValueBase(EqualityTupleMixin, dict):
         '''Parse SVCB/HTTPS RDATA presentation text into internal field data.
 
         SvcParam values are unquoted and unescaped per RFC 9460 Appendix A, the
-        returned ``svcparams`` hold the decoded values.
+        returned ``svcparams`` hold the decoded values. Keys written as
+        ``keyNNNNN`` are returned as their registered name, if they have one.
 
         :param str value: RDATA in DNS master-file presentation format
         :returns: octoDNS internal-format SVCB/HTTPS field mapping
@@ -537,6 +598,7 @@ class _SvcbValueBase(EqualityTupleMixin, dict):
         params = dict()
         for svcparam in svcparams:
             paramkey, *paramvalue = svcparam.split('=', maxsplit=1)
+            paramkey = _canonical_svcparamkey(paramkey)
             if paramkey in params.keys():
                 raise RdataParseError(f'{paramkey} is specified twice')
             if len(paramvalue) != 0:
@@ -550,7 +612,8 @@ class _SvcbValueBase(EqualityTupleMixin, dict):
         return {
             'svcpriority': svcpriority,
             'targetname': targetname,
-            'svcparams': params,
+            # the keys already are canonical, but mandatory's items may not be
+            'svcparams': _canonical_svcparams(params),
         }
 
     @classmethod
@@ -562,7 +625,9 @@ class _SvcbValueBase(EqualityTupleMixin, dict):
             {
                 'svcpriority': int(value['svcpriority']),
                 'targetname': idna_encode(value['targetname']),
-                'svcparams': value.get('svcparams', dict()),
+                'svcparams': _canonical_svcparams(
+                    value.get('svcparams', dict())
+                ),
             }
         )
 
@@ -588,7 +653,7 @@ class _SvcbValueBase(EqualityTupleMixin, dict):
 
     @svcparams.setter
     def svcparams(self, value):
-        self['svcparams'] = value
+        self['svcparams'] = _canonical_svcparams(value)
 
     @classmethod
     def parse_rdata_text(cls, value):

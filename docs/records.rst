@@ -169,6 +169,10 @@ such as ``alpn`` as a YAML list, and don't escape commas in its items.
 ``to_rdata_text()`` adds the quoting and escaping that RFC 9460 requires, and
 ``from_rdata_text()`` removes it.
 
+You can write a SvcParam by name or as ``keyNNNNN``. octoDNS treats the two as
+the same key and uses the registered name, so ``key7`` becomes ``dohpath``. A
+``keyNNNNN`` with no registered name is kept, without any leading zeros.
+
 For a provider whose API takes the priority, target, and SvcParams as separate
 fields, ``value.svcparams_to_rdata_text()`` renders only the SvcParams, with
 the same quoting and escaping.
