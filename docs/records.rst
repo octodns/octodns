@@ -162,8 +162,10 @@ ambiguity.
 SvcParam values in SVCB and HTTPS records
 +++++++++++++++++++++++++++++++++++++++++
 
-In octoDNS internal format, ``svcparams`` values are the literal, decoded
-values. Write ``/q{;dns}``, not ``"/q{;dns}"`` or ``/q{\;dns}``.
+In octoDNS internal format, ``svcparams`` values are the literal data. Don't
+add DNS quoting or backslash escapes: a quote character or a backslash in a
+value, as in ``/q{\;dns}``, is published as part of the value. Write a list
+such as ``alpn`` as a YAML list, and don't escape commas in its items.
 ``to_rdata_text()`` adds the quoting and escaping that RFC 9460 requires, and
 ``from_rdata_text()`` removes it.
 

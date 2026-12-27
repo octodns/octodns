@@ -3,6 +3,7 @@
 #
 
 import warnings
+from io import StringIO
 from unittest import TestCase
 
 from dns.rdata import from_text as dns_rdata_from_text
@@ -22,6 +23,7 @@ from octodns.record.svcb import (
     parse_rdata_text_svcparamvalue_list,
     validate_svcparam_alpn,
 )
+from octodns.yaml import safe_dump, safe_load
 from octodns.zone import Zone
 
 
@@ -149,10 +151,18 @@ class TestRecordSvcb(TestCase):
         self.assertEqual([], [str(w.message) for w in caught])
 
     def test_parse_rdata_text_svcparamvalue_list_alias(self):
-        # identity, so the 1.x alias can't drift into a divergent copy
-        self.assertIs(
-            _svcparamvalue_list_from_rdata_text,
-            parse_rdata_text_svcparamvalue_list,
+        # the 1.x alias splits the same way, and still unquotes raw
+        # presentation text for anything calling it directly
+        for value in ('h2,h3', r'f\\oo\,bar,h2', ''):
+            self.assertEqual(
+                _svcparamvalue_list_from_rdata_text(value),
+                parse_rdata_text_svcparamvalue_list(value),
+            )
+        self.assertEqual(
+            ['h2', 'h3'], parse_rdata_text_svcparamvalue_list('"h2,h3"')
+        )
+        self.assertEqual(
+            ['h2', 'h3'], parse_rdata_text_svcparamvalue_list("'h2,h3'")
         )
 
     def test_svcb_value_rdata_text(self):
@@ -473,6 +483,17 @@ class TestRecordSvcb(TestCase):
         self.assertNotEqual(value(['f,oo', 'h2']), value(['f', 'oo', 'h2']))
         self.assertNotEqual(value(['f\\', 'oo']), value(['f,oo']))
 
+    def test_svcparams_non_utf8_yaml_round_trip(self):
+        # octets that aren't valid UTF-8 survive a trip through YAML
+        data = SvcbValue.from_rdata_text(r'1 . key667="hello\210qoo"')
+        buf = StringIO()
+        safe_dump({'value': data}, buf)
+        loaded = safe_load(buf.getvalue())['value']
+        self.assertEqual(data, loaded)
+        self.assertEqual(
+            r'1 . key667="hello\210qoo"', SvcbValue(loaded).to_rdata_text()
+        )
+
     def test_svcparams_empty_value_equality(self):
         def value(key667):
             return SvcbValue(
@@ -485,6 +506,12 @@ class TestRecordSvcb(TestCase):
 
         # the same on the wire, nameservers render `key667=""` as `key667`
         self.assertEqual(value(''), value(None))
+        # as are empty lists, which also render as `key667=""`
+        for empty in ([], ['']):
+            self.assertEqual(value(empty), value(''))
+            self.assertEqual(value(empty), value(None))
+            self.assertEqual('1 . key667=""', value(empty).to_rdata_text())
+        self.assertNotEqual(value(['x']), value(''))
         self.assertNotEqual(value(''), value('x'))
         self.assertNotEqual(value(None), value('x'))
         self.assertEqual(

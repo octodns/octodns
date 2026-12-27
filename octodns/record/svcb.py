@@ -302,8 +302,11 @@ def _svcparamvalue_list_from_rdata_text(svcparamvalue):
 
 # ``SUPPORTED_PARAMS`` is the extension point 3rd-parties use to register
 # custom svcparams, so the pre-1.22.0 name is retained as an alias throughout
-# 1.x. It will be removed in 2.0.
-parse_rdata_text_svcparamvalue_list = _svcparamvalue_list_from_rdata_text
+# 1.x. It will be removed in 2.0. It has always been handed, and unquoted, the
+# raw presentation text, so it keeps doing that for anything calling it
+# directly. Stripping quotes from an already decoded value is harmless.
+def parse_rdata_text_svcparamvalue_list(svcparamvalue):
+    return _svcparamvalue_list_from_rdata_text(unquote(svcparamvalue))
 
 
 def _svcparam_parser(paramkey):
@@ -587,11 +590,10 @@ class _SvcbValueBase(EqualityTupleMixin, dict):
         for svcparamkey, svcparamvalue in self.svcparams.items():
             # an empty value and no value are the same thing on the wire, and
             # nameservers render both as the bare key
+            if isinstance(svcparamvalue, list):
+                svcparamvalue = _join_list(svcparamvalue)
             if svcparamvalue is not None and svcparamvalue != '':
-                if isinstance(svcparamvalue, list):
-                    params.append(f'{svcparamkey}={_join_list(svcparamvalue)}')
-                else:
-                    params.append(f'{svcparamkey}={svcparamvalue}')
+                params.append(f'{svcparamkey}={svcparamvalue}')
             else:
                 params.append(f'{svcparamkey}')
         # sorted so that ordering/equality don't depend on svcparams
