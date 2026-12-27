@@ -532,7 +532,9 @@ class YamlProvider(BaseProvider):
                     if catchall:
                         continue
                     record = f'${decoded_name}'
-                filename = join(directory, f'{record}.yaml')
+                # the same filename it was written to above
+                filename = record.replace('/', '%2F')
+                filename = join(directory, f'{filename}.yaml')
                 if isfile(filename):
                     self.log.debug('_apply:   removing filename=%s', filename)
                     remove(filename)

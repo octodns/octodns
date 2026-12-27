@@ -1018,6 +1018,44 @@ class TestSplitYamlProvider(TestCase):
                 ),
             )
 
+    def test_deletes_remove_files_slash_in_names(self):
+        # RFC 2317, a / is %2F in the filenames
+        zone_name = '0/25.2.0.192.in-addr.arpa.'
+        root = ('', 'TXT', 'hello')
+        wildcard = ('*', 'TXT', 'hello')
+        delegation = ('0/26', 'NS', 'ns3.unit.tests.')
+        ptr = ('1', 'PTR', 'www.unit.tests.')
+
+        with TemporaryDirectory() as td:
+            provider = YamlProvider('test', td.dirname, split_extension='.tst')
+            for records, expected in (
+                (
+                    (root, wildcard, delegation, ptr),
+                    [
+                        '$0%2F25.2.0.192.in-addr.arpa.yaml',
+                        '0%2F26.yaml',
+                        '1.yaml',
+                    ],
+                ),
+                # the catchall and the name with a /
+                ((ptr,), ['1.yaml']),
+            ):
+                desired = Zone(zone_name, [])
+                for name, _type, value in records:
+                    data = {'type': _type, 'ttl': 60, 'value': value}
+                    desired.add_record(Record.new(desired, name, data))
+                provider.apply(provider.plan(desired))
+                self.assertEqual(
+                    expected,
+                    sorted(
+                        listdir(
+                            join(td.dirname, '0/25.2.0.192.in-addr.arpa.tst')
+                        )
+                    ),
+                )
+                # nothing left to do
+                self.assertIsNone(provider.plan(desired))
+
     def test_unsorted(self):
         source = SplitYamlProvider(
             'test', join(dirname(__file__), 'config/split'), extension='.tst'
