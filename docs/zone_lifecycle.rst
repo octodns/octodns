@@ -111,9 +111,10 @@ Planning Phase
   * This is decided from the record's flags before desired zone processing, so
     later steps can't cause a change to a record with the same name and type
     as an unmanaged one
-  * A record of another type that a processor puts in its place is planned like
-    any other record, so such a processor should carry the flags over or skip
-    records the target doesn't manage
+  * A record of another type that a processor puts in its place is still
+    planned, but the delete of the original is dropped, so the two can conflict
+    in the target. Such a processor should carry the flags over or skip records
+    the target doesn't manage
   * Processors that modify the plan run after this step
 
 * **Meta changes**: The target provider's
