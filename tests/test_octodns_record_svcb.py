@@ -604,6 +604,12 @@ class TestRecordSvcb(TestCase):
                         value = str(value)
                     self.assertEqual(value, got)
 
+    def test_svcparam_value_to_rdata_text_none(self):
+        # no value means the key alone, there's nothing to render
+        for quote in (False, True):
+            with self.assertRaises(ValueError):
+                svcparam_value_to_rdata_text(None, quote=quote)
+
     def test_svcparams_list_non_string_items(self):
         def value(svcparams):
             return SvcbValue(

@@ -345,14 +345,19 @@ def svcparam_value_to_rdata_text(svcparamvalue, quote=False):
     it in a specific form.
 
     :param svcparamvalue: octoDNS internal-format value, a list for list
-                          params. Must not be ``None``, a param with no value
-                          is rendered as its key alone.
+                          params
     :param bool quote: double-quote the value even when it doesn't need it.
                        By default only values that need quoting get it.
     :returns: the value quoted and escaped per RFC 9460 Appendix A, with list
               items escaped and joined per Appendix A.1
     :rtype: str
+    :raises ValueError: if ``svcparamvalue`` is ``None``. A param with no value
+                        is rendered as its key alone, with no ``=``.
     '''
+    if svcparamvalue is None:
+        raise ValueError(
+            'a SvcParam with no value is rendered as its key alone'
+        )
     if isinstance(svcparamvalue, list):
         svcparamvalue = _join_list(svcparamvalue)
     return _charstring_encode(svcparamvalue, quote=quote)
@@ -604,6 +609,15 @@ def _comparable_list(svcparamkey, items):
 
 
 def svcparamkeysort(svcparamkey):
+    '''Sort key that orders SvcParamKeys by key number, as on the wire.
+
+    Use it as the ``key`` for ``sorted``, the way `svcparams_to_rdata_text`
+    does, when building SvcParams text or ordering the items of ``mandatory``.
+
+    :param str svcparamkey: registered name or generic ``keyNNNNN``
+    :returns: the key number, or 65536 for a key that's neither
+    :rtype: int
+    '''
     if svcparamkey.startswith('key') and svcparamkey[3:].isdecimal():
         return int(svcparamkey[3:])
     # unknown keys are possible with lenient, sort them after all others
