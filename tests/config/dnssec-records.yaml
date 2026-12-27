@@ -1,0 +1,140 @@
+providers:
+  in:
+    class: octodns.provider.yaml.YamlProvider
+    directory: tests/config
+    ignore_missing_zones: true
+  signer:
+    class: helpers.DnssecProvider
+    dnssec_state:
+      dnssec.example.com.:
+        signing: true
+      a.b.example.com.:
+        signing: true
+      xn--dj-kia8a.example.com.:
+        signing: true
+      orphan.example.net.:
+        signing: true
+      test.:
+        signing: true
+      dynamic.tests.:
+        signing: true
+      # not signing yet
+      pending.example.com.:
+        signing: false
+    dnssec_keys:
+      dnssec.example.com.:
+        - dnskey: 256 3 13 GojIhhXUN/u4v54ZQqGSnyhWJwaubCvTmeexv7bR6edbkrSqQpF64cYbcB7wNcP+e+MAnLr+Wi9xMWyQLc8NAA==
+          state: active
+        - dnskey: 257 3 13 GojIhhXUN/u4v54ZQqGSnyhWJwaubCvTmeexv7bR6edbkrSqQpF64cYbcB7wNcP+e+MAnLr+Wi9xMWyQLc8NAA==
+          state: active
+      a.b.example.com.:
+        - dnskey: 257 3 13 GojIhhXUN/u4v54ZQqGSnyhWJwaubCvTmeexv7bR6edbkrSqQpF64cYbcB7wNcP+e+MAnLr+Wi9xMWyQLc8NAA==
+          state: active
+        # a key the provider only reports DS records for, one of them SHA-1
+        - ds:
+            - 3000 13 1 1111111111111111111111111111111111111111
+            - 3000 13 2 2222222222222222222222222222222222222222222222222222222222222222
+          state: active
+        - ds:
+            - 2000 13 2 3333333333333333333333333333333333333333333333333333333333333333
+          state: retired
+      xn--dj-kia8a.example.com.:
+        - dnskey: 257 3 13 GojIhhXUN/u4v54ZQqGSnyhWJwaubCvTmeexv7bR6edbkrSqQpF64cYbcB7wNcP+e+MAnLr+Wi9xMWyQLc8NAA==
+          state: active
+      orphan.example.net.:
+        - dnskey: 257 3 13 GojIhhXUN/u4v54ZQqGSnyhWJwaubCvTmeexv7bR6edbkrSqQpF64cYbcB7wNcP+e+MAnLr+Wi9xMWyQLc8NAA==
+          state: active
+      test.:
+        - dnskey: 257 3 13 GojIhhXUN/u4v54ZQqGSnyhWJwaubCvTmeexv7bR6edbkrSqQpF64cYbcB7wNcP+e+MAnLr+Wi9xMWyQLc8NAA==
+          state: active
+      dynamic.tests.:
+        - dnskey: 257 3 13 GojIhhXUN/u4v54ZQqGSnyhWJwaubCvTmeexv7bR6edbkrSqQpF64cYbcB7wNcP+e+MAnLr+Wi9xMWyQLc8NAA==
+          state: active
+      pending.example.com.:
+        - dnskey: 257 3 13 GojIhhXUN/u4v54ZQqGSnyhWJwaubCvTmeexv7bR6edbkrSqQpF64cYbcB7wNcP+e+MAnLr+Wi9xMWyQLc8NAA==
+          state: published
+  plain:
+    class: helpers.PlannableProvider
+zones:
+  # the parents, not signed
+  example.com.:
+    sources:
+      - in
+    targets:
+      - plain
+  tests.:
+    sources:
+      - in
+    targets:
+      - plain
+
+  # its parent, example.com., is configured
+  dnssec.example.com.:
+    dnssec:
+      enabled: true
+    sources:
+      - in
+    targets:
+      - signer
+
+  # b.example.com. isn't configured, example.com. is
+  a.b.example.com.:
+    dnssec:
+      enabled: true
+    sources:
+      - in
+    targets:
+      - signer
+
+  déjà.example.com.:
+    dnssec:
+      enabled: true
+    sources:
+      - in
+    targets:
+      - signer
+
+  pending.example.com.:
+    dnssec:
+      enabled: true
+    sources:
+      - in
+    targets:
+      - signer
+
+  # its parent, example.net., isn't configured
+  orphan.example.net.:
+    dnssec:
+      enabled: true
+    sources:
+      - in
+    targets:
+      - signer
+
+  # a top-level domain
+  test.:
+    dnssec:
+      enabled: true
+    sources:
+      - in
+    targets:
+      - signer
+
+  # no target can sign
+  nosigner.example.com.:
+    dnssec:
+      enabled: true
+    sources:
+      - in
+    targets:
+      - plain
+
+  # expands to dynamic.tests., its parent, tests., is configured
+  '*dynamic':
+    glob: dynamic.tests.
+    dnssec:
+      enabled: true
+    sources:
+      - in
+    targets:
+      - signer

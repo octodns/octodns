@@ -111,3 +111,24 @@ class TestTtlRestrictionFilter(TestCase):
             'low.unit.tests. ttl=0 not an allowed value, allowed_ttls={42, 300}',
             str(ctx.exception),
         )
+
+    def test_allowed_ttls_ignores_min_and_max(self):
+        zone = Zone('unit.tests.', [])
+        for name, ttl in (('static', 1209600), ('dynamic', 30)):
+            zone.add_record(
+                Record.new(
+                    zone, name, {'type': 'A', 'ttl': ttl, 'value': '1.2.3.4'}
+                )
+            )
+
+        # above the default max_ttl
+        restrictor = TtlRestrictionFilter('test', allowed_ttls=[30, 1209600])
+        restricted = restrictor.process_source_zone(zone, [])
+        self.assertEqual(zone.records, restricted.records)
+
+        # outside of the configured min_ttl and max_ttl
+        restrictor = TtlRestrictionFilter(
+            'test', min_ttl=60, max_ttl=3600, allowed_ttls=[30, 1209600]
+        )
+        restricted = restrictor.process_source_zone(zone, [])
+        self.assertEqual(zone.records, restricted.records)

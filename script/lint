@@ -17,4 +17,16 @@ if [ "$PRAGMA_COUNT" -ne "$PRAGMA_ALLOWED" ]; then
   exit 1
 fi
 
+# Tests must not touch the network, don't allow pytest-socket's guard to be
+# turned off or loosened
+SOCKET_OUTPUT=$(grep -r -I --line-number "enable_socket\|socket_enabled\|allow_hosts" tests/ || echo)
+SOCKET_COUNT=$(echo "$SOCKET_OUTPUT" | grep -c . || true)
+if [ "$SOCKET_COUNT" -ne 0 ]; then
+  echo "Found $SOCKET_COUNT uses of pytest-socket's enable_socket, socket_enabled, or allow_hosts (none allowed):"
+  echo "$SOCKET_OUTPUT"
+  echo "Tests must not use sockets or the network, mock the client or resolver instead."
+  echo "If asyncio's event loop is what needs a socket, use helpers.socketpair_only"
+  exit 1
+fi
+
 pyflakes $SOURCES

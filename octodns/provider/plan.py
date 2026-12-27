@@ -33,6 +33,49 @@ class TooMuchChange(UnsafePlan):
         super().__init__(msg)
 
 
+class DnssecDisableUnsafe(UnsafePlan):
+    def __init__(
+        self,
+        name,
+        ds=None,
+        error=None,
+        publisher=None,
+        remover=None,
+        reporter=None,
+    ):
+        if publisher is not None:
+            target, parent = publisher
+            why = f'the plan for {parent} on target {target} in this sync creates or updates DS records for it'
+        elif remover is not None:
+            target, parent = remover
+            why = (
+                f'the plan for {parent} on target {target} in this sync '
+                'removes its DS records, signing must wait until the DS is '
+                'gone from the parent and its TTL has expired: sync the DS '
+                'removal first, then disable signing in a later sync'
+            )
+        elif reporter is not None:
+            why = f'the provider for target {reporter} reports a DS record for it at its parent'
+        elif error is not None:
+            # dnspython's messages often end with a period of their own
+            error = str(error).rstrip('.')
+            why = f'the safety check couldn\'t look for DS records at its parent, the DS lookup failed: {error}'
+        else:
+            why = f'a DS lookup still finds DS records for it at its parent: {"; ".join(ds)}'
+        msg = (
+            f'[{name}] Stopping DNSSEC signing is unsafe, {why}. Signing must '
+            'stay enabled while a DS record exists at the parent or validating '
+            'resolvers will treat the zone as bogus. An empty DS lookup '
+            'doesn\'t prove removal, resolvers may still have the records '
+            'cached: remove the DS records at the registrar/parent, confirm '
+            'they are gone '
+            'there, and wait for their TTL to expire before signing stops. '
+            'Pass --dnssec-force-disable (force_dnssec_disable=True) to skip '
+            'these checks'
+        )
+        super().__init__(msg)
+
+
 class Plan(object):
     log = getLogger('Plan')
 
@@ -75,6 +118,36 @@ class Plan(object):
         self.change_counts = change_counts
 
         self.log.debug('__init__: %s', self.__repr__())
+
+    @property
+    def dnssec_meta(self):
+        '''
+        The core DNSSEC part of this plan's meta, or None.
+
+        Core plans DNSSEC signing operations under ``meta['dnssec']`` only
+        when the desired zone configures ``dnssec.enabled``, see
+        :meth:`octodns.provider.base.BaseProvider._plan_dnssec_meta`. This
+        returns ``{'dnssec': self.meta['dnssec']}`` when the desired zone
+        configures ``dnssec.enabled`` and the meta has DNSSEC operations, and
+        None otherwise, so a provider's own meta that happens to use a
+        ``dnssec`` key isn't mistaken for core's.
+
+        Processors that build a new ``Plan``, or that would otherwise drop a
+        plan without record changes, use this to keep the DNSSEC operations
+        while leaving any other meta to the processor, as before.
+
+        :rtype: dict or None
+        '''
+        if self.desired is None or not isinstance(
+            self.desired.dnssec.get('enabled'), bool
+        ):
+            return None
+        if not isinstance(self.meta, dict):
+            return None
+        dnssec = self.meta.get('dnssec')
+        if not isinstance(dnssec, dict) or not dnssec.get('operations'):
+            return None
+        return {'dnssec': dnssec}
 
     @property
     def data(self):

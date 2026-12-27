@@ -107,6 +107,8 @@ class BaseProcessor(object):
              may be used with ``replace=True``.
            - May call ``Zone.remove_record`` to remove records from ``desired``.
            - Sources may be empty, as will be the case for aliased zones.
+           - For an alias zone this is called once, with a copy of the records
+             the source zone's sources populated, before any processors ran.
            - Implementations should combine ``self.lenient or lenient`` and pass
              the result to any record and zone calls that accept ``lenient`` as
              a parameter, e.g. ``zone.add_record(..., lenient=lenient)``.
@@ -229,6 +231,12 @@ class BaseProcessor(object):
              line up with any modifications made to ``plan.changes``.
            - Should copy over ``plan.exists``, ``plan.update_pcent_threshold``,
              and ``plan.delete_pcent_threshold`` when creating a new ``Plan``.
+           - Must keep ``plan.dnssec_meta``, core's DNSSEC signing
+             operations, when creating a new ``Plan`` (e.g.
+             ``meta=plan.dnssec_meta``), and must not drop (return None for) a
+             plan that has ``plan.dnssec_meta`` but no record changes. DNSSEC
+             operations are applied without any record change. Whether to
+             keep any other ``plan.meta`` is up to the processor, as before.
            - Must return a ``Plan`` which may be ``plan`` or can be a newly
              created one with ``plan.desired`` and ``plan.existing`` copied over
              as-is or modified.

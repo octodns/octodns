@@ -13,7 +13,11 @@ from .base import (
     unquote,
 )
 from .rr import RdataParseError
-from .validator import ValidationReason, ValueValidator
+from .validator import (
+    ValidationReason,
+    ValueValidator,
+    values_required_validator,
+)
 
 
 class SshfpValueValidator(ValueValidator):
@@ -45,7 +49,7 @@ class SshfpValueValidator(ValueValidator):
                 reasons.append(
                     ValidationReason('missing algorithm', validator_id=self.id)
                 )
-            except ValueError:
+            except (ValueError, TypeError):
                 reasons.append(
                     ValidationReason(
                         f'invalid algorithm "{value["algorithm"]}"',
@@ -70,14 +74,14 @@ class SshfpValueValidator(ValueValidator):
                         'missing fingerprint_type', validator_id=self.id
                     )
                 )
-            except ValueError:
+            except (ValueError, TypeError):
                 reasons.append(
                     ValidationReason(
                         f'invalid fingerprint_type "{value["fingerprint_type"]}"',
                         validator_id=self.id,
                     )
                 )
-            if 'fingerprint' not in value:
+            if value.get('fingerprint') is None:
                 reasons.append(
                     ValidationReason(
                         'missing fingerprint', validator_id=self.id
@@ -217,6 +221,7 @@ class SshfpValue(EqualityTupleMixin, dict):
     VALID_FINGERPRINT_TYPES = (1, 2)
 
     VALIDATORS = [
+        values_required_validator,
         SshfpValueValidator('sshfp-value', sets={'legacy'}),
         SshfpValueRfcValidator('sshfp-value-rfc', sets={'strict'}),
         SshfpValueBestPracticeValidator(

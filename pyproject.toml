@@ -44,6 +44,7 @@ Issues = "https://github.com/octodns/octodns/issues"
 
 [project.scripts]
 octodns-compare = "octodns.cmds.compare:main"
+octodns-dnssec = "octodns.cmds.dnssec:main"
 octodns-dump = "octodns.cmds.dump:main"
 octodns-report = "octodns.cmds.report:main"
 octodns-schema = "octodns.cmds.schema:main"
@@ -107,6 +108,8 @@ known_first_party="octodns"
 line_length=80
 
 [tool.pytest.ini_options]
+# tests must not use sockets or the network, see AGENTS.md
+addopts = "--disable-socket"
 filterwarnings = [
     'error',
     'ignore:.*DEPRECATED.*2.0',

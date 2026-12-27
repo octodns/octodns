@@ -41,7 +41,7 @@ class AutoArpa(BaseProcessor):
     def process_source_zone(self, desired, sources, lenient=False):
         for record in desired.records:
             if record._type in ('A', 'AAAA') and (
-                record.name != '*' or self.wildcard_replacement is not None
+                '*' not in record.name or self.wildcard_replacement is not None
             ):
                 # copy, the record's own values must not change
                 ips = list(record.values)

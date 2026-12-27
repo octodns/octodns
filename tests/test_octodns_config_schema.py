@@ -104,6 +104,30 @@ class TestConfigSchema(TestCase):
         # mergers must be a list of ids, not a bare string
         self._invalid(self._base(manager={'mergers': 'caa'}))
 
+    def test_manager_dnssec_valid(self):
+        self._valid(self._base(manager={'dnssec': {'strict': True}}))
+        self._valid(self._base(manager={'dnssec': {'strict': False}}))
+        self._valid(self._base(manager={'dnssec': {}}))
+        for ds_lookup in ('resolver', 'authoritative'):
+            self._valid(
+                self._base(
+                    manager={'dnssec': {'strict': True, 'ds_lookup': ds_lookup}}
+                )
+            )
+
+    def test_manager_dnssec_bad_type_rejected(self):
+        self._invalid(self._base(manager={'dnssec': True}))
+        self._invalid(self._base(manager={'dnssec': {'strict': 'no'}}))
+        for ds_lookup in ('auth', 'Resolver', '', None, True, ['resolver']):
+            self._invalid(
+                self._base(manager={'dnssec': {'ds_lookup': ds_lookup}})
+            )
+
+    def test_manager_dnssec_unknown_key_rejected(self):
+        self._invalid(
+            self._base(manager={'dnssec': {'strict': True, 'force': True}})
+        )
+
     def test_auto_arpa_as_boolean(self):
         self._valid(self._base(manager={'auto_arpa': True}))
         self._valid(self._base(manager={'auto_arpa': False}))
@@ -702,6 +726,7 @@ class TestConfigSchema(TestCase):
                                 'disable_validators': ['dname-coexistence']
                             },
                         },
+                        'dnssec': {'enabled': True},
                     },
                     '*.arpa.': {
                         'sources': ['config'],
@@ -735,6 +760,69 @@ class TestConfigSchema(TestCase):
                         'sources': ['config'],
                         'targets': ['route53'],
                         'mergers': 'txt',
+                    }
+                },
+            }
+        )
+
+    def _dnssec_zone(self, dnssec):
+        return {
+            'providers': {},
+            'zones': {
+                'example.com.': {
+                    'sources': ['config'],
+                    'targets': ['route53'],
+                    'dnssec': dnssec,
+                }
+            },
+        }
+
+    def test_zone_dnssec_valid(self):
+        self._valid(self._dnssec_zone({'enabled': True}))
+        self._valid(self._dnssec_zone({'enabled': False}))
+        self._valid(self._dnssec_zone({}))
+        self._valid(
+            self._dnssec_zone({'enabled': True, 'targets': ['route53']})
+        )
+
+    def test_zone_dnssec_targets_rejected(self):
+        for targets in ([], 'route53', [42], None):
+            self._invalid(
+                self._dnssec_zone({'enabled': True, 'targets': targets})
+            )
+
+    def test_zone_dnssec_targets_requires_enabled(self):
+        # targets scopes enabled, it's meaningless without it
+        self._invalid(self._dnssec_zone({'targets': ['route53']}))
+        self._valid(
+            self._dnssec_zone({'enabled': False, 'targets': ['route53']})
+        )
+
+    def test_zone_dnssec_targets_duplicates_rejected(self):
+        self._invalid(
+            self._dnssec_zone(
+                {'enabled': True, 'targets': ['route53', 'route53']}
+            )
+        )
+        self._valid(
+            self._dnssec_zone({'enabled': True, 'targets': ['route53', 'ns1']})
+        )
+
+    def test_zone_dnssec_bad_type_rejected(self):
+        self._invalid(self._dnssec_zone(True))
+        self._invalid(self._dnssec_zone({'enabled': 'yes'}))
+
+    def test_zone_dnssec_unknown_key_rejected(self):
+        self._invalid(self._dnssec_zone({'enabled': True, 'typo': 1}))
+
+    def test_alias_zone_with_dnssec_rejected(self):
+        self._invalid(
+            {
+                'providers': {},
+                'zones': {
+                    'alias.example.com.': {
+                        'alias': 'example.com.',
+                        'dnssec': {'enabled': True},
                     }
                 },
             }
@@ -839,6 +927,7 @@ class TestConfigSchema(TestCase):
             'tests/config/simple-alias-zone.yaml',
             'tests/config/dynamic-arpa.yaml',
             'tests/config/validators-add.yaml',
+            'tests/config/zone-dnssec.yaml',
         ):
             with open(path) as fh:
                 data = safe_load(fh.read(), enforce_order=False)

@@ -2,7 +2,7 @@
 #
 #
 
-from os import makedirs, remove
+from os import listdir, makedirs, remove
 from os.path import dirname, isdir, isfile, join
 from shutil import rmtree
 from unittest import TestCase
@@ -253,7 +253,8 @@ xn--dj-kia8a:
             with self.assertRaises(ProviderException) as ctx:
                 provider.populate(zone)
             self.assertEqual(
-                'no YAMLs found for missing.zone.', str(ctx.exception)
+                'no YAMLs found for missing.zone., zone file and directory names must be lowercase',
+                str(ctx.exception),
             )
 
             # Create a provider with ignore_missing_zones enabled
@@ -296,6 +297,20 @@ www:
             provider2.populate(zone)
             # Still just 1 record from provider1
             self.assertEqual(1, len(zone.records))
+
+    def test_slash_in_zone_name(self):
+        # RFC 2317
+        zone = Zone('0/25.2.0.192.in-addr.arpa.', [])
+        data = {'type': 'PTR', 'ttl': 60, 'value': 'www.unit.tests.'}
+        zone.add_record(Record.new(zone, '1', data))
+
+        with TemporaryDirectory() as td:
+            provider = YamlProvider('test', td.dirname)
+            provider.apply(provider.plan(zone))
+            self.assertTrue(
+                isfile(join(td.dirname, '0/25.2.0.192.in-addr.arpa.yaml'))
+            )
+            self.assertIsNone(provider.plan(zone))
 
     def test_unsorted(self):
         source = YamlProvider(
@@ -907,6 +922,54 @@ class TestSplitYamlProvider(TestCase):
                     self.assertIn('value', dyna)
                     self.assertIn('dynamic', dyna)
 
+    def test_deletes_remove_files(self):
+        def build(*records):
+            zone = Zone('unit.tests.', [])
+            for name, _type, value in records:
+                data = {'type': _type, 'ttl': 60, 'value': value}
+                zone.add_record(Record.new(zone, name, data))
+            return zone
+
+        root = ('', 'A', '1.2.3.4')
+        wildcard = ('*', 'A', '1.2.3.4')
+        www = ('www', 'A', '1.2.3.4')
+        www_txt = ('www', 'TXT', 'hello')
+        other = ('münchen', 'A', '1.2.3.4')
+        other_txt = ('münchen', 'TXT', 'hello')
+
+        for split_catchall, catchalls in (
+            (True, ['$unit.tests.yaml'] * 2),
+            (False, ['.yaml', '*.yaml']),
+        ):
+            with TemporaryDirectory() as td:
+                provider = YamlProvider(
+                    'test',
+                    td.dirname,
+                    split_extension='.',
+                    split_catchall=split_catchall,
+                )
+                for records, expected in (
+                    (
+                        (root, wildcard, www, www_txt, other, other_txt),
+                        catchalls + ['www.yaml', 'münchen.yaml'],
+                    ),
+                    # one of the two types at www, and the wildcard
+                    (
+                        (root, www, other, other_txt),
+                        catchalls[:1] + ['www.yaml', 'münchen.yaml'],
+                    ),
+                    # everything at the root and münchen
+                    ((www,), ['www.yaml']),
+                ):
+                    desired = build(*records)
+                    provider.apply(provider.plan(desired))
+                    self.assertEqual(
+                        sorted(set(expected)),
+                        sorted(listdir(join(td.dirname, 'unit.tests.'))),
+                    )
+                    # nothing left to do
+                    self.assertIsNone(provider.plan(desired))
+
     def test_empty(self):
         source = SplitYamlProvider(
             'test', join(dirname(__file__), 'config/split'), extension='.tst'
@@ -917,6 +980,81 @@ class TestSplitYamlProvider(TestCase):
         # without it we see everything
         with self.assertRaises(ProviderException):
             source.populate(zone)
+
+    def test_slash_in_names(self):
+        # RFC 2317
+        parent = Zone('2.0.192.in-addr.arpa.', [])
+        child = Zone('0/25.2.0.192.in-addr.arpa.', [])
+        for zone, name, _type, value in (
+            (parent, '', 'NS', 'ns1.unit.tests.'),
+            (parent, '0/25', 'NS', 'ns3.unit.tests.'),
+            (child, '', 'NS', 'ns3.unit.tests.'),
+            (child, '1', 'PTR', 'www.unit.tests.'),
+        ):
+            data = {'type': _type, 'ttl': 60, 'value': value}
+            zone.add_record(Record.new(zone, name, data))
+
+        with TemporaryDirectory() as td:
+            provider = YamlProvider('test', td.dirname, split_extension='.tst')
+            for zone in (parent, child):
+                provider.apply(provider.plan(zone))
+
+                # everything can be read back
+                reloaded = Zone(zone.name, [])
+                provider.populate(reloaded)
+                self.assertEqual(
+                    {(r.name, r._type): r.data for r in zone.records},
+                    {(r.name, r._type): r.data for r in reloaded.records},
+                )
+
+            self.assertEqual(
+                ['$2.0.192.in-addr.arpa.yaml', '0%2F25.yaml'],
+                sorted(listdir(join(td.dirname, '2.0.192.in-addr.arpa.tst'))),
+            )
+            self.assertEqual(
+                ['$0%2F25.2.0.192.in-addr.arpa.yaml', '1.yaml'],
+                sorted(
+                    listdir(join(td.dirname, '0/25.2.0.192.in-addr.arpa.tst'))
+                ),
+            )
+
+    def test_deletes_remove_files_slash_in_names(self):
+        # RFC 2317, a / is %2F in the filenames
+        zone_name = '0/25.2.0.192.in-addr.arpa.'
+        root = ('', 'TXT', 'hello')
+        wildcard = ('*', 'TXT', 'hello')
+        delegation = ('0/26', 'NS', 'ns3.unit.tests.')
+        ptr = ('1', 'PTR', 'www.unit.tests.')
+
+        with TemporaryDirectory() as td:
+            provider = YamlProvider('test', td.dirname, split_extension='.tst')
+            for records, expected in (
+                (
+                    (root, wildcard, delegation, ptr),
+                    [
+                        '$0%2F25.2.0.192.in-addr.arpa.yaml',
+                        '0%2F26.yaml',
+                        '1.yaml',
+                    ],
+                ),
+                # the catchall and the name with a /
+                ((ptr,), ['1.yaml']),
+            ):
+                desired = Zone(zone_name, [])
+                for name, _type, value in records:
+                    data = {'type': _type, 'ttl': 60, 'value': value}
+                    desired.add_record(Record.new(desired, name, data))
+                provider.apply(provider.plan(desired))
+                self.assertEqual(
+                    expected,
+                    sorted(
+                        listdir(
+                            join(td.dirname, '0/25.2.0.192.in-addr.arpa.tst')
+                        )
+                    ),
+                )
+                # nothing left to do
+                self.assertIsNone(provider.plan(desired))
 
     def test_unsorted(self):
         source = SplitYamlProvider(

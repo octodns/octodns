@@ -4,10 +4,11 @@
 
 import re
 from collections import defaultdict
+from copy import deepcopy
 from logging import getLogger
 
 from ..deprecation import deprecated
-from ..idna import idna_decode, idna_encode
+from ..idna import idna_decode, idna_encode, idna_lower
 from ..record import Create, Delete
 from .exception import ValidationError, ZoneException
 from .validator import ZoneValidatorRegistry
@@ -144,6 +145,7 @@ class Zone(object):
         context=None,
         validators=None,
         mergers=None,
+        dnssec=None,
     ):
         '''
         Initialize a DNS zone.
@@ -200,6 +202,15 @@ class Zone(object):
                     raised. Passing an empty list or ``None`` disables merging
                     (the default behavior).
         :type mergers: list or None
+        :param dnssec: Optional per-zone DNSSEC configuration, e.g.
+                    ``{'enabled': True}``. ``enabled`` is tri-state: absent
+                    leaves the provider's current signing setting untouched,
+                    ``True`` ensures signing is on, and ``False`` ensures it
+                    is off. A deep copy is stored so callers can't mutate
+                    the zone's config after the fact, nested values such as
+                    the ``targets`` list included; ``None`` is stored as an
+                    empty dict.
+        :type dnssec: dict or None
 
         :raises InvalidNameError: If the zone name is invalid (missing trailing
                                   dot, contains double dots, or has whitespace).
@@ -258,6 +269,12 @@ class Zone(object):
         # Optional mergers combined left-to-right in add_record when a
         # duplicate is detected. Forwarded unchanged by copy().
         self.mergers = mergers or []
+
+        # Per-zone DNSSEC config. Always a dict, deep-copied, nested lists
+        # included, so a target can adjust its own copy without affecting
+        # the caller's or other targets'. Forwarded by copy(), which copies
+        # it again through here.
+        self.dnssec = deepcopy(dnssec) if dnssec else {}
 
         # Copy-on-write semantics support, when `not None` this property will
         # point to a location with records for this `Zone`. Once `hydrated`
@@ -430,7 +447,7 @@ class Zone(object):
             return self._idna_name_re.sub('', idna_encode(fqdn))
         except UnicodeEncodeError:
             # it has utf8 chars
-            return self._utf8_name_re.sub('', fqdn)
+            return self._utf8_name_re.sub('', idna_lower(fqdn))
 
     def owns(self, _type, fqdn):
         '''
@@ -452,8 +469,11 @@ class Zone(object):
         .. important::
            - NS records at sub-zone boundaries are owned by the parent zone
            - All other records under sub-zones are not owned by the parent
-           - FQDNs are automatically normalized (trailing dot added if missing)
+           - FQDNs are automatically normalized (lowercased, trailing dot added
+             if missing)
         '''
+        # names are case-insensitive, ours is always lowercase
+        fqdn = idna_lower(fqdn)
         if fqdn[-1] != '.':
             fqdn = f'{fqdn}.'
 
@@ -855,6 +875,7 @@ class Zone(object):
             context=self.context,
             validators=self.validators_config,
             mergers=self.mergers,
+            dnssec=self.dnssec,
         )
         copy._origin = self
         return copy

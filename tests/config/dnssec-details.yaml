@@ -1,0 +1,92 @@
+providers:
+  in:
+    class: octodns.provider.yaml.YamlProvider
+    directory: tests/config
+    ignore_missing_zones: true
+  signer:
+    class: helpers.DnssecProvider
+    dnssec_state:
+      signed.tests.:
+        signing: true
+        provider_state: ACTIVE
+      signed-alias.tests.:
+        signing: true
+    dnssec_keys:
+      signed.tests.:
+        - dnskey: 256 3 13 GojIhhXUN/u4v54ZQqGSnyhWJwaubCvTmeexv7bR6edbkrSqQpF64cYbcB7wNcP+e+MAnLr+Wi9xMWyQLc8NAA==
+          state: active
+        - dnskey: 257 3 13 GojIhhXUN/u4v54ZQqGSnyhWJwaubCvTmeexv7bR6edbkrSqQpF64cYbcB7wNcP+e+MAnLr+Wi9xMWyQLc8NAA==
+          state: active
+      signed-alias.tests.:
+        - dnskey: 257 3 13 GojIhhXUN/u4v54ZQqGSnyhWJwaubCvTmeexv7bR6edbkrSqQpF64cYbcB7wNcP+e+MAnLr+Wi9xMWyQLc8NAA==
+  signer2:
+    class: helpers.DnssecProvider
+    dnssec_state:
+      scoped.tests.:
+        signing: null
+        in_progress: true
+  plain:
+    class: helpers.PlannableProvider
+zones:
+  # plain can't sign and is skipped
+  signed.tests.:
+    dnssec:
+      enabled: true
+    sources:
+      - in
+    targets:
+      - signer
+      - plain
+
+  signed-alias.tests.:
+    alias: signed.tests.
+
+  # only signer2 is in dnssec.targets
+  scoped.tests.:
+    dnssec:
+      enabled: true
+      targets:
+        - signer2
+    sources:
+      - in
+    targets:
+      - signer
+      - signer2
+
+  # no target can sign
+  nosigner.tests.:
+    dnssec:
+      enabled: true
+    sources:
+      - in
+    targets:
+      - plain
+
+  disabled.tests.:
+    dnssec:
+      enabled: false
+    sources:
+      - in
+    targets:
+      - signer
+
+  unset.tests.:
+    sources:
+      - in
+    targets:
+      - signer
+
+  déjà.tests.:
+    sources:
+      - in
+    targets:
+      - signer
+
+  '*dynamic':
+    glob: dynamic.tests.
+    dnssec:
+      enabled: true
+    sources:
+      - in
+    targets:
+      - signer

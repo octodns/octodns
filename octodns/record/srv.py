@@ -19,7 +19,12 @@ from .target import (
     _check_target_not_ip,
     _check_target_trailing_dot,
 )
-from .validator import RecordValidator, ValidationReason, ValueValidator
+from .validator import (
+    RecordValidator,
+    ValidationReason,
+    ValueValidator,
+    values_required_validator,
+)
 
 
 class SrvNameValidator(RecordValidator):
@@ -57,7 +62,7 @@ class SrvValueValidator(ValueValidator):
                 reasons.append(
                     ValidationReason('missing priority', validator_id=self.id)
                 )
-            except ValueError:
+            except (ValueError, TypeError):
                 reasons.append(
                     ValidationReason(
                         f'invalid priority "{value["priority"]}"',
@@ -70,7 +75,7 @@ class SrvValueValidator(ValueValidator):
                 reasons.append(
                     ValidationReason('missing weight', validator_id=self.id)
                 )
-            except ValueError:
+            except (ValueError, TypeError):
                 reasons.append(
                     ValidationReason(
                         f'invalid weight "{value["weight"]}"',
@@ -83,7 +88,7 @@ class SrvValueValidator(ValueValidator):
                 reasons.append(
                     ValidationReason('missing port', validator_id=self.id)
                 )
-            except ValueError:
+            except (ValueError, TypeError):
                 reasons.append(
                     ValidationReason(
                         f'invalid port "{value["port"]}"', validator_id=self.id
@@ -278,6 +283,7 @@ class SrvValueNotIpValidator(ValueValidator):
 
 class SrvValue(EqualityTupleMixin, dict):
     VALIDATORS = [
+        values_required_validator,
         SrvValueValidator('srv-value', sets={'legacy'}),
         SrvValueRfcValidator('srv-value-rfc', sets={'strict'}),
         SrvValueNotIpValidator(

@@ -107,6 +107,11 @@ where zones share config, but not records.::
       targets:
         - ns1
 
+octoDNS plans an alias zone with the source zone's records as populated by the
+sources, before any processors run on them. The processors then run once on the
+alias zone itself, so processors that depend on the zone name or collect state,
+such as auto-arpa, treat the alias as its own zone.
+
 General Configuration Concepts
 ------------------------------
 
@@ -314,8 +319,8 @@ Validators active in ``strict`` only (stricter replacements):
 |                                | fingerprint must be hex; SHA-1/SHA-256 length         |
 |                                | enforced (RFC 4255/6594); replaces ``sshfp-value``    |
 +--------------------------------+-------------------------------------------------------+
-| ``uri-value-rfc``              | URI priority/weight uint16 [0, 65535] (RFC 7553 §4);  |
-|                                | replaces ``uri-value``                                |
+| ``uri-value-rfc``              | URI priority/weight uint16 [0, 65535]; target must    |
+|                                | not be empty (RFC 7553 §4); replaces ``uri-value``    |
 +--------------------------------+-------------------------------------------------------+
 | ``root-cname``                 | CNAME must not be at the zone apex                    |
 +--------------------------------+-------------------------------------------------------+
@@ -349,6 +354,10 @@ Validators active in ``strict`` only (stricter replacements):
 | ``spf-record-type``            | SPF record type is deprecated in favor of TXT         |
 +--------------------------------+-------------------------------------------------------+
 | ``openpgpkey-value-not-empty`` | OPENPGPKEY values must not be empty (RFC 7929 §2.1)   |
++--------------------------------+-------------------------------------------------------+
+| ``values-required``            | CAA, DS, HTTPS, LOC, MX, NAPTR, SRV, SSHFP, SVCB,     |
+|                                | TLSA, URI, and URLFWD records must have at least one  |
+|                                | value                                                 |
 +--------------------------------+-------------------------------------------------------+
 
 Alias zones copy record values unchanged, so in-bailiwick glue in the source
@@ -743,6 +752,33 @@ configured in YAML as follows::
       class: whatever.TheProvider
       ...
       strict_supports: true
+
+DNSSEC
+------
+
+A zone's ``dnssec`` key turns DNSSEC signing on or off at the zone's targets.
+``dnssec.enabled`` is ``true``, ``false``, or absent to leave signing alone,
+and the optional ``dnssec.targets`` list limits the setting to some of the
+zone's targets::
+
+  zones:
+    example.com.:
+      sources:
+        - config
+      targets:
+        - signer
+      dnssec:
+        enabled: true
+
+``manager.dnssec.strict``, ``true`` by default, makes the DNSSEC guardrails
+raise errors instead of logging warnings::
+
+  manager:
+    dnssec:
+      strict: true
+
+See :doc:`dnssec` for the details, the runbooks, and the ``octodns-dnssec``
+command.
 
 .. _automatic-ptr-generation:
 

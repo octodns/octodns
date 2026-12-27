@@ -277,6 +277,21 @@ _AUTO_ARPA_KWARGS = {
 }
 
 
+def _manager_dnssec_def():
+    # Manager-wide DNSSEC config. `strict` (default true) makes cross-target
+    # DNSSEC guardrail violations errors, false logs them as warnings.
+    # `ds_lookup` picks how the parent's DS records are looked up, see
+    # octodns.dnssec.METHODS.
+    return {
+        'type': 'object',
+        'additionalProperties': False,
+        'properties': {
+            'strict': {'type': 'boolean'},
+            'ds_lookup': {'enum': ['authoritative', 'resolver']},
+        },
+    }
+
+
 def _manager_def():
     return {
         'type': 'object',
@@ -321,6 +336,7 @@ def _manager_def():
                     '$ref': '#/$defs/pluggable_plan_output'
                 },
             },
+            'dnssec': _manager_dnssec_def(),
         },
     }
 
@@ -348,6 +364,24 @@ def _zone_validators_def():
     }
 
 
+def _zone_dnssec_def():
+    # Per-zone DNSSEC config. A mapping so more fields can be added later.
+    # `enabled` is tri-state: absent leaves the provider's current setting
+    # alone, true/false ensure signing is on/off. `targets` scopes `enabled`
+    # to the listed targets, the zone's other targets are left alone, so it
+    # requires `enabled` and can't list a target twice.
+    return {
+        'type': 'object',
+        'additionalProperties': False,
+        'properties': {
+            'enabled': {'type': 'boolean'},
+            'targets': {**_STRING_LIST, 'uniqueItems': True},
+        },
+        'if': {'required': ['targets']},
+        'then': {'required': ['enabled']},
+    }
+
+
 def _zone_def():
     return {
         'oneOf': [
@@ -369,6 +403,7 @@ def _zone_def():
                     'glob': {'type': 'string'},
                     'regex': {'type': 'string'},
                     'validators': _zone_validators_def(),
+                    'dnssec': _zone_dnssec_def(),
                 },
                 'additionalProperties': False,
             },

@@ -11,7 +11,11 @@ from .base import (
     unquote,
 )
 from .rr import RdataParseError
-from .validator import ValidationReason, ValueValidator
+from .validator import (
+    ValidationReason,
+    ValueValidator,
+    values_required_validator,
+)
 
 
 class UrlfwdValueValidator(ValueValidator):
@@ -37,7 +41,7 @@ class UrlfwdValueValidator(ValueValidator):
                 reasons.append(
                     ValidationReason('missing code', validator_id=self.id)
                 )
-            except ValueError:
+            except (ValueError, TypeError):
                 reasons.append(
                     ValidationReason(
                         f'invalid return code "{value["code"]}"',
@@ -57,7 +61,7 @@ class UrlfwdValueValidator(ValueValidator):
                 reasons.append(
                     ValidationReason('missing masking', validator_id=self.id)
                 )
-            except ValueError:
+            except (ValueError, TypeError):
                 reasons.append(
                     ValidationReason(
                         f'invalid masking setting "{value["masking"]}"',
@@ -77,7 +81,7 @@ class UrlfwdValueValidator(ValueValidator):
                 reasons.append(
                     ValidationReason('missing query', validator_id=self.id)
                 )
-            except ValueError:
+            except (ValueError, TypeError):
                 reasons.append(
                     ValidationReason(
                         f'invalid query setting "{value["query"]}"',
@@ -98,7 +102,8 @@ class UrlfwdValue(EqualityTupleMixin, dict):
     VALID_QUERY = (0, 1)
 
     VALIDATORS = [
-        UrlfwdValueValidator('urlfwd-value', sets={'legacy', 'strict'})
+        values_required_validator,
+        UrlfwdValueValidator('urlfwd-value', sets={'legacy', 'strict'}),
     ]
 
     @classmethod

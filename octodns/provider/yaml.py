@@ -10,7 +10,7 @@ Core provider for records configured in yaml files on disk::
 
     # The location of yaml config files. By default records are defined in a
     # file named for the zone in this directory, the zone file, e.g.
-    # something.com.yaml.
+    # something.com.yaml. It must be lowercase, see "File Names" below.
     # (required)
     directory: ./config
 
@@ -47,7 +47,8 @@ Core provider for records configured in yaml files on disk::
     # `$[zone.name].yaml`. If you would prefer this catchall file not be
     # used `split_catchall` can be set to False to instead write those
     # records out to `.yaml` and `*.yaml` respectively. Note that some
-    # operating systems may not allow files with those names.
+    # operating systems may not allow files with those names. A `/` in the
+    # name of a record is `%2F` in the filename, e.g. `0%2F25.yaml`.
     # (optional, default True)
     split_catchall: true
 
@@ -72,6 +73,20 @@ Core provider for records configured in yaml files on disk::
 
   When using this provider as a target any existing comments or formatting in
   the zone files will be lost when changes are applyed.
+
+File Names
+----------
+
+The names of zone files, and of the directories used with `split_extension`,
+must be lowercase, e.g. ``something.com.yaml`` and not ``Something.com.yaml``.
+Zone names are always lowercase, even when they're configured with capitals, and
+the provider only looks for that name, in its UTF-8 or IDNA form.
+
+On a case-sensitive filesystem, the Linux default, names with capitals aren't
+found and loading the zone fails with ``no YAMLs found``. When
+`ignore_missing_zones` is enabled the zone is treated as empty instead, without
+an error. Names with capitals may load on a case-insensitive filesystem, the
+macOS and Windows default, but the same config will then fail elsewhere.
 
 Split Details
 -------------
@@ -172,8 +187,8 @@ and internally (with the custom overrides) with
 
 import logging
 from collections import defaultdict
-from os import listdir, makedirs
-from os.path import isdir, isfile, join
+from os import listdir, makedirs, remove
+from os.path import isdir, isfile, join, split
 
 from ..deprecation import deprecated
 from ..record import Record
@@ -409,7 +424,9 @@ class YamlProvider(BaseProvider):
             sources.append(join(self.directory, self.shared_filename))
 
         if not sources and not target and not self.ignore_missing_zones:
-            raise ProviderException(f'no YAMLs found for {zone.decoded_name}')
+            raise ProviderException(
+                f'no YAMLs found for {zone.decoded_name}, zone file and directory names must be lowercase'
+            )
 
         # deterministically order our sources
         sources.sort()
@@ -486,7 +503,9 @@ class YamlProvider(BaseProvider):
                 if self.split_catchall and record in self.CATCHALL_RECORD_NAMES:
                     catchall[record] = config
                     continue
-                filename = join(directory, f'{record}.yaml')
+                # names can have a /, e.g. 0/25 in RFC 2317, filenames can't
+                filename = record.replace('/', '%2F')
+                filename = join(directory, f'{filename}.yaml')
                 self.log.debug('_apply:   writing filename=%s', filename)
 
                 with open(filename, 'w') as fh:
@@ -495,16 +514,36 @@ class YamlProvider(BaseProvider):
 
             if catchall:
                 # Scrub the trailing . to make filenames more sane.
-                filename = join(directory, f'${decoded_name}.yaml')
+                filename = decoded_name.replace('/', '%2F')
+                filename = join(directory, f'${filename}.yaml')
                 self.log.debug(
                     '_apply:   writing catchall filename=%s', filename
                 )
                 with open(filename, 'w') as fh:
                     safe_dump(catchall, fh, order_mode=self.order_mode)
 
+            # populate loads every file in the directory, so the ones that no
+            # longer have any records have to go
+            for change in changes:
+                record = change.record.decoded_name
+                if record in data:
+                    continue
+                if self.split_catchall and record in self.CATCHALL_RECORD_NAMES:
+                    if catchall:
+                        continue
+                    record = f'${decoded_name}'
+                # the same filename it was written to above
+                filename = record.replace('/', '%2F')
+                filename = join(directory, f'{filename}.yaml')
+                if isfile(filename):
+                    self.log.debug('_apply:   removing filename=%s', filename)
+                    remove(filename)
+
         else:
             # single large file
             filename = join(self.directory, f'{copy.decoded_name}yaml')
+            # a / in the zone name makes for a subdirectory
+            makedirs(split(filename)[0], exist_ok=True)
             self.log.debug('_apply:   writing filename=%s', filename)
             with open(filename, 'w') as fh:
                 safe_dump(

@@ -40,9 +40,8 @@ class OwnershipProcessor(BaseProcessor):
     def process_source_zone(self, desired, sources, lenient=False):
         for record in desired.records:
             if self._is_ownership(record):
-                # don't apply ownership to existing ownership recorcs, most
-                # likely to see this in an alias zone that will be proccessed
-                # once as the original and a 2nd time as the alias
+                # don't apply ownership to existing ownership records, which
+                # can be present in the source data
                 continue
             # Then create and add an ownership TXT for each of them
             record_name = record.name.replace('*', '_wildcard')
@@ -152,9 +151,13 @@ class OwnershipProcessor(BaseProcessor):
             # change is we should do
             filtered_changes.append(change)
 
-        if not filtered_changes:
+        # Only core's DNSSEC operations keep a plan without record changes
+        # alive or carry over to a rebuilt plan, any other meta is dropped
+        # as it always has been
+        dnssec_meta = plan.dnssec_meta
+        if not filtered_changes and not dnssec_meta:
             return None
-        elif plan.changes != filtered_changes:
+        elif not filtered_changes or plan.changes != filtered_changes:
             return Plan(
                 plan.existing,
                 plan.desired,
@@ -162,6 +165,7 @@ class OwnershipProcessor(BaseProcessor):
                 plan.exists,
                 plan.update_pcent_threshold,
                 plan.delete_pcent_threshold,
+                meta=dnssec_meta,
             )
 
         return plan
