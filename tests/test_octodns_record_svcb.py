@@ -20,6 +20,7 @@ from octodns.record.svcb import (
     SvcbValueBestPracticeValidator,
     _svcparamvalue_list_from_rdata_text,
     parse_rdata_text_svcparamvalue_list,
+    validate_svcparam_alpn,
 )
 from octodns.zone import Zone
 
@@ -471,6 +472,46 @@ class TestRecordSvcb(TestCase):
         self.assertEqual(value(['f,oo', 'h2']), value(['f,oo', 'h2']))
         self.assertNotEqual(value(['f,oo', 'h2']), value(['f', 'oo', 'h2']))
         self.assertNotEqual(value(['f\\', 'oo']), value(['f,oo']))
+
+    def test_svcparams_empty_value_equality(self):
+        def value(key667):
+            return SvcbValue(
+                {
+                    'svcpriority': 1,
+                    'targetname': '.',
+                    'svcparams': {'key667': key667},
+                }
+            )
+
+        # the same on the wire, nameservers render `key667=""` as `key667`
+        self.assertEqual(value(''), value(None))
+        self.assertNotEqual(value(''), value('x'))
+        self.assertNotEqual(value(None), value('x'))
+        self.assertEqual(
+            {'key667': None},
+            SvcbValue.from_rdata_text(
+                dns_rdata_from_text(
+                    'IN', 'SVCB', value('').to_rdata_text()
+                ).to_text()
+            )['svcparams'],
+        )
+
+    def test_validate_svcparam_alpn(self):
+        # ids are literal values, so there's nothing to escape
+        for alpn in (['h2'], ['a;b', 'h2'], ['a\\;b'], ['f,oo', 'c d']):
+            self.assertEqual([], validate_svcparam_alpn(alpn))
+
+        self.assertEqual(['missing value(s)'], validate_svcparam_alpn([]))
+        self.assertEqual(
+            ['missing value(s)'], validate_svcparam_alpn(['h2', None])
+        )
+        self.assertEqual(
+            ['non ASCII character in "😅"'],
+            validate_svcparam_alpn(['h2', '😅']),
+        )
+        self.assertEqual(['alpn is not a list'], validate_svcparam_alpn('h2'))
+        reasons = validate_svcparam_alpn(['😅', None], validator_id='xyz')
+        self.assertEqual(['xyz', 'xyz'], [r.validator_id for r in reasons])
 
     def test_supported_params_parser_gets_decoded_value(self):
         seen = []

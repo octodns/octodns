@@ -17,7 +17,6 @@ from .base import (
     _deprecated_rdata_text,
     unquote,
 )
-from .chunked import _ChunkedValue, chunked_value_validator
 from .rr import RdataParseError
 from .target import _check_target_format, _check_target_trailing_dot
 from .validator import (
@@ -61,9 +60,26 @@ def validate_svcparam_alpn(svcparamvalue, validator_id=None):
     reasons = validate_list('alpn', svcparamvalue, validator_id=validator_id)
     if len(reasons) != 0:
         return reasons
-    return chunked_value_validator.validate(
-        _ChunkedValue, svcparamvalue, 'SVCB'
-    )
+    if not svcparamvalue:
+        return [ValidationReason('missing value(s)', validator_id=validator_id)]
+    # alpn ids are literal values, quoted and escaped when rendered, so unlike
+    # TXT-style chunked values there are no escaping rules to check here
+    for alpn_id in svcparamvalue:
+        if alpn_id is None:
+            reasons.append(
+                ValidationReason('missing value(s)', validator_id=validator_id)
+            )
+            continue
+        try:
+            alpn_id.encode('ascii')
+        except UnicodeEncodeError:
+            reasons.append(
+                ValidationReason(
+                    f'non ASCII character in "{alpn_id}"',
+                    validator_id=validator_id,
+                )
+            )
+    return reasons
 
 
 def validate_svcparam_iphint(ip_version, svcparamvalue, validator_id=None):
@@ -578,7 +594,9 @@ class _SvcbValueBase(EqualityTupleMixin, dict):
     def _equality_tuple(self):
         params = []
         for svcparamkey, svcparamvalue in self.svcparams.items():
-            if svcparamvalue is not None:
+            # an empty value and no value are the same thing on the wire, and
+            # nameservers render both as the bare key
+            if svcparamvalue is not None and svcparamvalue != '':
                 if isinstance(svcparamvalue, list):
                     params.append(f'{svcparamkey}={_join_list(svcparamvalue)}')
                 else:
