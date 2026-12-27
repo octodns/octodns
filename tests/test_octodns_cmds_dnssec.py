@@ -225,6 +225,22 @@ Publish a DS record at the parent only when its target is signing the zone, its 
         self.assertNotIn('matching none', text)
         self.assertNotIn('can\'t be checked', text)
 
+    def test_to_text_authoritative(self):
+        details = self._details([SHA256])
+        details['signed.tests.']['parent_ds_method'] = 'authoritative'
+        text = to_text(details, True)
+        self.assertIn(
+            '  Parent DS lookup found 1 DS record(s), from the parent\'s '
+            'authoritative servers\n',
+            text,
+        )
+        self.assertNotIn('one resolver\'s view', text)
+        # and in the json output
+        self.assertEqual(
+            'authoritative',
+            to_json(details)['signed.tests.']['parent_ds_method'],
+        )
+
     def test_to_text_not_ready(self):
         # without check_parent there's no parent marker, only the reason not
         # to publish

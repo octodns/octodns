@@ -108,10 +108,20 @@ class TestConfigSchema(TestCase):
         self._valid(self._base(manager={'dnssec': {'strict': True}}))
         self._valid(self._base(manager={'dnssec': {'strict': False}}))
         self._valid(self._base(manager={'dnssec': {}}))
+        for ds_lookup in ('resolver', 'authoritative'):
+            self._valid(
+                self._base(
+                    manager={'dnssec': {'strict': True, 'ds_lookup': ds_lookup}}
+                )
+            )
 
     def test_manager_dnssec_bad_type_rejected(self):
         self._invalid(self._base(manager={'dnssec': True}))
         self._invalid(self._base(manager={'dnssec': {'strict': 'no'}}))
+        for ds_lookup in ('auth', 'Resolver', '', None, True, ['resolver']):
+            self._invalid(
+                self._base(manager={'dnssec': {'ds_lookup': ds_lookup}})
+            )
 
     def test_manager_dnssec_unknown_key_rejected(self):
         self._invalid(
