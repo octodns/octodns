@@ -1,0 +1,47 @@
+manager:
+  max_workers: 2
+providers:
+  in:
+    class: octodns.provider.yaml.YamlProvider
+    directory: tests/config
+    strict_supports: False
+  dump:
+    class: octodns.provider.yaml.YamlProvider
+    directory: env/YAML_TMP_DIR
+    supports_root_ns: False
+    strict_supports: False
+zones:
+  unit.tests.:
+    dnssec:
+      enabled: true
+    sources:
+      - in
+    targets:
+      - dump
+
+  subzone.unit.tests.:
+    dnssec:
+      enabled: false
+    sources:
+      - in
+    targets:
+      - dump
+
+  empty.tests.:
+    dnssec: {}
+    sources:
+      - in
+    targets:
+      - dump
+
+  unset.tests.:
+    sources:
+      - in
+    targets:
+      - dump
+
+  alias.tests.:
+    alias: unit.tests.
+
+  unset-alias.tests.:
+    alias: unset.tests.

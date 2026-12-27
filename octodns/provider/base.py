@@ -261,6 +261,16 @@ class BaseProvider(BaseSource):
                     self.log.warning('%s; %s', msg, fallback)
                 desired.remove_record(record)
 
+        # enabled: False (or unset) on a provider without DNSSEC support is a
+        # no-op, there's nothing to turn off
+        if desired.dnssec.get('enabled') is True and not self.SUPPORTS_DNSSEC:
+            msg = f'DNSSEC not supported for {desired.decoded_name}'
+            fallback = 'ignoring dnssec config'
+            self.supports_warn_or_except(msg, fallback)
+            # desired is this target's own copy (see plan), clearing it here
+            # doesn't affect the source zone or other targets
+            desired.dnssec = {}
+
         return desired
 
     def _process_existing_zone(self, existing, desired, lenient=False):
