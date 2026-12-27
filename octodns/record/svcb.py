@@ -62,22 +62,13 @@ def validate_svcparam_alpn(svcparamvalue, validator_id=None):
         return reasons
     if not svcparamvalue:
         return [ValidationReason('missing value(s)', validator_id=validator_id)]
-    # alpn ids are literal values, quoted and escaped when rendered, so unlike
-    # TXT-style chunked values there are no escaping rules to check here
+    # alpn ids are literal values of any octets, quoted and escaped when
+    # rendered, so unlike TXT-style chunked values there are no escaping or
+    # character set rules to check here
     for alpn_id in svcparamvalue:
         if alpn_id is None:
             reasons.append(
                 ValidationReason('missing value(s)', validator_id=validator_id)
-            )
-            continue
-        try:
-            alpn_id.encode('ascii')
-        except UnicodeEncodeError:
-            reasons.append(
-                ValidationReason(
-                    f'non ASCII character in "{alpn_id}"',
-                    validator_id=validator_id,
-                )
             )
     return reasons
 

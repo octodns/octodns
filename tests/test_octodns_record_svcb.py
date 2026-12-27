@@ -498,19 +498,15 @@ class TestRecordSvcb(TestCase):
 
     def test_validate_svcparam_alpn(self):
         # ids are literal values, so there's nothing to escape
-        for alpn in (['h2'], ['a;b', 'h2'], ['a\\;b'], ['f,oo', 'c d']):
+        for alpn in (['h2'], ['a;b', 'h2'], ['a\\;b'], ['f,oo', 'c d'], ['😅']):
             self.assertEqual([], validate_svcparam_alpn(alpn))
 
         self.assertEqual(['missing value(s)'], validate_svcparam_alpn([]))
         self.assertEqual(
             ['missing value(s)'], validate_svcparam_alpn(['h2', None])
         )
-        self.assertEqual(
-            ['non ASCII character in "😅"'],
-            validate_svcparam_alpn(['h2', '😅']),
-        )
         self.assertEqual(['alpn is not a list'], validate_svcparam_alpn('h2'))
-        reasons = validate_svcparam_alpn(['😅', None], validator_id='xyz')
+        reasons = validate_svcparam_alpn([None, None], validator_id='xyz')
         self.assertEqual(['xyz', 'xyz'], [r.validator_id for r in reasons])
 
     def test_supported_params_parser_gets_decoded_value(self):
@@ -922,11 +918,11 @@ class TestRecordSvcb(TestCase):
                     'value': {
                         'svcpriority': 1,
                         'targetname': 'foo.bar.com.',
-                        'svcparams': {'alpn': ['h2', '😅']},
+                        'svcparams': {'alpn': ['h2', None]},
                     },
                 },
             )
-        self.assertEqual(['non ASCII character in "😅"'], ctx.exception.reasons)
+        self.assertEqual(['missing value(s)'], ctx.exception.reasons)
 
         # svcbvaluelist that is not a list
         with self.assertRaises(ValidationError) as ctx:
