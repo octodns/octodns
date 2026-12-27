@@ -691,7 +691,12 @@ class TestSrvValue(TestCase):
         good = [
             {'priority': 10, 'weight': 20, 'port': 443, 'target': 'h.u.t.'},
             {'priority': 0, 'weight': 0, 'port': 0, 'target': '.'},
-            {'priority': 65535, 'weight': 65535, 'port': 65535, 'target': 'h.'},
+            {
+                'priority': 65535,
+                'weight': 65535,
+                'port': 65535,
+                'target': 'h.u.t.',
+            },
         ]
         self.assertEqual([], validate(SrvValue, good, 'SRV'))
 
@@ -700,7 +705,7 @@ class TestSrvValue(TestCase):
             ['priority "-1" out of range 0-65535'],
             validate(
                 SrvValue,
-                [{'priority': -1, 'weight': 1, 'port': 80, 'target': 'h.'}],
+                [{'priority': -1, 'weight': 1, 'port': 80, 'target': 'h.u.t.'}],
                 'SRV',
             ),
         )
@@ -713,7 +718,7 @@ class TestSrvValue(TestCase):
                     'priority': 65536,
                     'weight': 70000,
                     'port': 99999,
-                    'target': 'h.',
+                    'target': 'h.u.t.',
                 }
             ],
             'SRV',
@@ -747,28 +752,65 @@ class TestSrvValue(TestCase):
             ['port 0 is reserved; must be > 0 when target is not "."'],
             validate(
                 SrvValue,
-                [{'priority': 10, 'weight': 10, 'port': 0, 'target': 'h.'}],
+                [{'priority': 10, 'weight': 10, 'port': 0, 'target': 'h.u.t.'}],
                 'SRV',
             ),
         )
 
-        # missing/non-int fields are silently skipped (base validator owns
-        # those reasons)
+        # missing, non-integer, and invalid fields
+        good = {'priority': 1, 'weight': 2, 'port': 3, 'target': 'h.u.t.'}
+        for field in ('priority', 'weight', 'port'):
+            missing = {k: v for k, v in good.items() if k != field}
+            self.assertEqual(
+                [f'missing {field}'], validate(SrvValue, [missing], 'SRV')
+            )
+            for bad in ('nope', '', None):
+                self.assertEqual(
+                    [f'invalid {field} "{bad}"'],
+                    validate(SrvValue, [good | {field: bad}], 'SRV'),
+                )
+        for bad in ('', None):
+            self.assertEqual(
+                ['missing target'],
+                validate(SrvValue, [good | {'target': bad}], 'SRV'),
+            )
         self.assertEqual(
-            [],
+            ['SRV target "foo..bar." is not a valid FQDN'],
+            validate(SrvValue, [good | {'target': 'foo..bar.'}], 'SRV'),
+        )
+
+        # every value is checked, a bad one doesn't hide problems in the next
+        self.assertEqual(
+            ['missing port', 'weight must be 0 when target is "."'],
             validate(
                 SrvValue,
                 [
-                    {
-                        'priority': 'nope',
-                        'weight': 10,
-                        'port': 80,
-                        'target': 'h.',
-                    },
-                    {'priority': 10, 'port': 80, 'target': 'h.'},
+                    {'priority': 1, 'weight': 2, 'target': 'h.u.t.'},
+                    {'priority': 0, 'weight': 2, 'port': 0, 'target': '.'},
                 ],
                 'SRV',
             ),
+        )
+
+    def test_strict_missing_fields(self):
+        # the strict set doesn't include srv-value, so srv-value-rfc has to
+        # catch these before the value is built
+        self.addCleanup(Record.enable_validators, ['legacy'])
+        Record.enable_validators(['strict'])
+        with self.assertRaises(ValidationError) as ctx:
+            Record.new(
+                Zone('unit.tests.', []),
+                '_sip._tcp',
+                {'type': 'SRV', 'ttl': 600, 'value': {}},
+            )
+        self.assertEqual(
+            [
+                'missing priority',
+                'missing weight',
+                'missing port',
+                'missing target',
+            ],
+            ctx.exception.reasons,
         )
 
     def test_rfc_validators_opt_in(self):
