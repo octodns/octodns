@@ -233,10 +233,26 @@ class BaseProvider(BaseSource):
            - Must call :meth:`supports_warn_or_except` with information about any
              changes that are made to have them logged or throw errors depending
              on the provider configuration.
+           - ``desired`` includes records this target doesn't manage, those that
+             are ``ignored``, ``excluded``, or not ``included`` for it, so that
+             checks comparing records see the whole zone. Skip support actions
+             for records where ``record.managed_by(self.id)`` is False.
+             :meth:`plan` drops any change for such records.
         '''
 
         for record in desired.records:
-            if not self.supports(record):
+            if not record.managed_by(self.id):
+                # Not ours to check or modify. Types we don't support still
+                # can't be left in desired, some providers write everything
+                # that's in it.
+                if not self.supports(record):
+                    self.log.debug(
+                        '_process_desired_zone: omitting unmanaged record=%s %s, type not supported',
+                        record.fqdn,
+                        record._type,
+                    )
+                    desired.remove_record(record)
+            elif not self.supports(record):
                 msg = f'{record._type} records not supported for {record.fqdn}'
                 fallback = 'omitting record'
                 self.supports_warn_or_except(msg, fallback)
@@ -338,7 +354,13 @@ class BaseProvider(BaseSource):
                     desired.decoded_name,
                 )
         else:
-            if record:
+            if record and not record.managed_by(self.id):
+                self.log.debug(
+                    '_process_desired_zone: omitting unmanaged root NS record=%s, not supported',
+                    record.fqdn,
+                )
+                desired.remove_record(record)
+            elif record:
                 # we can't manage root NS records, get rid of it
                 msg = f'root NS record not supported for {record.fqdn}'
                 fallback = 'ignoring it'
@@ -1045,16 +1067,18 @@ class BaseProvider(BaseSource):
         1. Populate existing state from the provider via :meth:`populate`
         2. Process desired zone via :meth:`_process_desired_zone`, after
            clearing its ``dnssec`` config when the zone's ``dnssec.targets``
-           doesn't list this provider
+           doesn't list this provider and noting which records this provider
+           doesn't manage
         3. Process existing zone via :meth:`_process_existing_zone`
         4. Run target zone processors
         5. Run source and target zone processors
         6. Compute changes between existing and desired
         7. Filter changes via :meth:`_include_change`
         8. Add extra changes via :meth:`_extra_changes`
-        9. Add metadata, including DNSSEC signing state changes, via
-           :meth:`_plan_meta`
-        10. Create and return a Plan (or None if no changes)
+        9. Drop changes for the unmanaged records noted in step 2
+        10. Add metadata, including DNSSEC signing state changes, via
+            :meth:`_plan_meta`
+        11. Create and return a Plan (or None if no changes)
 
         :param desired: The desired zone state to sync to this provider.
         :type desired: octodns.zone.Zone
@@ -1098,6 +1122,11 @@ class BaseProvider(BaseSource):
         dnssec_targets = desired.dnssec.get('targets')
         if dnssec_targets is not None and self.id not in dnssec_targets:
             desired.dnssec = {}
+
+        # Decide once, from the zone as configured, which records this target
+        # doesn't manage. That way it holds no matter what the hooks,
+        # processors, or _extra_changes do to or with those records.
+        unmanaged = {r for r in desired.records if not r.managed_by(self.id)}
 
         desired = self._process_desired_zone(desired)
 
@@ -1155,6 +1184,16 @@ class BaseProvider(BaseSource):
                 '\n  '.join([str(c) for c in extra]),
             )
             changes += extra
+
+        # drop anything for records this target doesn't manage, extras included
+        before = len(changes)
+        changes = [c for c in changes if c.record not in unmanaged]
+        after = len(changes)
+        if before != after:
+            self.log.debug(
+                'plan:   dropped %d changes for unmanaged records',
+                before - after,
+            )
 
         meta = self._plan_meta(
             existing=existing, desired=desired, changes=changes

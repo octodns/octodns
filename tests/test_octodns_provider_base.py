@@ -2,6 +2,7 @@
 #
 #
 
+from itertools import product
 from json import dumps, loads
 from logging import getLogger
 from pprint import pformat
@@ -2330,6 +2331,257 @@ class TestBaseProvider(TestCase):
         self.assertEqual(
             {'plan': {'existing': 'free', 'desired': 'pro'}}, plan.meta
         )
+
+
+class TestBaseProviderUnmanagedRecords(TestCase):
+    # each of these means the target `test` doesn't manage the record
+    UNMANAGED = (
+        {'ignored': True},
+        {'excluded': ['test']},
+        {'included': ['other']},
+    )
+
+    A = {'type': 'A', 'ttl': 60, 'value': '1.2.3.4'}
+    DS = {
+        'type': 'DS',
+        'ttl': 60,
+        'value': {
+            'key_tag': 1,
+            'algorithm': 13,
+            'digest_type': 2,
+            'digest': 'ab' * 32,
+        },
+    }
+    MX = {
+        'type': 'MX',
+        'ttl': 60,
+        'value': {'preference': 10, 'exchange': 'mx.unit.tests.'},
+    }
+    NS = {'type': 'NS', 'ttl': 60, 'value': 'ns1.unit.tests.'}
+
+    class LiveProvider(HelperProvider):
+        # A HelperProvider that has `live` records and remembers what
+        # _process_desired_zone came up with
+        SUPPORTS = set(('A', 'DS', 'NS', 'PTR'))
+        SUPPORTS_GEO = False
+        SUPPORTS_ROOT_NS = True
+
+        def __init__(self, live=[], strict_supports=True, **kwargs):
+            # root NS warnings are only of interest to the root NS tests
+            kwargs.setdefault('root_ns_warnings', False)
+            super().__init__(**kwargs)
+            self.live = live
+            self.strict_supports = strict_supports
+            self.processed = None
+
+        def populate(self, zone, target=False, lenient=False):
+            for name, data in self.live:
+                zone.add_record(
+                    Record.new(zone, name, data, lenient=lenient),
+                    lenient=lenient,
+                )
+            return True
+
+        def _process_desired_zone(self, desired):
+            self.processed = super()._process_desired_zone(desired)
+            return self.processed
+
+    class OmittingProvider(LiveProvider):
+        # Doesn't know about managed_by, omits all A records
+
+        def _process_desired_zone(self, desired):
+            for record in desired.records:
+                if record._type == 'A':
+                    self.supports_warn_or_except('no A', 'omitting record')
+                    desired.remove_record(record)
+            return super()._process_desired_zone(desired)
+
+    class DsNeedsNsProvider(LiveProvider):
+        # Checks one record against another, a DS requires an NS with its name
+
+        def _process_desired_zone(self, desired):
+            nses = {r.name for r in desired.records if r._type == 'NS'}
+            for record in desired.records:
+                if record._type == 'DS' and record.name not in nses:
+                    self.supports_warn_or_except('DS w/o NS', 'omitting record')
+                    desired.remove_record(record)
+            return super()._process_desired_zone(desired)
+
+    def _zone(self, *records):
+        zone = Zone('unit.tests.', [])
+        for name, data in records:
+            zone.add_record(Record.new(zone, name, data))
+        return zone
+
+    def _cases(self):
+        return product(self.UNMANAGED, (True, False))
+
+    def _changes(self, plan):
+        return [
+            (c.__class__, c.record.name, c.record._type) for c in plan.changes
+        ]
+
+    def test_unsupported_type(self):
+        for octodns, strict in self._cases():
+            with self.subTest(octodns=octodns, strict_supports=strict):
+                provider = self.LiveProvider(strict_supports=strict)
+                zone = self._zone(('mx', {**self.MX, 'octodns': octodns}))
+                with self.assertNoLogs('HelperProvider', level='WARNING'):
+                    self.assertIsNone(provider.plan(zone))
+                self.assertEqual(set(), provider.processed.records)
+                # the source zone isn't touched
+                self.assertEqual(1, len(zone.records))
+
+        # the target does manage this one
+        provider = self.LiveProvider(strict_supports=True)
+        with self.assertRaises(SupportsException):
+            provider.plan(self._zone(('mx', self.MX)))
+
+    def test_unsupported_type_not_in_plan_desired(self):
+        for octodns, strict in self._cases():
+            with self.subTest(octodns=octodns, strict_supports=strict):
+                provider = self.LiveProvider(strict_supports=strict)
+                plan = provider.plan(
+                    self._zone(
+                        ('a', self.A), ('mx', {**self.MX, 'octodns': octodns})
+                    )
+                )
+                self.assertEqual([(Create, 'a', 'A')], self._changes(plan))
+                self.assertEqual(
+                    [('a', 'A')],
+                    [(r.name, r._type) for r in plan.desired.records],
+                )
+
+    def test_override_omits_record(self):
+        live = [('a', self.A)]
+        for octodns in self.UNMANAGED:
+            with self.subTest(octodns=octodns):
+                provider = self.OmittingProvider(live, strict_supports=False)
+                zone = self._zone(('a', {**self.A, 'octodns': octodns}))
+                with self.assertLogs('HelperProvider', level='DEBUG') as lc:
+                    self.assertIsNone(provider.plan(zone))
+                self.assertIn(
+                    'DEBUG:HelperProvider:plan:   dropped 1 changes for '
+                    'unmanaged records',
+                    lc.output,
+                )
+
+        # without the flag the live record is deleted
+        provider = self.OmittingProvider(live, strict_supports=False)
+        plan = provider.plan(self._zone(('a', self.A)))
+        self.assertEqual([(Delete, 'a', 'A')], self._changes(plan))
+
+    def test_processor_removes_record(self):
+        class RemovingProcessor(BaseProcessor):
+            seen = None
+
+            def process_source_and_target_zones(
+                self, desired, existing, target, lenient=False
+            ):
+                self.seen = {r.name for r in desired.records}
+                for record in desired.records:
+                    desired.remove_record(record)
+                return desired, existing
+
+        for octodns, strict in self._cases():
+            with self.subTest(octodns=octodns, strict_supports=strict):
+                provider = self.LiveProvider(
+                    [('a', self.A)], strict_supports=strict
+                )
+                processor = RemovingProcessor('removing')
+                zone = self._zone(('a', {**self.A, 'octodns': octodns}))
+                self.assertIsNone(provider.plan(zone, processors=[processor]))
+                # processors still see the unmanaged record
+                self.assertEqual({'a'}, processor.seen)
+
+    def test_cross_record_checks(self):
+        live = [('sub', self.DS), ('sub', self.NS)]
+        for octodns, strict in self._cases():
+            with self.subTest(octodns=octodns, strict_supports=strict):
+                provider = self.DsNeedsNsProvider(live, strict_supports=strict)
+                zone = self._zone(
+                    ('sub', self.DS), ('sub', {**self.NS, 'octodns': octodns})
+                )
+                with self.assertNoLogs('HelperProvider', level='WARNING'):
+                    self.assertIsNone(provider.plan(zone))
+                self.assertEqual(
+                    {'DS', 'NS'}, {r._type for r in provider.processed.records}
+                )
+
+        # the check does fire when there's no NS at all
+        provider = self.DsNeedsNsProvider(live, strict_supports=True)
+        with self.assertRaises(SupportsException):
+            provider.plan(self._zone(('sub', self.DS)))
+
+    def test_root_ns(self):
+        for supports_root_ns in (True, False):
+            for octodns, strict in self._cases():
+                with self.subTest(
+                    octodns=octodns,
+                    strict_supports=strict,
+                    supports_root_ns=supports_root_ns,
+                ):
+                    provider = self.LiveProvider(
+                        [('', {**self.NS, 'value': 'live.unit.tests.'})],
+                        strict_supports=strict,
+                        root_ns_warnings=True,
+                    )
+                    provider.SUPPORTS_ROOT_NS = supports_root_ns
+                    zone = self._zone(('', {**self.NS, 'octodns': octodns}))
+                    with self.assertNoLogs('HelperProvider', level='WARNING'):
+                        self.assertIsNone(provider.plan(zone))
+                    self.assertEqual(
+                        supports_root_ns, bool(provider.processed.root_ns)
+                    )
+
+    def test_unsupported_features(self):
+        dynamic = {
+            **self.A,
+            'dynamic': {
+                'pools': {'one': {'values': [{'value': '1.1.1.1'}]}},
+                'rules': [{'pool': 'one'}],
+            },
+        }
+        ptr = {'type': 'PTR', 'ttl': 60, 'values': ['a.tests.', 'b.tests.']}
+        for data in (dynamic, ptr):
+            for octodns, strict in self._cases():
+                with self.subTest(
+                    octodns=octodns, strict_supports=strict, type=data['type']
+                ):
+                    provider = self.LiveProvider(strict_supports=strict)
+                    zone = self._zone(('x', {**data, 'octodns': octodns}))
+                    record = list(zone.records)[0]
+                    before = record.data
+                    with self.assertNoLogs('HelperProvider', level='WARNING'):
+                        self.assertIsNone(provider.plan(zone))
+                    processed = list(provider.processed.records)
+                    self.assertEqual(1, len(processed))
+                    # the very same object, not a modified copy
+                    self.assertIs(record, processed[0])
+                    self.assertEqual(before, processed[0].data)
+
+            # the target does manage this one
+            provider = self.LiveProvider(strict_supports=True)
+            with self.assertRaises(SupportsException):
+                provider.plan(self._zone(('x', data)))
+
+    def test_extra_changes(self):
+        live = [('managed', self.A), ('unmanaged', self.A)]
+        for octodns, strict in self._cases():
+            with self.subTest(octodns=octodns, strict_supports=strict):
+                zone = self._zone(
+                    ('managed', self.A),
+                    ('unmanaged', {**self.A, 'octodns': octodns}),
+                )
+                provider = self.LiveProvider(
+                    live,
+                    strict_supports=strict,
+                    extra_changes=[Update(r, r) for r in zone.records],
+                )
+                plan = provider.plan(zone)
+                self.assertEqual(
+                    [(Update, 'managed', 'A')], self._changes(plan)
+                )
 
 
 class TestBaseProviderSupportsRootNs(TestCase):

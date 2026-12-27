@@ -649,8 +649,8 @@ class Zone(object):
         :rtype: list[octodns.record.change.Change]
 
         .. important::
-           - Skips records marked as ``ignored``
-           - Respects record-level ``included`` and ``excluded`` lists
+           - Skips records the target doesn't manage, see
+             :meth:`octodns.record.base.Record.managed_by`
            - Only includes changes for record types the target supports
            - Returns Creates, Updates (via record.changes), and Deletes
         '''
@@ -661,54 +661,29 @@ class Zone(object):
         # match name and _type with it
         desired_records = {r: r for r in desired.records}
 
+        def log_unmanaged(record):
+            self.log.debug(
+                'changes:  skipping record=%s %s - %s',
+                record.fqdn,
+                record._type,
+                (
+                    'ignored'
+                    if record.ignored
+                    else f'not managed by {target.id}'
+                ),
+            )
+
         changes = []
 
         # Find diffs & removes
         for record in self.records:
-            if record.ignored:
-                self.log.debug(
-                    'changes:  skipping record=%s %s - ignored',
-                    record.fqdn,
-                    record._type,
-                )
-                continue
-            elif len(record.included) > 0 and target.id not in record.included:
-                self.log.debug(
-                    'changes:  skipping record=%s %s - %s not included ',
-                    record.fqdn,
-                    record._type,
-                    target.id,
-                )
-                continue
-            elif target.id in record.excluded:
-                self.log.debug(
-                    'changes:  skipping record=%s %s - %s excluded ',
-                    record.fqdn,
-                    record._type,
-                    target.id,
-                )
+            if not record.managed_by(target.id):
+                log_unmanaged(record)
                 continue
             try:
                 desired_record = desired_records[record]
-                if desired_record.ignored:
-                    self.log.debug(
-                        'changes:  skipping record=%s %s - ignored',
-                        record.fqdn,
-                        record._type,
-                    )
-                    continue
-                elif (
-                    len(desired_record.included) > 0
-                    and target.id not in desired_record.included
-                ):
-                    self.log.debug(
-                        'changes:  skipping record=%s %s - %s not included',
-                        record.fqdn,
-                        record._type,
-                        target.id,
-                    )
-                    continue
-                elif target.id in desired_record.excluded:
+                if not desired_record.managed_by(target.id):
+                    log_unmanaged(desired_record)
                     continue
             except KeyError:
                 if not target.supports(record):
@@ -743,28 +718,8 @@ class Zone(object):
         # This uses set math and our special __hash__ and __cmp__ functions as
         # well
         for record in desired.records - self.records:
-            if record.ignored:
-                self.log.debug(
-                    'changes:  skipping record=%s %s - ignored',
-                    record.fqdn,
-                    record._type,
-                )
-                continue
-            elif len(record.included) > 0 and target.id not in record.included:
-                self.log.debug(
-                    'changes:  skipping record=%s %s - %s not included ',
-                    record.fqdn,
-                    record._type,
-                    target.id,
-                )
-                continue
-            elif target.id in record.excluded:
-                self.log.debug(
-                    'changes:  skipping record=%s %s - %s excluded ',
-                    record.fqdn,
-                    record._type,
-                    target.id,
-                )
+            if not record.managed_by(target.id):
+                log_unmanaged(record)
                 continue
 
             if not target.supports(record):

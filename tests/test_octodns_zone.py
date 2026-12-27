@@ -908,6 +908,32 @@ class TestZone(TestCase):
         self.assertTrue(zone_missing.changes(zone_normal, provider))
         self.assertFalse(zone_missing.changes(zone_included, provider))
 
+    def test_changes_logs_not_managed_by(self):
+        provider = SimpleProvider()
+        msg = 'DEBUG:Zone:changes:  skipping record=www.unit.tests. A - not managed by test'
+
+        def zone_with(**extra):
+            zone = Zone('unit.tests.', [])
+            data = {'ttl': 60, 'type': 'A', 'value': '9.9.9.9', **extra}
+            zone.add_record(Record.new(zone, 'www', data))
+            return zone
+
+        normal = zone_with(ttl=61)
+        missing = Zone('unit.tests.', [])
+        for octodns in ({'excluded': ['test']}, {'included': ['other']}):
+            unmanaged = zone_with(octodns=octodns)
+            for case, existing, desired in (
+                ('existing', unmanaged, missing),
+                ('desired', normal, unmanaged),
+                ('addition', missing, unmanaged),
+            ):
+                with self.subTest(octodns=octodns, case=case):
+                    with self.assertLogs('Zone', level='DEBUG') as ctx:
+                        self.assertEqual(
+                            [], existing.changes(desired, provider)
+                        )
+                    self.assertIn(msg, ctx.output)
+
     def assertEqualNameAndValues(self, a, b):
         a = dict([(r.name, r.values[0]) for r in a])
         b = dict([(r.name, r.values[0]) for r in b])

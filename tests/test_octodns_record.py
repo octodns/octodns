@@ -827,6 +827,32 @@ class TestRecord(TestCase):
         )
         self.assertFalse(new.ignored)
 
+    def test_managed_by(self):
+        for octodns, expected in (
+            (None, True),
+            ({}, True),
+            ({'ignored': False}, True),
+            ({'ignored': True}, False),
+            ({'excluded': []}, True),
+            ({'excluded': ['other']}, True),
+            ({'excluded': ['test']}, False),
+            ({'excluded': ['other', 'test']}, False),
+            ({'included': []}, True),
+            ({'included': ['test']}, True),
+            ({'included': ['other', 'test']}, True),
+            ({'included': ['other']}, False),
+            # any one of them is enough
+            ({'ignored': True, 'included': ['test']}, False),
+            ({'excluded': ['test'], 'included': ['test']}, False),
+            ({'excluded': ['other'], 'included': ['test']}, True),
+        ):
+            with self.subTest(octodns=octodns):
+                data = {'ttl': 44, 'type': 'A', 'value': '1.2.3.4'}
+                if octodns is not None:
+                    data['octodns'] = octodns
+                record = Record.new(self.zone, 'a', data)
+                self.assertIs(expected, record.managed_by('test'))
+
     def test_ordering_functions(self):
         a = Record.new(
             self.zone, 'a', {'ttl': 44, 'type': 'A', 'value': '1.2.3.4'}

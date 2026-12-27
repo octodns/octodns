@@ -56,8 +56,14 @@ Planning Phase
   * Handles multi-value PTR record support
   * Handles root NS record support
   * May warn or raise exceptions based on ``strict_supports`` setting
+  * Skips these checks for records the target doesn't manage, those that are
+    ``ignored``, ``excluded``, or not ``included`` for it. They stay in the
+    desired zone, so checks that compare records see the whole zone, unless the
+    target doesn't support their type
   * Providers may overide this method to add additional checks or
-    modifications, they must always call super to allow the above processing
+    modifications, they must always call super to allow the above processing.
+    Overrides should use :py:meth:`~octodns.record.base.Record.managed_by` to
+    skip records the target doesn't manage
 
 * **Existing zone processing**: The target provider calls
   :py:meth:`~octodns.provider.base.BaseProvider._process_existing_zone` to
@@ -83,7 +89,7 @@ Planning Phase
   desired records
 
   * Identifies records to create, update, or delete
-  * Honors record-level ``ignored``, ``included``, and ``excluded`` flags
+  * Skips records the target doesn't manage
   * Skips records not supported by the target
 
 * **Change filtering**: The target provider's
@@ -98,6 +104,13 @@ Planning Phase
   provider-specific changes
 
   * Allows providers to add changes for ancillary records or zone configuration
+
+* **Unmanaged records**: Any remaining change, including an extra change, for a
+  record that the target doesn't manage is dropped
+
+  * This is decided from the record's flags before desired zone processing, so
+    later steps can't cause a change to an unmanaged record
+  * Processors that modify the plan run after this step
 
 * **Meta changes**: The target provider's
   :py:meth:`~octodns.provider.base.BaseProvider._plan_meta` method provides
