@@ -587,6 +587,61 @@ class TestRecordSvcb(TestCase):
             value({'key667': [1, 2]}), value({'key667': ['1', '2']})
         )
 
+    def test_svcparams_list_invalid_items(self):
+        def reasons(svcparams):
+            with self.assertRaises(ValidationError) as ctx:
+                Record.new(
+                    self.zone,
+                    'foo',
+                    {
+                        'type': 'SVCB',
+                        'ttl': 600,
+                        'value': {
+                            'svcpriority': 1,
+                            'targetname': 'foo.bar.com.',
+                            'svcparams': svcparams,
+                        },
+                    },
+                )
+            return ctx.exception.reasons
+
+        # these would otherwise be published as their python representation
+        for key in ('key667', 'alpn', 'mandatory', 'ipv4hint'):
+            for item in (None, True, [1, 2], {'a': 1}):
+                with self.subTest(key=key, item=item):
+                    self.assertEqual(
+                        [f'SvcParam {key} has an invalid list item'],
+                        reasons({key: ['x', item]}),
+                    )
+
+        # integers aren't addresses in presentation format
+        self.assertEqual(
+            ['ipv4hint "1" is not a valid IPv4 address'],
+            reasons({'ipv4hint': [1]}),
+        )
+        self.assertEqual(
+            ['ipv6hint "1" is not a valid IPv6 address'],
+            reasons({'ipv6hint': [1]}),
+        )
+
+        # numbers are fine where the key takes them
+        record = Record.new(
+            self.zone,
+            'foo',
+            {
+                'type': 'SVCB',
+                'ttl': 600,
+                'value': {
+                    'svcpriority': 1,
+                    'targetname': 'foo.bar.com.',
+                    'svcparams': {'key667': [1, 2.5, 'x']},
+                },
+            },
+        )
+        self.assertEqual(
+            '1 foo.bar.com. key667=1,2.5,x', record.values[0].to_rdata_text()
+        )
+
     def test_svcparams_single_quote_stripping(self):
         for rdata, expected in (
             ("1 . key667='abc'", 'abc'),
@@ -1100,7 +1155,9 @@ class TestRecordSvcb(TestCase):
                     },
                 },
             )
-        self.assertEqual(['missing value(s)'], ctx.exception.reasons)
+        self.assertEqual(
+            ['SvcParam alpn has an invalid list item'], ctx.exception.reasons
+        )
 
         # svcbvaluelist that is not a list
         with self.assertRaises(ValidationError) as ctx:

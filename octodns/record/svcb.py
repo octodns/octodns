@@ -91,6 +91,10 @@ def validate_svcparam_iphint(ip_version, svcparamvalue, validator_id=None):
         return reasons
     for address in svcparamvalue:
         try:
+            # the address classes also take integers, which aren't addresses
+            # as far as presentation format goes
+            if not isinstance(address, str):
+                raise AddressValueError()
             if ip_version == 4:
                 IPv4Address(address)
             if ip_version == 6:
@@ -521,6 +525,20 @@ class SvcbValueValidator(ValueValidator):
                                 validator_id=self.id,
                             )
                         )
+                    # numbers are rendered with str, anything else in a list
+                    # would be published as its python representation
+                    if isinstance(svcparamvalue, list) and any(
+                        isinstance(item, bool)
+                        or not isinstance(item, (str, int, float))
+                        for item in svcparamvalue
+                    ):
+                        reasons.append(
+                            ValidationReason(
+                                f'SvcParam {svcparamkey} has an invalid list item',
+                                validator_id=self.id,
+                            )
+                        )
+                        continue
                     # XXX: Should we test for keys existing when set in 'mandatory'?
                     if svcparamkey.startswith('key'):
                         reasons += validate_svckey_number(
