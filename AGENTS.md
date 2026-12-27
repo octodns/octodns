@@ -209,9 +209,9 @@ The coverage requirements are checked via [script/coverage](script/coverage).
 
 #### No Network Access in Tests
 
-Tests must never open a socket or touch the network: no DNS queries, no HTTP requests, and no connections to localhost. Tests run under [pytest-socket](https://github.com/miketheman/pytest-socket) with `--disable-socket`, set in [pyproject.toml](pyproject.toml) and by the scripts in [script/](script/), which fails any test that tries.
+Tests must never open a socket or touch the network: no DNS queries, no HTTP requests, and no connections to localhost. Tests run under [pytest-socket](https://github.com/miketheman/pytest-socket) with `--disable-socket`, set in [pyproject.toml](pyproject.toml) and by the scripts in [script/](script/). The guard blocks only socket creation, `socket.getaddrinfo`, and `socket.gethostbyname`, so calls such as `socket.gethostbyaddr`, or code that catches the error, can get past it. A passing test isn't proof that it stayed offline.
 
-1. **Mock at the boundary**: When code under test would use the network, patch the client, resolver, or session it calls and return canned data. A test that fails with `A test tried to use socket.socket.` needs a mock, not an exception to the rule.
+1. **Mock at the boundary**: When code under test would use the network, patch the client, resolver, or session it calls and return canned data. A test that fails with `A test tried to use socket.socket.` needs a mock, not an exception to the rule, unless only asyncio's event loop needs the socket (see item 3).
 2. **Never turn the guard off**: Don't use pytest-socket's `enable_socket` marker, `socket_enabled` fixture, `allow_hosts` marker, or the `--force-enable-socket`, `--allow-hosts`, and `--allow-unix-socket` options. They open up far more than any test needs. [script/lint](script/lint) fails if the markers or fixture appear anywhere in [tests/](tests/).
 3. **asyncio is the one exception**: An asyncio event loop creates a socket pair to wake itself up, so code that runs one (`asyncio.run`, `new_event_loop`) fails under `--disable-socket` even when it sends nothing. Decorate those tests with `@socketpair_only` from [tests/helpers.py](tests/helpers.py). It permits `socket.socketpair()` only, and everything else stays blocked. Any network calls the code makes must still be mocked.
 

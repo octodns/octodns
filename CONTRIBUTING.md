@@ -34,7 +34,7 @@ Here are a few things you can do that will increase the likelihood of your pull 
 
 - Bug fixes require specific tests covering the addressed behavior.
 
-- Tests must not use sockets or the network. They run with [pytest-socket](https://github.com/miketheman/pytest-socket)'s `--disable-socket`, and [`script/lint`](/script/lint) rejects its markers for turning that off. Mock the client or resolver instead. If asyncio's event loop is the only thing that needs a socket, decorate the test with `@socketpair_only` from [`tests/helpers.py`](/tests/helpers.py).
+- Tests must not use sockets or the network. They run with [pytest-socket](https://github.com/miketheman/pytest-socket)'s `--disable-socket`, and [`script/lint`](/script/lint) rejects its markers and fixture for turning that off. Mock the client or resolver instead. If asyncio's event loop is the only thing that needs a socket, decorate the test with `@socketpair_only` from [`tests/helpers.py`](/tests/helpers.py).
 
 - Write or update documentation. If you have added a feature or changed an existing one, please make appropriate changes to the docs. Doc-only PRs are always welcome.
 
