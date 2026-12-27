@@ -546,6 +546,49 @@ class TestRecordSvcb(TestCase):
         self.assertNotEqual(value(['f,oo', 'h2']), value(['f', 'oo', 'h2']))
         self.assertNotEqual(value(['f\\', 'oo']), value(['f,oo']))
 
+    def test_svcparams_to_rdata_text(self):
+        def value(svcparams):
+            return SvcbValue(
+                {
+                    'svcpriority': 1,
+                    'targetname': 'foo.example.com.',
+                    'svcparams': svcparams,
+                }
+            )
+
+        # none
+        self.assertEqual('', value({}).svcparams_to_rdata_text())
+        self.assertEqual('1 foo.example.com.', value({}).to_rdata_text())
+
+        # sorted by key number, quoted and escaped as in to_rdata_text
+        v = value(
+            {
+                'key667': 'hello world',
+                'port': 443,
+                'no-default-alpn': None,
+                'alpn': ['h2', 'f,oo'],
+            }
+        )
+        expected = (
+            r'alpn="h2,f\\,oo" no-default-alpn port=443 key667="hello world"'
+        )
+        self.assertEqual(expected, v.svcparams_to_rdata_text())
+        self.assertEqual(f'1 foo.example.com. {expected}', v.to_rdata_text())
+
+    def test_svcparams_list_non_string_items(self):
+        def value(svcparams):
+            return SvcbValue(
+                {'svcpriority': 1, 'targetname': '.', 'svcparams': svcparams}
+            )
+
+        # converted with str, as scalars are
+        self.assertEqual(
+            '1 . key667=1,2', value({'key667': [1, 2]}).to_rdata_text()
+        )
+        self.assertEqual(
+            value({'key667': [1, 2]}), value({'key667': ['1', '2']})
+        )
+
     def test_svcparams_single_quote_stripping(self):
         for rdata, expected in (
             ("1 . key667='abc'", 'abc'),

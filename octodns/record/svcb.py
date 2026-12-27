@@ -308,7 +308,7 @@ def _split_fields(value):
 def _join_list(items):
     '''Join list items per RFC 9460 Appendix A.1, escaping ``\\`` and ``,``.'''
     return ','.join(
-        item.replace('\\', '\\\\').replace(',', '\\,') for item in items
+        str(item).replace('\\', '\\\\').replace(',', '\\,') for item in items
     )
 
 
@@ -609,16 +609,32 @@ class _SvcbValueBase(EqualityTupleMixin, dict):
         :returns: RDATA in DNS master-file presentation format
         :rtype: str
         '''
-        params = ''
-        sorted_svcparamkeys = sorted(self.svcparams, key=svcparamkeysort)
-        for svcparamkey in sorted_svcparamkeys:
-            params += f' {svcparamkey}'
-            svcparamvalue = self.svcparams.get(svcparamkey, None)
-            if svcparamvalue is not None:
-                if isinstance(svcparamvalue, list):
-                    svcparamvalue = _join_list(svcparamvalue)
-                params += f'={_charstring_encode(svcparamvalue)}'
+        params = self.svcparams_to_rdata_text()
+        if params:
+            params = f' {params}'
         return f'{self.svcpriority} {self.targetname}{params}'
+
+    def svcparams_to_rdata_text(self):
+        '''Render only this value's SvcParams as RDATA presentation text.
+
+        This is the SvcParams portion of `to_rdata_text`, for providers whose
+        APIs take the priority, target, and SvcParams as separate fields.
+
+        :returns: the SvcParams in DNS master-file presentation format, sorted
+                  by key number and separated by single spaces, or an empty
+                  string if there are none
+        :rtype: str
+        '''
+        params = []
+        for svcparamkey in sorted(self.svcparams, key=svcparamkeysort):
+            svcparamvalue = self.svcparams[svcparamkey]
+            if svcparamvalue is None:
+                params.append(svcparamkey)
+                continue
+            if isinstance(svcparamvalue, list):
+                svcparamvalue = _join_list(svcparamvalue)
+            params.append(f'{svcparamkey}={_charstring_encode(svcparamvalue)}')
+        return ' '.join(params)
 
     def template(self, params):
         if '{' not in self.targetname:
