@@ -206,7 +206,9 @@ def _tls_group(item):
     :raises ValueError: if ``item`` isn't a number from 0 to 65535
     '''
     if isinstance(item, str) and item.isascii() and item.isdigit():
-        item = int(item)
+        # without the padding, however much there is, so that it doesn't
+        # count toward the limit on the digits int() takes
+        item = int(item.lstrip('0') or '0')
     if isinstance(item, bool) or not isinstance(item, int):
         raise ValueError('group is not a number')
     if not 0 <= item <= 65535:
@@ -649,9 +651,11 @@ def _dohpath_from_wire(octets):
 
 
 def _tls_supported_groups_from_wire(octets):
-    return [
-        str(int.from_bytes(chunk, 'big')) for chunk in _wire_chunks(octets, 2)
-    ]
+    chunks = _wire_chunks(octets, 2)
+    # not valid on the wire, and `to_wire` couldn't write it back
+    if len(set(chunks)) != len(chunks):
+        raise ValueError('a group is listed twice')
+    return [str(int.from_bytes(chunk, 'big')) for chunk in chunks]
 
 
 def _tls_supported_groups_to_wire(value):
@@ -876,6 +880,8 @@ def svcparamkeysort(svcparamkey):
 # wire-format. `to_wire` is the inverse, it takes the octoDNS value and returns
 # the octets, or raises ValueError. Without it
 # `svcparam_to_generic_rdata_text` can't render the param.
+# `escapes` is optional too, set it to False for a param whose presentation
+# value can't have escape sequences, parsing then refuses them.
 #
 # cc https://datatracker.ietf.org/doc/html/rfc9460#keys
 SUPPORTED_PARAMS = {
@@ -942,6 +948,8 @@ SUPPORTED_PARAMS = {
         'validate': validate_svcparam_tls_supported_groups,
         'from_rdata_text': _svcparamvalue_list_from_rdata_text,
         'from_wire': _tls_supported_groups_from_wire,
+        # the spec forbids escape sequences in the presentation value
+        'escapes': False,
         'to_wire': _tls_supported_groups_to_wire,
     },
 }
@@ -1147,6 +1155,12 @@ class _SvcbValueBase(EqualityTupleMixin, dict):
             seen.add(name)
             decoded = None
             if len(paramvalue) != 0:
+                if '\\' in paramvalue[0] and not SUPPORTED_PARAMS.get(
+                    paramkey, {}
+                ).get('escapes', True):
+                    raise RdataParseError(
+                        f'{paramkey} can\'t have escape sequences'
+                    )
                 decoded = _charstring_decode(paramvalue[0])
                 # only registered names have a parser. A generic value is
                 # wire-format, `_canonical_svcparam` converts it

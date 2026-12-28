@@ -1957,6 +1957,54 @@ class TestRecordSvcb(TestCase):
                     SvcbValue.from_rdata_text(f'1 . {text}')['svcparams'],
                 )
 
+        # no escape sequences by name, they are how the generic form is
+        # written
+        for text in (
+            r'tls-supported-groups=\050\057,23',
+            r'tls-supported-groups="29\,23"',
+        ):
+            with self.subTest(text=text):
+                with self.assertRaises(RdataParseError) as ctx:
+                    SvcbValue.from_rdata_text(f'1 . {text}')
+                self.assertEqual(
+                    "tls-supported-groups can't have escape sequences",
+                    str(ctx.exception),
+                )
+
+        # a repeated group isn't valid on the wire, so it stays generic
+        params = {'key9': '\x00\x1d\x00\x1d'}
+        with self.assertRaises(ValidationError) as ctx:
+            self._svcb_record(params)
+        self.assertEqual(
+            [
+                'SvcParam key9 value is not valid wire-format data for tls-supported-groups'
+            ],
+            ctx.exception.reasons,
+        )
+        value = self._svcb_record(params, lenient=True).values[0]
+        self.assertEqual(params, value.svcparams)
+        self.assertEqual(
+            r'key9="\000\029\000\029"',
+            svcparam_to_generic_rdata_text('key9', value.svcparams['key9']),
+        )
+
+        # any amount of zero padding is still the same number
+        padded = '0' * 5000 + '29'
+        self.assertEqual(
+            [],
+            validate_svcparam_tls_supported_groups(
+                [padded], validator_id='xyz'
+            ),
+        )
+        self.assertEqual(
+            self._svcb_value({'tls-supported-groups': ['29']}),
+            self._svcb_value({'tls-supported-groups': [padded]}),
+        )
+        self.assertEqual(
+            [],
+            validate_svcparam_tls_supported_groups(['000'], validator_id='xyz'),
+        )
+
         # in mandatory, in either spelling
         params = {'mandatory': ['key9'], 'key9': '\x00\x1d'}
         self.assertEqual(
