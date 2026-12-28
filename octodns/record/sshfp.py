@@ -23,7 +23,7 @@ from .validator import (
 class SshfpValueValidator(ValueValidator):
     '''
     Validates SSHFP rdata: ``algorithm`` and ``fingerprint_type`` are
-    from the recognized sets in RFC 4255/6594, and the ``fingerprint``
+    from the recognized sets in RFC 4255/6594/7479/8709, and the ``fingerprint``
     hex string's length matches the fingerprint type (SHA-1 = 40,
     SHA-256 = 64).
     '''
@@ -217,7 +217,8 @@ class SshfpValueBestPracticeValidator(ValueValidator):
 
 
 class SshfpValue(EqualityTupleMixin, dict):
-    VALID_ALGORITHMS = (1, 2, 3, 4)
+    # RSA, DSA, ECDSA, Ed25519, Ed448; 5 is unassigned
+    VALID_ALGORITHMS = (1, 2, 3, 4, 6)
     VALID_FINGERPRINT_TYPES = (1, 2)
 
     VALIDATORS = [
