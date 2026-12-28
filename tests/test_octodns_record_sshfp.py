@@ -272,6 +272,42 @@ class TestRecordSshfp(TestCase):
             )
         self.assertEqual(['unrecognized algorithm "42"'], ctx.exception.reasons)
 
+        # Ed448, the example of RFC 8709 section 8
+        fingerprint = (
+            'a87f1b687ac0e57d2a081a2f282672334d90ed316d2b818ca9580ea384d92401'
+        )
+        record = Record.new(
+            self.zone,
+            '',
+            {
+                'type': 'SSHFP',
+                'ttl': 600,
+                'value': {
+                    'algorithm': 6,
+                    'fingerprint_type': 2,
+                    'fingerprint': fingerprint,
+                },
+            },
+        )
+        self.assertEqual(f'6 2 {fingerprint}', record.values[0].to_rdata_text())
+
+        # 5 is unassigned
+        with self.assertRaises(ValidationError) as ctx:
+            Record.new(
+                self.zone,
+                '',
+                {
+                    'type': 'SSHFP',
+                    'ttl': 600,
+                    'value': {
+                        'algorithm': 5,
+                        'fingerprint_type': 2,
+                        'fingerprint': fingerprint,
+                    },
+                },
+            )
+        self.assertEqual(['unrecognized algorithm "5"'], ctx.exception.reasons)
+
         # missing fingerprint_type
         with self.assertRaises(ValidationError) as ctx:
             Record.new(
