@@ -19,11 +19,17 @@ from octodns.record.svcb import (
     SvcbRecord,
     SvcbValue,
     SvcbValueBestPracticeValidator,
+    _canonical_svcparam,
+    _canonical_svcparamkey,
     _charstring_decode,
     _svcparamvalue_list_from_rdata_text,
     parse_rdata_text_svcparamvalue_list,
+    svcparam_to_generic_rdata_text,
     svcparam_value_to_rdata_text,
     validate_svcparam_alpn,
+    validate_svcparam_ech,
+    validate_svcparam_mandatory,
+    validate_svcparam_port,
 )
 from octodns.yaml import safe_dump, safe_load
 from octodns.zone import Zone
@@ -361,13 +367,13 @@ class TestRecordSvcb(TestCase):
         # safe values are left bare
         ({'alpn': ['h2', 'h3']}, 'alpn=h2,h3'),
         ({'ipv6hint': ['2001:db8::1', '::1']}, 'ipv6hint=2001:db8::1,::1'),
-        ({'key7': '/dns-query{?dns}'}, 'key7=/dns-query{?dns}'),
-        ({'key7': "it's"}, "key7=it's"),
-        ({'key7': "'"}, "key7='"),
+        ({'dohpath': '/dns-query{?dns}'}, 'dohpath=/dns-query{?dns}'),
+        ({'dohpath': "it's"}, "dohpath=it's"),
+        ({'dohpath': "'"}, "dohpath='"),
         ({'ech': 'dG90YWxseUY='}, 'ech=dG90YWxseUY='),
         # specials
-        ({'key7': '/q{;dns}', 'key8': None}, 'key7="/q{;dns}" key8'),
-        ({'key7': '/a(b){?dns}'}, 'key7="/a(b){?dns}"'),
+        ({'dohpath': '/q{;dns}', 'ohttp': None}, 'dohpath="/q{;dns}" ohttp'),
+        ({'dohpath': '/a(b){?dns}'}, 'dohpath="/a(b){?dns}"'),
         ({'key667': 'hello world'}, 'key667="hello world"'),
         ({'key667': '  x  y ', 'key668': 'z'}, 'key667="  x  y " key668=z'),
         ({'key667': 'say "hi"'}, r'key667="say \"hi\""'),
@@ -411,7 +417,6 @@ class TestRecordSvcb(TestCase):
 
     def test_svcparams_dnspython_round_trip(self):
         # an independent parser sees the same data that we do
-        names = {'dohpath': 'key7', 'ohttp': 'key8'}
         for params, text in self.CANONICAL_PARAMS:
             if params == {'alpn': ['']} or params == {'alpn': ['', '']}:
                 # empty alpn ids are invalid on the wire
@@ -426,9 +431,7 @@ class TestRecordSvcb(TestCase):
             with self.subTest(text=text):
                 other = dns_rdata_from_text('IN', 'SVCB', f'1 . {text}')
                 got = SvcbValue.from_rdata_text(other.to_text())['svcparams']
-                self.assertEqual(
-                    params, {names.get(k, k): v for k, v in got.items()}
-                )
+                self.assertEqual(params, got)
 
     def test_svcparams_parsing(self):
         for text, expected in (
@@ -497,8 +500,8 @@ class TestRecordSvcb(TestCase):
         params = {
             'alpn': ['h2', 'f,oo'],
             'port': '443',
-            'key7': '/q{;dns}',
-            'key8': None,
+            'dohpath': '/q{;dns}',
+            'ohttp': None,
             'key667': 'hello "world"',
         }
         for _type in ('SVCB', 'HTTPS'):
@@ -524,7 +527,7 @@ class TestRecordSvcb(TestCase):
                         300,
                         [
                             r'1 foo.example.com. alpn="h2,f\\,oo" port=443 '
-                            r'key7="/q{;dns}" key8 key667="hello \"world\""'
+                            r'dohpath="/q{;dns}" ohttp key667="hello \"world\""'
                         ],
                     ),
                     rrset,
@@ -1378,6 +1381,946 @@ class TestRecordSvcb(TestCase):
             ['SvcParam ohttp has value when it should not'],
             reasons({'ohttp': 'foobar'}),
         )
+
+    def _svcb_value(self, svcparams):
+        return SvcbValue(
+            {'svcpriority': 1, 'targetname': '.', 'svcparams': svcparams}
+        )
+
+    def _svcb_record(self, svcparams, lenient=False):
+        return Record.new(
+            self.zone,
+            'foo',
+            {
+                'type': 'SVCB',
+                'ttl': 600,
+                'value': {
+                    'svcpriority': 1,
+                    'targetname': 'foo.bar.com.',
+                    'svcparams': svcparams,
+                },
+            },
+            lenient=lenient,
+        )
+
+    def test_canonical_svcparamkey(self):
+        for name, param in SUPPORTED_PARAMS.items():
+            self.assertEqual(
+                name, _canonical_svcparamkey(f'key{param["key_num"]}')
+            )
+            self.assertEqual(name, _canonical_svcparamkey(name))
+        for key, expected in (
+            # the digits are compared by value
+            ('key07', 'dohpath'),
+            ('key00000007', 'dohpath'),
+            ('key000', 'mandatory'),
+            # not registered, without leading zeros
+            ('key9', 'key9'),
+            ('key667', 'key667'),
+            ('key0667', 'key667'),
+            ('key000065000', 'key65000'),
+            ('key100007', 'key100007'),
+            # more digits than int() accepts
+            (f'key{"7" * 5000}', f'key{"7" * 5000}'),
+            # malformed
+            ('key', 'key'),
+            ('keyx', 'keyx'),
+            ('key7x', 'key7x'),
+            ('key7\n', 'key7\n'),
+            ('key-7', 'key-7'),
+            ('key 7', 'key 7'),
+            ('KEY7', 'KEY7'),
+            ('nope', 'nope'),
+            ('', ''),
+            # not strings
+            (7, 7),
+            (None, None),
+        ):
+            with self.subTest(key=key):
+                self.assertEqual(expected, _canonical_svcparamkey(key))
+
+        # registered at runtime
+        self.assertEqual('key99', _canonical_svcparamkey('key99'))
+        SUPPORTED_PARAMS['customparam'] = {'key_num': 99, 'has_arg': False}
+        try:
+            self.assertEqual('customparam', _canonical_svcparamkey('key99'))
+        finally:
+            SUPPORTED_PARAMS.pop('customparam')
+        self.assertEqual('key99', _canonical_svcparamkey('key99'))
+
+    def test_svcparams_canonical_keys(self):
+        params = {
+            'key8': None,
+            'key667': 'foo',
+            'key7': '/q{?dns}',
+            'mandatory': ['key1', 'port', 'key0667', 'key08', 42],
+            'port': 443,
+            'key1': '\x02h2',
+            'key0668': ['a'],
+        }
+        expected = {
+            'ohttp': None,
+            'key667': 'foo',
+            'dohpath': '/q{?dns}',
+            'mandatory': ['alpn', 'port', 'key667', 'ohttp', 42],
+            'port': 443,
+            'alpn': ['h2'],
+            'key668': ['a'],
+        }
+        value = self._svcb_value(params)
+        # as lists to check the order too
+        self.assertEqual(list(expected.items()), list(value.svcparams.items()))
+        # what was passed in is left alone
+        self.assertEqual('key1', params['mandatory'][0])
+        self.assertIn('key7', params)
+
+        # setter
+        value = self._svcb_value({})
+        value.svcparams = params
+        self.assertEqual(list(expected.items()), list(value.svcparams.items()))
+
+        # only lists have items to look at
+        for mandatory in ('key1', None):
+            value = self._svcb_value({'mandatory': mandatory})
+            self.assertEqual({'mandatory': mandatory}, value.svcparams)
+
+    def test_svcparams_both_spellings(self):
+        # the registered name wins, whatever the order
+        for params in (
+            {'key7': '/generic{?dns}', 'dohpath': '/named{?dns}'},
+            {'dohpath': '/named{?dns}', 'key7': '/generic{?dns}'},
+        ):
+            with self.subTest(params=params):
+                expected = {'dohpath': '/named{?dns}'}
+                self.assertEqual(expected, self._svcb_value(params).svcparams)
+                value = self._svcb_value({})
+                value.svcparams = params
+                self.assertEqual(expected, value.svcparams)
+
+                spellings = '" and "'.join(params)
+                with self.assertRaises(ValidationError) as ctx:
+                    self._svcb_record(params)
+                self.assertEqual(
+                    [
+                        'SvcParam dohpath is specified twice, as '
+                        f'"{spellings}"'
+                    ],
+                    ctx.exception.reasons,
+                )
+                record = self._svcb_record(params, lenient=True)
+                self.assertEqual(expected, record.values[0].svcparams)
+
+    def test_svcparams_generic_numbers_round_trip(self):
+        # numbers and lists under a generic key are converted from the octets
+        # they'd be rendered as, so what's stored is what reading it back gives
+        zone = Zone('unit.tests.', [])
+        for svcparams, expected in (
+            ({'key3': 12}, {'port': '12594'}),
+            ({'key4': 1234}, {'ipv4hint': ['49.50.51.52']}),
+            ({'key4': [1234]}, {'ipv4hint': ['49.50.51.52']}),
+            # not valid for the key, as written
+            ({'key3': 443}, {'key3': 443}),
+            ({'key4': [1, 2]}, {'key4': [1, 2]}),
+            ({'key667': 12}, {'key667': 12}),
+        ):
+            with self.subTest(svcparams=svcparams):
+                record = Record.new(
+                    zone,
+                    'foo',
+                    {
+                        'type': 'SVCB',
+                        'ttl': 300,
+                        'value': {
+                            'svcpriority': 1,
+                            'targetname': 'foo.unit.tests.',
+                            'svcparams': svcparams,
+                        },
+                    },
+                    # the ones that don't convert aren't valid
+                    lenient=True,
+                )
+                self.assertEqual(expected, record.values[0].svcparams)
+                again = Record.from_rrset(zone, record.to_rrset(), lenient=True)
+                self.assertFalse(record.changes(again, SimpleProvider()))
+                self.assertFalse(again.changes(record, SimpleProvider()))
+
+    def test_svcparams_list_comparison_lenient(self):
+        def value(svcparams):
+            return SvcbValue(
+                {'svcpriority': 1, 'targetname': '.', 'svcparams': svcparams}
+            )
+
+        # a number isn't an address, even though the address class takes one
+        numeric = value({'ipv6hint': [1]})
+        self.assertEqual('1 . ipv6hint=1', numeric.to_rdata_text())
+        self.assertNotEqual(numeric, value({'ipv6hint': ['::1']}))
+        self.assertEqual(numeric, value({'ipv6hint': ['1']}))
+
+        # a key number with more digits than int() takes
+        huge = f'key{"7" * 5000}'
+        a = value({'mandatory': [huge, 'alpn']})
+        b = value({'mandatory': [huge, 'port']})
+        self.assertNotEqual(a, b)
+        self.assertEqual(a, value({'mandatory': [huge, 'alpn']}))
+        # two values, so that they're sorted while the record is created
+        record = Record.new(
+            Zone('unit.tests.', []),
+            'foo',
+            {
+                'type': 'SVCB',
+                'ttl': 300,
+                'values': [
+                    {
+                        'svcpriority': 1,
+                        'targetname': 'foo.unit.tests.',
+                        'svcparams': {'mandatory': [huge, 'alpn']},
+                    },
+                    {
+                        'svcpriority': 1,
+                        'targetname': 'foo.unit.tests.',
+                        'svcparams': {'mandatory': [huge, 'port']},
+                    },
+                ],
+            },
+            lenient=True,
+        )
+        self.assertEqual(2, len(record.values))
+
+    def test_svcparams_list_comparison_normalized(self):
+        def value(svcparams):
+            return SvcbValue(
+                {'svcpriority': 1, 'targetname': '.', 'svcparams': svcparams}
+            )
+
+        # mandatory is sorted by key number on the wire
+        a = value({'mandatory': ['ipv4hint', 'alpn', 'key667']})
+        b = value({'mandatory': ['key667', 'key1', 'ipv4hint']})
+        self.assertEqual(a, b)
+        self.assertEqual(hash(a), hash(b))
+        self.assertNotEqual(a, value({'mandatory': ['ipv4hint', 'alpn']}))
+        # rendered as written
+        self.assertEqual(
+            '1 . mandatory=ipv4hint,alpn,key667', a.to_rdata_text()
+        )
+
+        # ipv6 addresses have more than one spelling
+        a = value({'ipv6hint': ['2001:0DB8:0:0::1', '::1']})
+        b = value({'ipv6hint': ['2001:db8::1', '0:0:0:0:0:0:0:1']})
+        self.assertEqual(a, b)
+        self.assertEqual(hash(a), hash(b))
+        # their order is significant
+        self.assertNotEqual(a, value({'ipv6hint': ['::1', '2001:db8::1']}))
+        self.assertNotEqual(a, value({'ipv6hint': ['2001:db8::2', '::1']}))
+        self.assertEqual('1 . ipv6hint=2001:0DB8:0:0::1,::1', a.to_rdata_text())
+
+        # other lists are compared as written
+        self.assertNotEqual(
+            value({'alpn': ['h2', 'h3']}), value({'alpn': ['h3', 'h2']})
+        )
+
+        # things lenient let through are compared as written
+        for svcparams in (
+            {'ipv6hint': ['nope', '::1']},
+            {'ipv6hint': [1]},
+            {'mandatory': [1, 'alpn']},
+            {'mandatory': ['alpn', None]},
+        ):
+            with self.subTest(svcparams=svcparams):
+                self.assertEqual(value(svcparams), value(svcparams))
+        self.assertNotEqual(
+            value({'ipv6hint': ['nope', '::1']}),
+            value({'ipv6hint': ['::1', 'nope']}),
+        )
+
+    def test_svcparams_both_spellings_not_converted(self):
+        # the generic one isn't a valid port, so it stays as written, but it's
+        # still key 3 twice on the wire
+        params = {'key3': None, 'port': 443}
+        with self.assertRaises(ValidationError) as ctx:
+            self._svcb_record(params)
+        self.assertEqual(
+            [
+                'SvcParam key3 value is not valid wire-format data for port',
+                'SvcParam port is specified twice, as "key3" and "port"',
+            ],
+            ctx.exception.reasons,
+        )
+        record = self._svcb_record(params, lenient=True)
+        self.assertEqual(params, record.values[0].svcparams)
+        self.assertEqual(
+            '1 foo.bar.com. key3 port=443', record.values[0].to_rdata_text()
+        )
+
+    def test_svcparams_mandatory_item_names(self):
+        # items are named the way a generic param with that number would be
+        def mandatory(items):
+            value = SvcbValue(
+                {
+                    'svcpriority': 1,
+                    'targetname': '.',
+                    'svcparams': {'mandatory': items},
+                }
+            )
+            return value.svcparams['mandatory']
+
+        self.assertEqual(['alpn', 'key667'], mandatory(['key1', 'key0667']))
+        SUPPORTED_PARAMS['customparam'] = {'key_num': 99, 'has_arg': False}
+        try:
+            # no from_wire, so `key99` params stay `key99`, as do the items
+            self.assertEqual(['key99'], mandatory(['key99']))
+            self.assertEqual(['customparam'], mandatory(['customparam']))
+            self.assertEqual(
+                {'mandatory': ['key99']},
+                SvcbValue.from_rdata_text(r'1 . key0="\000\099"')['svcparams'],
+            )
+            SUPPORTED_PARAMS['customparam']['from_wire'] = lambda octets: None
+            self.assertEqual(['customparam'], mandatory(['key99']))
+            self.assertEqual(
+                {'mandatory': ['customparam']},
+                SvcbValue.from_rdata_text(r'1 . key0="\000\099"')['svcparams'],
+            )
+        finally:
+            SUPPORTED_PARAMS.pop('customparam')
+
+    # (key, wire-format octets, registered name, value)
+    WIRE_PARAMS = (
+        ('key0', b'\x00\x01\x00\x04', 'mandatory', ['alpn', 'ipv4hint']),
+        ('key0', b'\x02\x9b\x00\x07', 'mandatory', ['key667', 'dohpath']),
+        # duplicates are up to validation
+        ('key0', b'\x00\x01\x00\x01', 'mandatory', ['alpn', 'alpn']),
+        ('key1', b'\x02h2\x02h3', 'alpn', ['h2', 'h3']),
+        ('key1', b'\x03a,b\x02\xd2\\', 'alpn', ['a,b', '\udcd2\\']),
+        ('key1', b'\xff' + b'x' * 255, 'alpn', ['x' * 255]),
+        ('key2', b'', 'no-default-alpn', None),
+        ('key3', b'\x01\xbb', 'port', '443'),
+        ('key3', b'\x00\x00', 'port', '0'),
+        ('key4', b'\xc0\x00\x02\x01', 'ipv4hint', ['192.0.2.1']),
+        (
+            'key4',
+            b'\xc0\x00\x02\x01\x01\x02\x03\x04',
+            'ipv4hint',
+            ['192.0.2.1', '1.2.3.4'],
+        ),
+        ('key5', b'\x00\xfe\xffhi', 'ech', 'AP7/aGk='),
+        (
+            'key6',
+            b' \x01\r\xb8' + b'\x00' * 11 + b'\x01',
+            'ipv6hint',
+            ['2001:db8::1'],
+        ),
+        (
+            'key6',
+            b' \x01\r\xb8' + b'\x00' * 11 + b'\x01' + b'\x00' * 15 + b'\x01',
+            'ipv6hint',
+            ['2001:db8::1', '::1'],
+        ),
+        ('key7', b'/q{?dns}', 'dohpath', '/q{?dns}'),
+        ('key7', b'/\xc3\xa9\xd2', 'dohpath', '/\u00e9\udcd2'),
+        ('key8', b'', 'ohttp', None),
+    )
+
+    def test_svcparams_from_wire(self):
+        for key, octets, name, expected in self.WIRE_PARAMS:
+            with self.subTest(key=key, octets=octets):
+                from_wire = SUPPORTED_PARAMS[name]['from_wire']
+                self.assertEqual(expected, from_wire(octets))
+                value = octets.decode('utf-8', 'surrogateescape')
+                self.assertEqual(
+                    (name, expected), _canonical_svcparam(key, value)
+                )
+                self.assertEqual(
+                    {name: expected}, self._svcb_value({key: value}).svcparams
+                )
+                text = ''.join(f'\\{o:03d}' for o in octets)
+                self.assertEqual(
+                    {name: expected},
+                    SvcbValue.from_rdata_text(f'1 . {key}="{text}"')[
+                        'svcparams'
+                    ],
+                )
+
+        # no value is the same as an empty one
+        self.assertEqual(('ohttp', None), _canonical_svcparam('key8', None))
+        self.assertEqual(('ohttp', None), _canonical_svcparam('key08', ''))
+
+    def test_svcparams_to_wire(self):
+        for key, octets, name, expected in self.WIRE_PARAMS:
+            with self.subTest(key=key, octets=octets):
+                to_wire = SUPPORTED_PARAMS[name]['to_wire']
+                from_wire = SUPPORTED_PARAMS[name]['from_wire']
+                if expected == ['alpn', 'alpn']:
+                    # decodes, but isn't something to send
+                    with self.assertRaises(ValueError):
+                        to_wire(expected)
+                    continue
+                # mandatory is sorted on the way out, so compare as values
+                self.assertEqual(
+                    self._svcb_value({name: expected}),
+                    self._svcb_value({name: from_wire(to_wire(expected))}),
+                )
+                generic = svcparam_to_generic_rdata_text(name, expected)
+                self.assertTrue(
+                    generic == key or generic.startswith(f'{key}='), generic
+                )
+                self.assertEqual(
+                    self._svcb_value({name: expected}),
+                    SvcbValue(SvcbValue.from_rdata_text(f'1 . {generic}')),
+                )
+                # the same thing on the wire as the named form, for the
+                # params dnspython takes on their own
+                if name in ('mandatory', 'no-default-alpn', 'ech'):
+                    continue
+                named = self._svcb_value({name: expected}).to_rdata_text()
+                self.assertEqual(
+                    dns_rdata_from_text('IN', 'SVCB', named),
+                    dns_rdata_from_text('IN', 'SVCB', f'1 . {generic}'),
+                )
+
+        # sorted, whatever order and spelling the items are in
+        self.assertEqual(
+            b'\x00\x01\x00\x07\x02\x9b',
+            SUPPORTED_PARAMS['mandatory']['to_wire'](
+                ['key667', 'dohpath', 'key01']
+            ),
+        )
+        # numbers as well as strings
+        self.assertEqual(b'\x01\xbb', SUPPORTED_PARAMS['port']['to_wire'](443))
+        # an empty value is no value
+        self.assertEqual(b'', SUPPORTED_PARAMS['ohttp']['to_wire'](''))
+
+    def test_svcparam_to_generic_rdata_text(self):
+        for key, value, expected in (
+            ('ohttp', None, 'key8'),
+            ('no-default-alpn', None, 'key2'),
+            ('dohpath', '/dns-query{?dns}', 'key7=/dns-query{?dns}'),
+            ('dohpath', '/q{;dns}', 'key7="/q{;dns}"'),
+            ('port', 443, r'key3="\001\187"'),
+            ('port', '443', r'key3="\001\187"'),
+            ('alpn', ['h2', 'h3'], r'key1="\002h2\002h3"'),
+            ('mandatory', ['ipv4hint', 'alpn'], r'key0="\000\001\000\004"'),
+            ('ipv4hint', ['192.0.2.1'], r'key4="\192\000\002\001"'),
+            ('ech', 'aGk=', 'key5=hi'),
+            # numbers in a list are their text, as when rendered by name
+            ('alpn', [1, 2.5], r'key1="\0011\0032.5"'),
+            ('key65535', 'x', 'key65535=x'),
+            # already generic, the value is the octets
+            ('key667', 'hello', 'key667=hello'),
+            ('key0667', 'a b', 'key667="a b"'),
+            ('key667', None, 'key667'),
+            ('key667', '', 'key667'),
+        ):
+            with self.subTest(key=key, value=value):
+                self.assertEqual(
+                    expected, svcparam_to_generic_rdata_text(key, value)
+                )
+
+        self.assertEqual(
+            'key7="/dns-query{?dns}"',
+            svcparam_to_generic_rdata_text(
+                'dohpath', '/dns-query{?dns}', quote=True
+            ),
+        )
+        self.assertEqual(
+            'key667="hello"',
+            svcparam_to_generic_rdata_text('key667', 'hello', quote=True),
+        )
+        # nothing to quote
+        self.assertEqual(
+            'key8', svcparam_to_generic_rdata_text('ohttp', None, quote=True)
+        )
+
+    def test_svcparam_to_generic_rdata_text_errors(self):
+        for key, value in (
+            # not registered
+            ('foo', 'bar'),
+            ('keyx', 'bar'),
+            (42, 'bar'),
+            # not valid for the key
+            ('ohttp', 'x'),
+            ('port', 'nope'),
+            ('port', 65536),
+            ('port', -1),
+            ('port', True),
+            ('port', 4.5),
+            ('port', None),
+            ('port', [443]),
+            ('alpn', []),
+            ('alpn', 'h2'),
+            ('alpn', ['']),
+            ('alpn', ['x' * 256]),
+            ('alpn', [True]),
+            ('alpn', [None]),
+            ('ipv4hint', [1]),
+            ('key65536', 'x'),
+            ('key99999', None),
+            ('ipv4hint', ['nope']),
+            ('ipv4hint', []),
+            ('ipv6hint', ['192.0.2.1']),
+            ('ech', 'not base64'),
+            ('ech', ''),
+            ('ech', 123),
+            ('dohpath', ''),
+            ('dohpath', None),
+            ('mandatory', ['foo']),
+            ('mandatory', [42]),
+            ('mandatory', ['key65536']),
+            ('mandatory', ['alpn', 'key1']),
+            ('mandatory', ['alpn', 'mandatory']),
+            ('ipv6hint', ['fe80::1%eth0']),
+            ('mandatory', []),
+        ):
+            with self.subTest(key=key, value=value):
+                with self.assertRaises(ValueError) as ctx:
+                    svcparam_to_generic_rdata_text(key, value)
+                self.assertIn('generic form', str(ctx.exception))
+
+        # registered without a to_wire, or without a number
+        try:
+            for param in ({'key_num': 667}, {'to_wire': lambda v: b'x'}):
+                SUPPORTED_PARAMS['foo'] = param
+                with self.assertRaises(ValueError):
+                    svcparam_to_generic_rdata_text('foo', 'bar')
+            # still without a number
+            with self.assertRaises(ValueError):
+                svcparam_to_generic_rdata_text('mandatory', ['foo'])
+        finally:
+            del SUPPORTED_PARAMS['foo']
+
+    def test_svcparams_ech_comparison(self):
+        # the same octets in different Base64 text
+        canonical = self._svcb_value({'ech': 'aGk='})
+        for ech in ('aGl=', 'aGn='):
+            with self.subTest(ech=ech):
+                other = self._svcb_value({'ech': ech})
+                self.assertEqual(canonical, other)
+                self.assertEqual(hash(canonical), hash(other))
+                # stored and rendered in the canonical spelling
+                self.assertEqual('aGk=', other.svcparams['ech'])
+                self.assertEqual('1 . ech=aGk=', other.to_rdata_text())
+                # as is one changed after the fact
+                other.svcparams['ech'] = ech
+                self.assertEqual(canonical, other)
+        self.assertNotEqual(canonical, self._svcb_value({'ech': 'aGo='}))
+        # bytes, as YAML's !!binary gives, are Base64 text all the same
+        binary = self._svcb_value({'ech': b'aGl='})
+        self.assertEqual(canonical, binary)
+        self.assertEqual('1 . ech=aGk=', binary.to_rdata_text())
+        # not valid, compared as written
+        for ech in ('aGk', 123, None):
+            with self.subTest(ech=ech):
+                self.assertEqual(
+                    self._svcb_value({'ech': ech}),
+                    self._svcb_value({'ech': ech}),
+                )
+                self.assertNotEqual(canonical, self._svcb_value({'ech': ech}))
+
+    def test_svcparams_from_wire_malformed(self):
+        for key, name, malformed in (
+            ('key0', 'mandatory', (b'', b'\x01', b'\x00\x01\x00')),
+            (
+                'key1',
+                'alpn',
+                (
+                    b'',
+                    b'\x00',
+                    b'\x02h2\x00',
+                    b'\x03h2',
+                    b'\x02h2\x03h3',
+                    b'h2',
+                ),
+            ),
+            ('key2', 'no-default-alpn', (b'x', b'\x00')),
+            ('key3', 'port', (b'', b'\x01', b'\x00\x01\xbb', b'443')),
+            ('key4', 'ipv4hint', (b'', b'\x01', b'\x01\x02\x03\x04\x05')),
+            ('key5', 'ech', (b'',)),
+            ('key6', 'ipv6hint', (b'', b'\x01' * 15, b'\x01' * 17)),
+            ('key7', 'dohpath', (b'',)),
+            ('key8', 'ohttp', (b'x', b'\x00')),
+        ):
+            for octets in malformed:
+                with self.subTest(key=key, octets=octets):
+                    with self.assertRaises(ValueError):
+                        SUPPORTED_PARAMS[name]['from_wire'](octets)
+                    value = octets.decode('utf-8', 'surrogateescape')
+                    self.assertEqual(
+                        (key, value), _canonical_svcparam(key, value)
+                    )
+
+    def test_svcparams_not_converted(self):
+        # rendered the way it was written
+        for text, params in (
+            ('key3=443', {'key3': '443'}),
+            ('key3', {'key3': None}),
+            ('key1=h2,h3', {'key1': 'h2,h3'}),
+            (r'key4="\001"', {'key4': '\x01'}),
+            ('key2=x', {'key2': 'x'}),
+        ):
+            with self.subTest(text=text):
+                data = SvcbValue.from_rdata_text(f'1 . {text}')
+                self.assertEqual(params, data['svcparams'])
+                value = SvcbValue(data)
+                self.assertEqual(params, value.svcparams)
+                self.assertEqual(f'1 . {text}', value.to_rdata_text())
+                # the key has a converter, so validation wants wire-format
+                key = list(params)[0]
+                name = _canonical_svcparamkey(key)
+                with self.assertRaises(ValidationError) as ctx:
+                    self._svcb_record(params)
+                self.assertEqual(
+                    [
+                        f'SvcParam {key} value is not valid wire-format data for {name}'
+                    ],
+                    ctx.exception.reasons,
+                )
+                record = self._svcb_record(params, lenient=True)
+                self.assertEqual(params, record.values[0].svcparams)
+
+        for params, expected in (
+            # not strings, so not octets
+            ({'key3': 443}, 'key3=443'),
+            ({'key1': ['h2']}, 'key1=h2'),
+            # leading zeros are dropped regardless
+            ({'key03': 443}, 'key3=443'),
+            # a surrogate that doesn't stand for an octet
+            ({'key7': '\ud800'}, None),
+        ):
+            with self.subTest(params=params):
+                with self.assertRaises(ValidationError):
+                    self._svcb_record(params)
+                record = self._svcb_record(params, lenient=True)
+                key = 'key7' if expected is None else expected.split('=')[0]
+                self.assertEqual(
+                    {key: list(params.values())[0]}, record.values[0].svcparams
+                )
+                if expected is not None:
+                    self.assertEqual(
+                        f'1 foo.bar.com. {expected}',
+                        record.values[0].to_rdata_text(),
+                    )
+
+    def test_svcparams_from_wire_custom_param(self):
+        text = '1 . key99=abc'
+
+        def parser(value):
+            return f'parsed {value}'
+
+        param = {
+            'key_num': 99,
+            'validate': lambda *args, **kwargs: [],
+            'from_rdata_text': parser,
+        }
+        SUPPORTED_PARAMS['customparam'] = param
+        try:
+            # can't be converted, and its value isn't what the parser expects
+            data = SvcbValue.from_rdata_text(text)
+            self.assertEqual({'key99': 'abc'}, data['svcparams'])
+            self.assertEqual(text, SvcbValue(data).to_rdata_text())
+            record = self._svcb_record({'key99': 'abc'})
+            self.assertEqual({'key99': 'abc'}, record.values[0].svcparams)
+
+            param['from_wire'] = lambda octets: octets.decode('ascii').upper()
+            data = SvcbValue.from_rdata_text(text)
+            self.assertEqual({'customparam': 'ABC'}, data['svcparams'])
+            record = self._svcb_record({'key99': 'abc'})
+            self.assertEqual({'customparam': 'ABC'}, record.values[0].svcparams)
+        finally:
+            SUPPORTED_PARAMS.pop('customparam')
+
+        # a param whose registered name looks generic keeps its own parser
+        SUPPORTED_PARAMS['key99'] = param
+        try:
+            data = SvcbValue.from_rdata_text(text)
+            self.assertEqual({'key99': 'parsed abc'}, data['svcparams'])
+        finally:
+            SUPPORTED_PARAMS.pop('key99')
+
+    def test_svcparams_spelling_equality(self):
+        # octets that aren't valid UTF-8 are surrogate escaped
+        for generic, named, text in (
+            ({'key7': '/q{?dns}'}, {'dohpath': '/q{?dns}'}, 'dohpath=/q{?dns}'),
+            ({'key1': '\x02h2\x02h3'}, {'alpn': ['h2', 'h3']}, 'alpn=h2,h3'),
+            ({'key8': None}, {'ohttp': None}, 'ohttp'),
+            ({'key3': '\x01\udcbb'}, {'port': 443}, 'port=443'),
+            (
+                {'key4': '\udcc0\x00\x02\x01'},
+                {'ipv4hint': ['192.0.2.1']},
+                'ipv4hint=192.0.2.1',
+            ),
+            (
+                {'key5': '\x00\udcfe\udcffhi'},
+                {'ech': 'AP7/aGk='},
+                'ech=AP7/aGk=',
+            ),
+            (
+                {'mandatory': ['key3'], 'key3': '\x01\udcbb'},
+                {'key0': '\x00\x03', 'port': 443},
+                'mandatory=port port=443',
+            ),
+        ):
+            with self.subTest(text=text):
+                a = self._svcb_value(generic)
+                b = self._svcb_value(named)
+                self.assertEqual(a, b)
+                self.assertEqual(hash(a), hash(b))
+                self.assertEqual(f'1 . {text}', a.to_rdata_text())
+                self.assertEqual(f'1 . {text}', b.to_rdata_text())
+                self.assertEqual(text, a.svcparams_to_rdata_text())
+
+                a = self._svcb_record(generic)
+                b = self._svcb_record(named)
+                self.assertFalse(a.changes(b, SimpleProvider()))
+                self.assertFalse(b.changes(a, SimpleProvider()))
+
+        self.assertNotEqual(
+            self._svcb_value({'key7': '/a{?dns}'}),
+            self._svcb_value({'dohpath': '/b{?dns}'}),
+        )
+
+        # as written in a YAML file
+        loaded = safe_load(r'key3: "\x01\udcbb"')
+        self.assertEqual({'port': '443'}, self._svcb_value(loaded).svcparams)
+
+    def test_svcparams_canonical_keys_parsing(self):
+        for text, expected in (
+            (r'key1="\002h2\002h3"', {'alpn': ['h2', 'h3']}),
+            ('key7=/q{?dns} key8', {'dohpath': '/q{?dns}', 'ohttp': None}),
+            (
+                'mandatory=key1,ipv4hint,key667',
+                {'mandatory': ['alpn', 'ipv4hint', 'key667']},
+            ),
+            (r'key0="\000\001"', {'mandatory': ['alpn']}),
+            ('key667=a,b', {'key667': 'a,b'}),
+            ('key0667=a,b', {'key667': 'a,b'}),
+        ):
+            with self.subTest(text=text):
+                self.assertEqual(
+                    expected,
+                    SvcbValue.from_rdata_text(f'1 . {text}')['svcparams'],
+                )
+
+        for text, name in (
+            ('key7=a dohpath=b', 'dohpath'),
+            ('dohpath=a key7=b', 'dohpath'),
+            ('key7=a key07=b', 'dohpath'),
+            (r'alpn=h2 key1="\002h2"', 'alpn'),
+            # by key number, whether or not the values convert
+            ('key3=443 key03=443', 'port'),
+            ('key7 key7=/q{?dns}', 'dohpath'),
+            ('key7=/q{?dns} key7', 'dohpath'),
+            ('key3=443 port=443', 'port'),
+            ('port=443 key3=443', 'port'),
+            ('key667=a key0667=b', 'key667'),
+            ('key667 key667', 'key667'),
+        ):
+            with self.subTest(text=text):
+                with self.assertRaises(RdataParseError) as ctx:
+                    SvcbValue.from_rdata_text(f'1 . {text}')
+                self.assertIn(f'{name} is specified twice', str(ctx.exception))
+
+    def test_svcparams_canonical_keys_dnspython(self):
+        def wire(rdata):
+            return dns_rdata_from_text('IN', 'SVCB', rdata).to_wire()
+
+        # what we render is the same on the wire as what we were given
+        for generic, expected in (
+            (
+                r'key0="\000\001\000\004" key1="\002h2" '
+                r'key4="\192\000\002\001"',
+                'mandatory=alpn,ipv4hint alpn=h2 ipv4hint=192.0.2.1',
+            ),
+            (r'key1="\002h2\002h3"', 'alpn=h2,h3'),
+            (r'key1="\005f\\oo,\002\210x"', r'alpn="f\\\\oo\\,,\210x"'),
+            (r'key1="\002h2" key2', 'alpn=h2 no-default-alpn'),
+            (r'key3="\001\187"', 'port=443'),
+            (
+                r'key4="\192\000\002\001\001\002\003\004"',
+                'ipv4hint=192.0.2.1,1.2.3.4',
+            ),
+            # dnspython checks the length prefix, and wants at least 4 octets
+            (r'key5="\000\004\254\255hi"', 'ech=AAT+/2hp'),
+            (
+                r'key6="\032\001\013\184\000\000\000\000'
+                r'\000\000\000\000\000\000\000\001"',
+                'ipv6hint=2001:db8::1',
+            ),
+            ('key7="/dns-query{?dns}"', 'dohpath=/dns-query{?dns}'),
+            ('key8', 'ohttp'),
+            (r'key667="\000\210"', r'key667="\000\210"'),
+        ):
+            with self.subTest(generic=generic):
+                rdata = f'1 . {generic}'
+                got = SvcbValue(SvcbValue.from_rdata_text(rdata))
+                self.assertEqual(f'1 . {expected}', got.to_rdata_text())
+                self.assertEqual(wire(rdata), wire(got.to_rdata_text()))
+                # and dnspython's own rendering gives us an equal value
+                other = dns_rdata_from_text('IN', 'SVCB', rdata).to_text()
+                self.assertEqual(
+                    got, SvcbValue(SvcbValue.from_rdata_text(other))
+                )
+
+    def test_validation_canonical_keys(self):
+        for svcparams, expected in (
+            (
+                {'key7': 'nonsense'},
+                [
+                    'dohpath "nonsense" does not start with "/"',
+                    'dohpath "nonsense" does not contain a "dns" variable',
+                ],
+            ),
+            (
+                {'key0': '\x00\x01\x00\x01', 'alpn': ['h2']},
+                ['SvcParam "alpn" is listed twice in mandatory'],
+            ),
+            (
+                {'alpn': ['h2'], 'key1': '\x02h2'},
+                ['SvcParam alpn is specified twice, as "alpn" and "key1"'],
+            ),
+            (
+                {'key1': [None]},
+                [
+                    'SvcParam key1 value must be a string of wire-format octets, use "alpn" to give the value in its usual form',
+                    'SvcParam key1 has an invalid list item',
+                ],
+            ),
+            (
+                {'key3': '8443'},
+                ['SvcParam key3 value is not valid wire-format data for port'],
+            ),
+            (
+                {'key01': 'h2,h3'},
+                ['SvcParam key01 value is not valid wire-format data for alpn'],
+            ),
+            ({'key667': [None]}, ['SvcParam key667 has an invalid list item']),
+            # list items are checked as written, before the list is converted
+            (
+                {'key7': ['/dns-query{?dns}', None]},
+                [
+                    'SvcParam key7 value must be a string of wire-format octets, use "dohpath" to give the value in its usual form',
+                    'SvcParam key7 has an invalid list item',
+                ],
+            ),
+            (
+                {'key4': [True]},
+                [
+                    'SvcParam key4 value must be a string of wire-format octets, use "ipv4hint" to give the value in its usual form',
+                    'SvcParam key4 has an invalid list item',
+                ],
+            ),
+            (
+                {'key5': [{'a': 'b'}]},
+                [
+                    'SvcParam key5 value must be a string of wire-format octets, use "ech" to give the value in its usual form',
+                    'SvcParam key5 has an invalid list item',
+                ],
+            ),
+            # numbers and lists aren't octets, even when their text converts
+            (
+                {'key3': 80},
+                [
+                    'SvcParam key3 value must be a string of wire-format octets, use "port" to give the value in its usual form'
+                ],
+            ),
+            (
+                {'key4': [1234]},
+                [
+                    'SvcParam key4 value must be a string of wire-format octets, use "ipv4hint" to give the value in its usual form'
+                ],
+            ),
+            # the rest are not registered and only have their number checked
+            (
+                {'key100007': 'foo'},
+                ['SvcParam key "key100007" has wrong key number'],
+            ),
+            ({'keyx': 'foo'}, ['SvcParam key "keyx" has wrong format']),
+            (
+                {f'key{"7" * 5000}': 'foo'},
+                [f'SvcParam key "key{"7" * 5000}" has wrong format'],
+            ),
+        ):
+            with self.subTest(svcparams=svcparams):
+                with self.assertRaises(ValidationError) as ctx:
+                    self._svcb_record(svcparams)
+                self.assertEqual(expected, ctx.exception.reasons)
+
+        record = self._svcb_record(
+            {'key667': 'nonsense', 'mandatory': ['key1', 'key667']}
+        )
+        self.assertEqual(
+            {'key667': 'nonsense', 'mandatory': ['alpn', 'key667']},
+            record.values[0].svcparams,
+        )
+
+    def test_validation_mandatory_duplicates(self):
+        for mandatory, keys in (
+            (['key1', 'alpn'], ['alpn']),
+            (['alpn', 'alpn'], ['alpn']),
+            (['alpn', 'key1', 'key01', 'alpn'], ['alpn']),
+            (['key667', 'key0667'], ['key667']),
+            (['port', 'alpn', 'key3', 'key1'], ['port', 'alpn']),
+        ):
+            with self.subTest(mandatory=mandatory):
+                with self.assertRaises(ValidationError) as ctx:
+                    self._svcb_record({'mandatory': mandatory})
+                self.assertEqual(
+                    [
+                        f'SvcParam "{key}" is listed twice in mandatory'
+                        for key in keys
+                    ],
+                    ctx.exception.reasons,
+                )
+
+        rrset = Rrset(
+            'foo.unit.tests.', 'SVCB', 300, ['1 . mandatory=key1,alpn alpn=h2']
+        )
+        with self.assertRaises(ValidationError) as ctx:
+            Record.from_rrset(self.zone, rrset)
+        self.assertEqual(
+            ['SvcParam "alpn" is listed twice in mandatory'],
+            ctx.exception.reasons,
+        )
+        record = Record.from_rrset(self.zone, rrset, lenient=True)
+        self.assertEqual(
+            {'mandatory': ['alpn', 'alpn'], 'alpn': ['h2']},
+            record.values[0].svcparams,
+        )
+
+    def test_validation_unexpected_types(self):
+        # reported rather than raising
+        for key, validate, values, expected in (
+            (
+                'port',
+                validate_svcparam_port,
+                (None, [443], {}, float('inf')),
+                'port is not a number',
+            ),
+            (
+                'ech',
+                validate_svcparam_ech,
+                (None, 123, ['abcd']),
+                'ech SvcParam is invalid Base64',
+            ),
+            (
+                'mandatory',
+                validate_svcparam_mandatory,
+                ([42],),
+                'unsupported SvcParam "42" in mandatory',
+            ),
+        ):
+            for value in values:
+                with self.subTest(key=key, value=value):
+                    self.assertEqual(
+                        [expected], validate(value, validator_id='xyz')
+                    )
+                    with self.assertRaises(ValidationError) as ctx:
+                        self._svcb_record({key: value})
+                    self.assertEqual([expected], ctx.exception.reasons)
+
+        # validation of list items stops these before the param's validator
+        for item in (None, True, [1], {}):
+            self.assertEqual(
+                [f'unsupported SvcParam "{item}" in mandatory'],
+                validate_svcparam_mandatory([item], validator_id='xyz'),
+            )
 
     def test_validation_ech(self):
         # a valid Base64 ech passes validation
