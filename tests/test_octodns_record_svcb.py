@@ -1875,8 +1875,12 @@ class TestRecordSvcb(TestCase):
                 other = self._svcb_value({'ech': ech})
                 self.assertEqual(canonical, other)
                 self.assertEqual(hash(canonical), hash(other))
-                # rendered as written
-                self.assertEqual(f'1 . ech={ech}', other.to_rdata_text())
+                # stored and rendered in the canonical spelling
+                self.assertEqual('aGk=', other.svcparams['ech'])
+                self.assertEqual('1 . ech=aGk=', other.to_rdata_text())
+                # as is one changed after the fact
+                other.svcparams['ech'] = ech
+                self.assertEqual(canonical, other)
         self.assertNotEqual(canonical, self._svcb_value({'ech': 'aGo='}))
         # not valid, compared as written
         for ech in ('aGk', 123, None):
@@ -2164,6 +2168,17 @@ class TestRecordSvcb(TestCase):
                 ['SvcParam key01 value is not valid wire-format data for alpn'],
             ),
             ({'key667': [None]}, ['SvcParam key667 has an invalid list item']),
+            # numbers and lists aren't octets, even when their text converts
+            (
+                {'key3': 80},
+                ['SvcParam key3 value is not valid wire-format data for port'],
+            ),
+            (
+                {'key4': [1234]},
+                [
+                    'SvcParam key4 value is not valid wire-format data for ipv4hint'
+                ],
+            ),
             # the rest are not registered and only have their number checked
             (
                 {'key100007': 'foo'},

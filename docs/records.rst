@@ -177,8 +177,8 @@ named form, so that both spellings are the same key: ``key7`` becomes
 has no registered name, or whose octets can't be decoded as the registered
 key's wire format, is kept as written, without any leading zeros. A converted
 value gets the named key's validation. A value that can't be decoded for a
-registered key, such as ``key3: 443`` or ``key1: h2,h3``, is a validation
-error, and is published as written with ``lenient``. Text is encoded as UTF-8.
+registered key, such as ``key3: '443'`` or ``key1: h2,h3``, or that isn't a
+string, is a validation error, and is published as written with ``lenient``. Text is encoded as UTF-8.
 Write an octet that isn't part of valid UTF-8 as ``\udcNN``, where ``NN`` is
 its hex value: port 443 is ``key3: "\x01\udcbb"``.
 

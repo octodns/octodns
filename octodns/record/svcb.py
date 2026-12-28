@@ -520,6 +520,9 @@ def _canonical_svcparams(svcparams):
             value = [
                 _canonical_svcparamkey(item, convertible=True) for item in value
             ]
+        elif name == 'ech':
+            # nameservers refuse or rewrite other spellings of the same octets
+            value = _canonical_ech(value)
         canonical[name] = value
     return canonical
 
@@ -683,12 +686,13 @@ def svcparam_to_generic_rdata_text(svcparamkey, svcparamvalue, quote=False):
     :param str svcparamkey: registered name, or a ``keyNNNNN`` that isn't
                             registered, whose value already is the octets
     :param svcparamvalue: octoDNS internal-format value
-    :param bool quote: double-quote the value even when it doesn't need it
+    :param bool quote: double-quote the value even when it doesn't need it.
+                       An empty value is always the key alone.
     :returns: ``keyN=value``, with the value quoted and escaped per RFC 9460
               Appendix A, or ``keyN`` alone when the wire-format value is empty
     :rtype: str
-    :raises ValueError: if the key isn't registered with a ``to_wire``, or the
-                        value isn't valid for it
+    :raises ValueError: if a key given by name isn't registered with a
+                        ``to_wire``, or the value isn't valid for it
     '''
     key_num = _generic_svcparamkey_num(svcparamkey)
     if key_num is not None:
@@ -720,11 +724,11 @@ def svcparam_to_generic_rdata_text(svcparamkey, svcparamvalue, quote=False):
     return f'key{key_num}={_charstring_encode(text, quote=quote)}'
 
 
-def _comparable_ech(value):
-    '''Normalize an ech value for comparison.
+def _canonical_ech(value):
+    '''Get the canonical Base64 of an ech value.
 
-    More than one Base64 text can decode to the same octets, and nameservers
-    return the canonical one.
+    More than one Base64 text can decode to the same octets. Nameservers
+    return the canonical one, and some refuse the others.
 
     :param value: the ech value
     :returns: the canonical Base64 of its octets, or ``value`` unchanged if
@@ -908,6 +912,7 @@ class SvcbValueValidator(ValueValidator):
                     )
                 spellings = {}
                 for spelling, svcparamvalue in svcparams.items():
+                    written = svcparamvalue
                     svcparamkey, svcparamvalue = _canonical_svcparam(
                         spelling, svcparamvalue
                     )
@@ -925,11 +930,19 @@ class SvcbValueValidator(ValueValidator):
                     # still generic when its key has a converter, the value
                     # isn't the key's wire-format. Often that's presentation
                     # text, `key3: 443`, which nameservers refuse or publish
-                    # as something else
+                    # as something else. A number or a list is never octets,
+                    # even when its text happens to convert, `key3: 80`
                     convertible = _canonical_svcparamkey(
-                        svcparamkey, convertible=True
+                        spelling, convertible=True
                     )
-                    if convertible != svcparamkey:
+                    if (
+                        _generic_svcparamkey_num(spelling) is not None
+                        and convertible in SUPPORTED_PARAMS
+                        and (
+                            convertible != svcparamkey
+                            or not isinstance(written, (str, type(None)))
+                        )
+                    ):
                         reasons.append(
                             ValidationReason(
                                 f'SvcParam {spelling} value is not valid wire-format data for {convertible}',
@@ -1157,7 +1170,7 @@ class _SvcbValueBase(EqualityTupleMixin, dict):
                     _comparable_list(svcparamkey, svcparamvalue)
                 )
             elif svcparamkey == 'ech':
-                svcparamvalue = _comparable_ech(svcparamvalue)
+                svcparamvalue = _canonical_ech(svcparamvalue)
             if svcparamvalue is not None and svcparamvalue != '':
                 params.append(f'{svcparamkey}={svcparamvalue}')
             else:
