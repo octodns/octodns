@@ -1748,6 +1748,11 @@ class TestRecordSvcb(TestCase):
             with self.subTest(key=key, octets=octets):
                 to_wire = SUPPORTED_PARAMS[name]['to_wire']
                 from_wire = SUPPORTED_PARAMS[name]['from_wire']
+                if expected == ['alpn', 'alpn']:
+                    # decodes, but isn't something to send
+                    with self.assertRaises(ValueError):
+                        to_wire(expected)
+                    continue
                 # mandatory is sorted on the way out, so compare as values
                 self.assertEqual(
                     self._svcb_value({name: expected}),
@@ -1852,6 +1857,9 @@ class TestRecordSvcb(TestCase):
             ('mandatory', ['foo']),
             ('mandatory', [42]),
             ('mandatory', ['key65536']),
+            ('mandatory', ['alpn', 'key1']),
+            ('mandatory', ['alpn', 'mandatory']),
+            ('ipv6hint', ['fe80::1%eth0']),
             ('mandatory', []),
         ):
             with self.subTest(key=key, value=value):
@@ -1859,11 +1867,12 @@ class TestRecordSvcb(TestCase):
                     svcparam_to_generic_rdata_text(key, value)
                 self.assertIn('generic form', str(ctx.exception))
 
-        # registered without a to_wire
-        SUPPORTED_PARAMS['foo'] = {'key_num': 667}
+        # registered without a to_wire, or without a number
         try:
-            with self.assertRaises(ValueError):
-                svcparam_to_generic_rdata_text('foo', 'bar')
+            for param in ({'key_num': 667}, {'to_wire': lambda v: b'x'}):
+                SUPPORTED_PARAMS['foo'] = param
+                with self.assertRaises(ValueError):
+                    svcparam_to_generic_rdata_text('foo', 'bar')
         finally:
             del SUPPORTED_PARAMS['foo']
 
@@ -2168,6 +2177,28 @@ class TestRecordSvcb(TestCase):
                 ['SvcParam key01 value is not valid wire-format data for alpn'],
             ),
             ({'key667': [None]}, ['SvcParam key667 has an invalid list item']),
+            # list items are checked as written, before the list is converted
+            (
+                {'key7': ['/dns-query{?dns}', None]},
+                [
+                    'SvcParam key7 value is not valid wire-format data for dohpath',
+                    'SvcParam key7 has an invalid list item',
+                ],
+            ),
+            (
+                {'key4': [True]},
+                [
+                    'SvcParam key4 value is not valid wire-format data for ipv4hint',
+                    'SvcParam key4 has an invalid list item',
+                ],
+            ),
+            (
+                {'key5': [{'a': 'b'}]},
+                [
+                    'SvcParam key5 value is not valid wire-format data for ech',
+                    'SvcParam key5 has an invalid list item',
+                ],
+            ),
             # numbers and lists aren't octets, even when their text converts
             (
                 {'key3': 80},

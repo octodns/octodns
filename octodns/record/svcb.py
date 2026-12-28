@@ -626,6 +626,10 @@ def _wire_items(items):
 def _mandatory_to_wire(value):
     # ascending order is required on the wire
     key_nums = sorted(_svcparamkey_num(item) for item in _wire_items(value))
+    if len(set(key_nums)) != len(key_nums):
+        raise ValueError('a key is listed twice')
+    if key_nums[0] == 0:
+        raise ValueError('mandatory is listed')
     return b''.join(key_num.to_bytes(2, 'big') for key_num in key_nums)
 
 
@@ -659,7 +663,11 @@ def _ipv4hint_to_wire(value):
 
 
 def _ipv6hint_to_wire(value):
-    return b''.join(IPv6Address(item).packed for item in _wire_items(value))
+    items = _wire_items(value)
+    # the address class takes a zone, `fe80::1%eth0`, the wire-format can't
+    if any('%' in item for item in items):
+        raise ValueError('address has a zone')
+    return b''.join(IPv6Address(item).packed for item in items)
 
 
 def _ech_to_wire(value):
@@ -706,7 +714,7 @@ def svcparam_to_generic_rdata_text(svcparamkey, svcparamvalue, quote=False):
         else {}
     )
     to_wire = param.get('to_wire')
-    if to_wire is None:
+    if to_wire is None or 'key_num' not in param:
         raise ValueError(
             f'SvcParam "{svcparamkey}" can\'t be rendered in the generic form'
         )
@@ -950,15 +958,17 @@ class SvcbValueValidator(ValueValidator):
                             )
                         )
                     # numbers are rendered with str, anything else in a list
-                    # would be published as its python representation
-                    if isinstance(svcparamvalue, list) and any(
+                    # would be published as its python representation. This
+                    # is the list as written, a generic one has been joined
+                    # and converted by now
+                    if isinstance(written, list) and any(
                         isinstance(item, bool)
                         or not isinstance(item, (str, int, float))
-                        for item in svcparamvalue
+                        for item in written
                     ):
                         reasons.append(
                             ValidationReason(
-                                f'SvcParam {svcparamkey} has an invalid list item',
+                                f'SvcParam {spelling} has an invalid list item',
                                 validator_id=self.id,
                             )
                         )
