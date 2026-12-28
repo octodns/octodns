@@ -594,6 +594,149 @@ def _dohpath_from_wire(octets):
     return octets.decode('utf-8', 'surrogateescape')
 
 
+def _svcparamkey_num(key):
+    '''Get the key number of a SvcParamKey in either spelling.
+
+    :param key: registered name or generic ``keyNNNNN``
+    :returns: the key number
+    :rtype: int
+    :raises ValueError: if ``key`` is neither, or its number is out of range
+    '''
+    key_num = _generic_svcparamkey_num(key)
+    if key_num is None:
+        if not isinstance(key, str) or key not in SUPPORTED_PARAMS:
+            raise ValueError(f'unknown SvcParamKey "{key}"')
+        key_num = SUPPORTED_PARAMS[key]['key_num']
+    if key_num > 65535:
+        raise ValueError(f'SvcParamKey "{key}" is out of range')
+    return key_num
+
+
+def _wire_items(items):
+    if not isinstance(items, list) or not items:
+        raise ValueError('value is not a list with items')
+    if not all(isinstance(item, str) for item in items):
+        raise ValueError('list item is not a string')
+    return items
+
+
+def _mandatory_to_wire(value):
+    # ascending order is required on the wire
+    key_nums = sorted(_svcparamkey_num(item) for item in _wire_items(value))
+    return b''.join(key_num.to_bytes(2, 'big') for key_num in key_nums)
+
+
+def _alpn_to_wire(value):
+    octets = b''
+    for alpn_id in _wire_items(value):
+        alpn_id = alpn_id.encode('utf-8', 'surrogateescape')
+        if not 0 < len(alpn_id) < 256:
+            raise ValueError('alpn id is not 1 to 255 octets')
+        octets += bytes([len(alpn_id)]) + alpn_id
+    return octets
+
+
+def _no_value_to_wire(value):
+    if value is not None and value != '':
+        raise ValueError('unexpected value')
+    return b''
+
+
+def _port_to_wire(value):
+    if isinstance(value, (bool, float)):
+        raise ValueError('port is not an integer')
+    port = int(value)
+    if not 0 <= port <= 65535:
+        raise ValueError('port is out of range')
+    return port.to_bytes(2, 'big')
+
+
+def _ipv4hint_to_wire(value):
+    return b''.join(IPv4Address(item).packed for item in _wire_items(value))
+
+
+def _ipv6hint_to_wire(value):
+    return b''.join(IPv6Address(item).packed for item in _wire_items(value))
+
+
+def _ech_to_wire(value):
+    octets = b64decode(value, validate=True)
+    if not octets:
+        raise ValueError('missing ech value')
+    return octets
+
+
+def _dohpath_to_wire(value):
+    if not isinstance(value, str) or not value:
+        raise ValueError('missing dohpath value')
+    return value.encode('utf-8', 'surrogateescape')
+
+
+def svcparam_to_generic_rdata_text(svcparamkey, svcparamvalue, quote=False):
+    '''Render one SvcParam in the generic ``keyNNNNN`` form.
+
+    This is for providers whose nameserver or API doesn't know a param by its
+    registered name. The value of a generic param is the wire-format octets,
+    see RFC 9460 section 2.1, so ``ohttp`` renders as ``key8`` and
+    ``port: 443`` as ``key3="\\001\\187"``.
+
+    :param str svcparamkey: registered name, or a ``keyNNNNN`` that isn't
+                            registered, whose value already is the octets
+    :param svcparamvalue: octoDNS internal-format value
+    :param bool quote: double-quote the value even when it doesn't need it
+    :returns: ``keyN=value``, with the value quoted and escaped per RFC 9460
+              Appendix A, or ``keyN`` alone when the wire-format value is empty
+    :rtype: str
+    :raises ValueError: if the key isn't registered with a ``to_wire``, or the
+                        value isn't valid for it
+    '''
+    key_num = _generic_svcparamkey_num(svcparamkey)
+    if key_num is not None:
+        # already generic, the value is the octets
+        if svcparamvalue is None or svcparamvalue == '':
+            return f'key{key_num}'
+        return f'key{key_num}={svcparam_value_to_rdata_text(svcparamvalue, quote=quote)}'
+    param = (
+        SUPPORTED_PARAMS.get(svcparamkey, {})
+        if isinstance(svcparamkey, str)
+        else {}
+    )
+    to_wire = param.get('to_wire')
+    if to_wire is None:
+        raise ValueError(
+            f'SvcParam "{svcparamkey}" can\'t be rendered in the generic form'
+        )
+    try:
+        octets = to_wire(svcparamvalue)
+    # TypeError is a value of a type the encoder doesn't expect
+    except (TypeError, ValueError) as e:
+        raise ValueError(
+            f'SvcParam "{svcparamkey}" value can\'t be rendered in the generic form: {e}'
+        ) from e
+    key_num = param['key_num']
+    if not octets:
+        return f'key{key_num}'
+    text = octets.decode('utf-8', 'surrogateescape')
+    return f'key{key_num}={_charstring_encode(text, quote=quote)}'
+
+
+def _comparable_ech(value):
+    '''Normalize an ech value for comparison.
+
+    More than one Base64 text can decode to the same octets, and nameservers
+    return the canonical one.
+
+    :param value: the ech value
+    :returns: the canonical Base64 of its octets, or ``value`` unchanged if
+              it isn't valid Base64
+    '''
+    try:
+        return b64encode(b64decode(value, validate=True)).decode('ascii')
+    # values that validation would reject, lenient lets them through
+    except (TypeError, ValueError):
+        return value
+
+
 def _comparable_list(svcparamkey, items):
     '''Normalize a list value for comparison.
 
@@ -638,11 +781,14 @@ def svcparamkeysort(svcparamkey):
     return SUPPORTED_PARAMS.get(svcparamkey, {}).get('key_num', 65536)
 
 
-# `from_rdata_text` and `from_wire` are optional. `from_rdata_text` takes the
-# decoded presentation value, a str. `from_wire` takes the value's wire-format
-# octets, bytes, and raises ValueError if they aren't valid for the param. Both
-# return the octoDNS value. Without a `from_wire` the param isn't recognized
-# when it's written as `keyNNNNN`, since the value there is the wire-format.
+# `from_rdata_text`, `from_wire`, and `to_wire` are optional. `from_rdata_text`
+# takes the decoded presentation value, a str. `from_wire` takes the value's
+# wire-format octets, bytes, and raises ValueError if they aren't valid for the
+# param. Both return the octoDNS value. Without a `from_wire` the param isn't
+# recognized when it's written as `keyNNNNN`, since the value there is the
+# wire-format. `to_wire` is the inverse, it takes the octoDNS value and returns
+# the octets, or raises ValueError. Without it
+# `svcparam_to_generic_rdata_text` can't render the param.
 #
 # cc https://datatracker.ietf.org/doc/html/rfc9460#keys
 SUPPORTED_PARAMS = {
@@ -650,47 +796,60 @@ SUPPORTED_PARAMS = {
         'key_num': 2,
         'has_arg': False,
         'from_wire': _no_value_from_wire,
+        'to_wire': _no_value_to_wire,
     },
     'alpn': {
         'key_num': 1,
         'validate': validate_svcparam_alpn,
         'from_rdata_text': _svcparamvalue_list_from_rdata_text,
         'from_wire': _alpn_from_wire,
+        'to_wire': _alpn_to_wire,
     },
     'port': {
         'key_num': 3,
         'validate': validate_svcparam_port,
         'from_wire': _port_from_wire,
+        'to_wire': _port_to_wire,
     },
     'ipv4hint': {
         'key_num': 4,
         'validate': validate_svcparam_ipv4hint,
         'from_rdata_text': _svcparamvalue_list_from_rdata_text,
         'from_wire': _ipv4hint_from_wire,
+        'to_wire': _ipv4hint_to_wire,
     },
     'ipv6hint': {
         'key_num': 6,
         'validate': validate_svcparam_ipv6hint,
         'from_rdata_text': _svcparamvalue_list_from_rdata_text,
         'from_wire': _ipv6hint_from_wire,
+        'to_wire': _ipv6hint_to_wire,
     },
     'mandatory': {
         'key_num': 0,
         'validate': validate_svcparam_mandatory,
         'from_rdata_text': _svcparamvalue_list_from_rdata_text,
         'from_wire': _mandatory_from_wire,
+        'to_wire': _mandatory_to_wire,
     },
     'ech': {
         'key_num': 5,
         'validate': validate_svcparam_ech,
         'from_wire': _ech_from_wire,
+        'to_wire': _ech_to_wire,
     },
     'dohpath': {
         'key_num': 7,
         'validate': validate_svcparam_dohpath,
         'from_wire': _dohpath_from_wire,
+        'to_wire': _dohpath_to_wire,
     },
-    'ohttp': {'key_num': 8, 'has_arg': False, 'from_wire': _no_value_from_wire},
+    'ohttp': {
+        'key_num': 8,
+        'has_arg': False,
+        'from_wire': _no_value_from_wire,
+        'to_wire': _no_value_to_wire,
+    },
 }
 
 
@@ -760,6 +919,20 @@ class SvcbValueValidator(ValueValidator):
                         reasons.append(
                             ValidationReason(
                                 f'SvcParam {name} is specified twice, as "{first}" and "{spelling}"',
+                                validator_id=self.id,
+                            )
+                        )
+                    # still generic when its key has a converter, the value
+                    # isn't the key's wire-format. Often that's presentation
+                    # text, `key3: 443`, which nameservers refuse or publish
+                    # as something else
+                    convertible = _canonical_svcparamkey(
+                        svcparamkey, convertible=True
+                    )
+                    if convertible != svcparamkey:
+                        reasons.append(
+                            ValidationReason(
+                                f'SvcParam {spelling} value is not valid wire-format data for {convertible}',
                                 validator_id=self.id,
                             )
                         )
@@ -866,11 +1039,11 @@ class _SvcbValueBase(EqualityTupleMixin, dict):
             decoded = None
             if len(paramvalue) != 0:
                 decoded = _charstring_decode(paramvalue[0])
-                # a generic value is wire-format, not what the parser expects
-                if _generic_svcparamkey_num(paramkey) is None:
-                    param_parser = _svcparam_parser(paramkey)
-                    if param_parser is not None:
-                        decoded = param_parser(decoded)
+                # only registered names have a parser. A generic value is
+                # wire-format, `_canonical_svcparam` converts it
+                param_parser = _svcparam_parser(paramkey)
+                if param_parser is not None:
+                    decoded = param_parser(decoded)
             paramkey, decoded = _canonical_svcparam(paramkey, decoded)
             params[paramkey] = decoded
         return {
@@ -983,6 +1156,8 @@ class _SvcbValueBase(EqualityTupleMixin, dict):
                 svcparamvalue = _join_list(
                     _comparable_list(svcparamkey, svcparamvalue)
                 )
+            elif svcparamkey == 'ech':
+                svcparamvalue = _comparable_ech(svcparamvalue)
             if svcparamvalue is not None and svcparamvalue != '':
                 params.append(f'{svcparamkey}={svcparamvalue}')
             else:

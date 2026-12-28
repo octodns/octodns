@@ -176,9 +176,11 @@ named form, so that both spellings are the same key: ``key7`` becomes
 ``dohpath``, and ``key1: "\x02h2"`` becomes ``alpn: [h2]``. A ``keyNNNNN`` that
 has no registered name, or whose octets can't be decoded as the registered
 key's wire format, is kept as written, without any leading zeros. A converted
-value gets the named key's validation. Text is encoded as UTF-8. Write an
-octet that isn't part of valid UTF-8 as ``\udcNN``, where ``NN`` is its hex
-value: port 443 is ``key3: "\x01\udcbb"``.
+value gets the named key's validation. A value that can't be decoded for a
+registered key, such as ``key3: 443`` or ``key1: h2,h3``, is a validation
+error, and is published as written with ``lenient``. Text is encoded as UTF-8.
+Write an octet that isn't part of valid UTF-8 as ``\udcNN``, where ``NN`` is
+its hex value: port 443 is ``key3: "\x01\udcbb"``.
 
 For a provider whose API takes the priority, target, and SvcParams as separate
 fields, ``value.svcparams_to_rdata_text()`` renders only the SvcParams, with
@@ -191,6 +193,14 @@ one value and takes a ``quote`` argument. A param whose value is ``None`` has
 no value: render it as its key alone, with no ``=``. Order the params by key
 number, as ``svcparams_to_rdata_text()`` does, with
 ``sorted(value.svcparams, key=svcparamkeysort)``.
+
+octoDNS always renders a registered key by name. A provider for a nameserver
+or API that doesn't know a name, such as ``ohttp``, can render that param in
+the generic form with ``svcparam_to_generic_rdata_text()``:
+``svcparam_to_generic_rdata_text('port', 443)`` returns ``key3="\001\187"``.
+It raises ``ValueError`` when the value isn't valid for the key. A third-party
+param needs a ``to_wire`` callable in its ``SUPPORTED_PARAMS`` entry to be
+rendered this way, and a ``from_wire`` to be recognized when it's read back.
 
 Record conversion
 .................
