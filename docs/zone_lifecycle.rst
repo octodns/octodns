@@ -56,14 +56,19 @@ Planning Phase
   * Handles multi-value PTR record support
   * Handles root NS record support
   * May warn or raise exceptions based on ``strict_supports`` setting
-  * Skips these checks for records the target doesn't manage, those that are
-    ``ignored``, ``excluded``, or not ``included`` for it. They stay in the
-    desired zone, so checks that compare records see the whole zone, unless the
-    target doesn't support their type or, for a root NS, root NS records
+  * Never warns or raises for a record the target doesn't manage, one that is
+    ``ignored``, ``excluded``, or not ``included`` for it. Such a record gets
+    the same fallback as with ``strict_supports`` disabled, so the desired zone
+    has the form the rest of the provider expects. It stays in the desired
+    zone, so checks that compare records see the whole zone, unless the target
+    doesn't support its type or, for a root NS, root NS records
   * Providers may overide this method to add additional checks or
     modifications, they must always call super to allow the above processing.
-    Overrides should use :py:meth:`~octodns.record.base.Record.managed_by` to
-    skip records the target doesn't manage
+    Overrides should pass ``record`` to
+    :py:meth:`~octodns.provider.base.BaseProvider.supports_warn_or_except` to
+    get the same handling, or use
+    :py:meth:`~octodns.record.base.Record.managed_by` to skip a check that has
+    no fallback
 
 * **Existing zone processing**: The target provider calls
   :py:meth:`~octodns.provider.base.BaseProvider._process_existing_zone` to

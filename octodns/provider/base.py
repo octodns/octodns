@@ -235,27 +235,20 @@ class BaseProvider(BaseSource):
              on the provider configuration.
            - ``desired`` includes records this target doesn't manage, those that
              are ``ignored``, ``excluded``, or not ``included`` for it, so that
-             checks comparing records see the whole zone. Skip support actions
-             for records where ``record.managed_by(self.id)`` is False.
+             checks comparing records see the whole zone. Pass ``record`` to
+             :meth:`supports_warn_or_except` so that such a record gets the
+             fallback without an error or a warning, whatever
+             ``strict_supports`` is. That leaves ``desired`` in the form the
+             rest of the provider expects. Where there's no fallback, skip
+             records for which ``record.managed_by(self.id)`` is False.
              :meth:`plan` drops any change for such records.
         '''
 
         for record in desired.records:
-            if not record.managed_by(self.id):
-                # Not ours to check or modify. Types we don't support still
-                # can't be left in desired, some providers write everything
-                # that's in it.
-                if not self.supports(record):
-                    self.log.debug(
-                        '_process_desired_zone: omitting unmanaged record=%s %s, type not supported',
-                        record.fqdn,
-                        record._type,
-                    )
-                    desired.remove_record(record)
-            elif not self.supports(record):
+            if not self.supports(record):
                 msg = f'{record._type} records not supported for {record.fqdn}'
                 fallback = 'omitting record'
-                self.supports_warn_or_except(msg, fallback)
+                self.supports_warn_or_except(msg, fallback, record=record)
                 desired.remove_record(record)
             elif getattr(record, 'dynamic', False):
                 if self.SUPPORTS_DYNAMIC:
@@ -272,7 +265,9 @@ class BaseProvider(BaseSource):
                             fallback = (
                                 'will ignore it and respect the healthcheck'
                             )
-                            self.supports_warn_or_except(msg, fallback)
+                            self.supports_warn_or_except(
+                                msg, fallback, record=record
+                            )
                             record = record.copy()
                             for pool in record.dynamic.pools.values():
                                 for value in pool.data['values']:
@@ -289,10 +284,14 @@ class BaseProvider(BaseSource):
                             msg = f'rule {i + 1} contains unsupported subnet matching in {record.fqdn}'
                             if rule.get('geos'):
                                 fallback = 'using geos only'
-                                self.supports_warn_or_except(msg, fallback)
+                                self.supports_warn_or_except(
+                                    msg, fallback, record=record
+                                )
                             else:
                                 fallback = 'skipping the rule'
-                                self.supports_warn_or_except(msg, fallback)
+                                self.supports_warn_or_except(
+                                    msg, fallback, record=record
+                                )
 
                             subnet_rules.append(i)
 
@@ -318,7 +317,12 @@ class BaseProvider(BaseSource):
                                     pool = pools[pool].data.get('fallback')
                             pools_unseen = set(pools.keys()) - pools_seen
                             for pool in pools_unseen:
-                                self.log.warning(
+                                log = (
+                                    self.log.warning
+                                    if record.managed_by(self.id)
+                                    else self.log.debug
+                                )
+                                log(
                                     '%s: skipping pool %s which is rendered unused due to lack of support for subnet targeting',
                                     record.fqdn,
                                     pool,
@@ -329,7 +333,7 @@ class BaseProvider(BaseSource):
                 else:
                     msg = f'dynamic records not supported for {record.fqdn}'
                     fallback = 'falling back to simple record'
-                    self.supports_warn_or_except(msg, fallback)
+                    self.supports_warn_or_except(msg, fallback, record=record)
                     record = record.copy()
                     record.dynamic = None
                     desired.add_record(record, replace=True)
@@ -341,7 +345,7 @@ class BaseProvider(BaseSource):
                 # replace with a single-value copy
                 msg = f'multi-value PTR records not supported for {record.fqdn}'
                 fallback = f'falling back to single value, {record.value}'
-                self.supports_warn_or_except(msg, fallback)
+                self.supports_warn_or_except(msg, fallback, record=record)
                 record = record.copy()
                 record.values = [record.value]
                 desired.add_record(record, replace=True)
@@ -1035,20 +1039,30 @@ class BaseProvider(BaseSource):
             return 'DS withdrawal requested'
         return None
 
-    def supports_warn_or_except(self, msg, fallback):
+    def supports_warn_or_except(self, msg, fallback, record=None):
         '''
         Handle unsupported features based on strict_supports setting.
 
         If ``strict_supports`` is True, raises a :class:`SupportsException`.
         Otherwise, logs a warning with the message and fallback behavior.
 
+        When ``record`` is given and this provider doesn't manage it, see
+        :meth:`octodns.record.base.Record.managed_by`, neither happens. The
+        message is logged at debug level and the caller applies the fallback.
+
         :param msg: Description of the unsupported feature or limitation.
         :type msg: str
         :param fallback: Description of the fallback behavior being used.
         :type fallback: str
+        :param record: The record the unsupported feature belongs to, if any.
+        :type record: octodns.record.base.Record
 
-        :raises SupportsException: If ``strict_supports`` is True.
+        :raises SupportsException: If ``strict_supports`` is True, unless
+                                   ``record`` isn't managed by this provider.
         '''
+        if record is not None and not record.managed_by(self.id):
+            self.log.debug('%s; %s, not managed by this target', msg, fallback)
+            return
         if self.strict_supports:
             raise SupportsException(f'{self.id}: {msg}')
         self.log.warning('%s; %s', msg, fallback)

@@ -2535,6 +2535,9 @@ class TestBaseProviderUnmanagedRecords(TestCase):
                     )
 
     def test_unsupported_features(self):
+        # unmanaged records get the same fallback as with strict_supports
+        # False, so that desired is in the form providers expect, but w/o an
+        # exception or a warning
         dynamic = {
             **self.A,
             'dynamic': {
@@ -2543,7 +2546,10 @@ class TestBaseProviderUnmanagedRecords(TestCase):
             },
         }
         ptr = {'type': 'PTR', 'ttl': 60, 'values': ['a.tests.', 'b.tests.']}
-        for data in (dynamic, ptr):
+        for data, expected in (
+            (dynamic, self.A),
+            (ptr, {'type': 'PTR', 'ttl': 60, 'value': 'a.tests.'}),
+        ):
             for octodns, strict in self._cases():
                 with self.subTest(
                     octodns=octodns, strict_supports=strict, type=data['type']
@@ -2556,14 +2562,93 @@ class TestBaseProviderUnmanagedRecords(TestCase):
                         self.assertIsNone(provider.plan(zone))
                     processed = list(provider.processed.records)
                     self.assertEqual(1, len(processed))
-                    # the very same object, not a modified copy
-                    self.assertIs(record, processed[0])
-                    self.assertEqual(before, processed[0].data)
+                    want = {**expected, 'octodns': octodns}
+                    want.pop('type')
+                    self.assertEqual(want, processed[0].data)
+                    # the source record isn't touched
+                    self.assertEqual(before, record.data)
 
             # the target does manage this one
             provider = self.LiveProvider(strict_supports=True)
             with self.assertRaises(SupportsException):
                 provider.plan(self._zone(('x', data)))
+
+    def test_unsupported_subnets(self):
+        class DynamicProvider(self.LiveProvider):
+            SUPPORTS_DYNAMIC = True
+            SUPPORTS_DYNAMIC_SUBNETS = False
+
+        data = {
+            **self.A,
+            'dynamic': {
+                'pools': {
+                    'one': {'values': [{'value': '1.1.1.1'}]},
+                    'two': {'values': [{'value': '2.2.2.2'}]},
+                },
+                'rules': [
+                    {'pool': 'one', 'subnets': ['10.1.0.0/16']},
+                    {'pool': 'two'},
+                ],
+            },
+        }
+        for octodns, strict in self._cases():
+            with self.subTest(octodns=octodns, strict_supports=strict):
+                provider = DynamicProvider(strict_supports=strict)
+                zone = self._zone(('x', {**data, 'octodns': octodns}))
+                with self.assertNoLogs('HelperProvider', level='WARNING'):
+                    self.assertIsNone(provider.plan(zone))
+                processed = list(provider.processed.records)[0]
+                # the subnet rule and the pool only it used are gone
+                self.assertEqual(['two'], list(processed.dynamic.pools.keys()))
+                self.assertEqual(
+                    [{'pool': 'two'}], [r.data for r in processed.dynamic.rules]
+                )
+
+        # the target does manage this one, the unused pool is a warning
+        provider = DynamicProvider(strict_supports=False)
+        with self.assertLogs('HelperProvider', level='WARNING') as lc:
+            provider.plan(self._zone(('x', data)))
+        self.assertTrue(
+            any('skipping pool one' in line for line in lc.output), lc.output
+        )
+
+    def test_supports_warn_or_except_record(self):
+        zone = Zone('unit.tests.', [])
+        managed = Record.new(zone, 'a', self.A)
+        for strict in (True, False):
+            provider = self.LiveProvider(strict_supports=strict)
+            for octodns in self.UNMANAGED:
+                with self.subTest(octodns=octodns, strict_supports=strict):
+                    unmanaged = Record.new(
+                        zone, 'a', {**self.A, 'octodns': octodns}
+                    )
+                    with self.assertLogs('HelperProvider', level='DEBUG') as lc:
+                        provider.supports_warn_or_except(
+                            'nope', 'falling back', record=unmanaged
+                        )
+                    self.assertEqual(
+                        [
+                            'DEBUG:HelperProvider:nope; falling back, not '
+                            'managed by this target'
+                        ],
+                        lc.output,
+                    )
+
+        # a managed record behaves as if it hadn't been passed
+        provider = self.LiveProvider(strict_supports=True)
+        with self.assertRaises(SupportsException) as ctx:
+            provider.supports_warn_or_except(
+                'nope', 'falling back', record=managed
+            )
+        self.assertEqual('test: nope', str(ctx.exception))
+        provider = self.LiveProvider(strict_supports=False)
+        with self.assertLogs('HelperProvider', level='WARNING') as lc:
+            provider.supports_warn_or_except(
+                'nope', 'falling back', record=managed
+            )
+        self.assertEqual(
+            ['WARNING:HelperProvider:nope; falling back'], lc.output
+        )
 
     def test_extra_changes(self):
         live = [('managed', self.A), ('unmanaged', self.A)]
