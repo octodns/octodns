@@ -199,7 +199,8 @@ number, as ``svcparams_to_rdata_text()`` does, with
 octoDNS renders a registered key by name. The exception is a ``keyNNNNN``
 whose value can't be decoded, which validation rejects and ``lenient`` renders
 as written. A provider for a nameserver
-or API that doesn't know a name, such as ``ohttp``, can render that param in
+or API that doesn't know a name, such as ``ohttp`` or
+``tls-supported-groups``, can render that param in
 the generic form with ``svcparam_to_generic_rdata_text()``:
 ``svcparam_to_generic_rdata_text('port', 443)`` returns ``key3="\001\187"``.
 It raises ``ValueError`` when the value isn't valid for the key. A third-party

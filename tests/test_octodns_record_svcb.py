@@ -30,6 +30,7 @@ from octodns.record.svcb import (
     validate_svcparam_ech,
     validate_svcparam_mandatory,
     validate_svcparam_port,
+    validate_svcparam_tls_supported_groups,
 )
 from octodns.yaml import safe_dump, safe_load
 from octodns.zone import Zone
@@ -307,7 +308,7 @@ class TestRecordSvcb(TestCase):
 
         # they can be mandatory, and are sorted by their key numbers
         value['svcparams'] = {
-            'key9': 'foo',
+            'key10': 'foo',
             'ohttp': None,
             'dohpath': '/{?dns}',
             'ipv6hint': ['2001:db8::1'],
@@ -317,7 +318,7 @@ class TestRecordSvcb(TestCase):
             self.zone, 'foo', {'type': 'SVCB', 'ttl': 600, 'value': value}
         )
         self.assertEqual(
-            '1 svcb.unit.tests. mandatory=ohttp,dohpath ipv6hint=2001:db8::1 dohpath=/{?dns} ohttp key9=foo',
+            '1 svcb.unit.tests. mandatory=ohttp,dohpath ipv6hint=2001:db8::1 dohpath=/{?dns} ohttp key10=foo',
             record.values[0].to_rdata_text(),
         )
 
@@ -1415,7 +1416,8 @@ class TestRecordSvcb(TestCase):
             ('key00000007', 'dohpath'),
             ('key000', 'mandatory'),
             # not registered, without leading zeros
-            ('key9', 'key9'),
+            ('key9', 'tls-supported-groups'),
+            ('key10', 'key10'),
             ('key667', 'key667'),
             ('key0667', 'key667'),
             ('key000065000', 'key65000'),
@@ -1717,6 +1719,8 @@ class TestRecordSvcb(TestCase):
         ('key7', b'/q{?dns}', 'dohpath', '/q{?dns}'),
         ('key7', b'/\xc3\xa9\xd2', 'dohpath', '/\u00e9\udcd2'),
         ('key8', b'', 'ohttp', None),
+        ('key9', b'\x00\x1d\x00\x17', 'tls-supported-groups', ['29', '23']),
+        ('key9', b'\x11\xec', 'tls-supported-groups', ['4588']),
     )
 
     def test_svcparams_from_wire(self):
@@ -1767,8 +1771,13 @@ class TestRecordSvcb(TestCase):
                     SvcbValue(SvcbValue.from_rdata_text(f'1 . {generic}')),
                 )
                 # the same thing on the wire as the named form, for the
-                # params dnspython takes on their own
-                if name in ('mandatory', 'no-default-alpn', 'ech'):
+                # params dnspython knows and takes on their own
+                if name in (
+                    'mandatory',
+                    'no-default-alpn',
+                    'ech',
+                    'tls-supported-groups',
+                ):
                     continue
                 named = self._svcb_value({name: expected}).to_rdata_text()
                 self.assertEqual(
@@ -1913,6 +1922,125 @@ class TestRecordSvcb(TestCase):
                     self._svcb_value({'ech': ech}),
                 )
                 self.assertNotEqual(canonical, self._svcb_value({'ech': ech}))
+
+    def test_tls_supported_groups(self):
+        # written by name, as numbers or as their text
+        for groups in ([29, 23], ['29', '23']):
+            with self.subTest(groups=groups):
+                record = self._svcb_record({'tls-supported-groups': groups})
+                value = record.values[0]
+                self.assertEqual(
+                    '1 foo.bar.com. tls-supported-groups=29,23',
+                    value.to_rdata_text(),
+                )
+                self.assertEqual(
+                    self._svcb_value({'tls-supported-groups': ['29', '23']}),
+                    self._svcb_value(value.svcparams),
+                )
+                self.assertEqual(
+                    r'key9="\000\029\000\023"',
+                    svcparam_to_generic_rdata_text(
+                        'tls-supported-groups', groups, quote=True
+                    ),
+                )
+
+        # parsed from either spelling, the generic one is the wire-format
+        for text in (
+            'tls-supported-groups=29,23',
+            'tls-supported-groups="29,23"',
+            r'key9="\000\029\000\023"',
+            r'key09=\000\029\000\023',
+        ):
+            with self.subTest(text=text):
+                self.assertEqual(
+                    {'tls-supported-groups': ['29', '23']},
+                    SvcbValue.from_rdata_text(f'1 . {text}')['svcparams'],
+                )
+
+        # in mandatory, in either spelling
+        params = {'mandatory': ['key9'], 'key9': '\x00\x1d'}
+        self.assertEqual(
+            {
+                'mandatory': ['tls-supported-groups'],
+                'tls-supported-groups': ['29'],
+            },
+            self._svcb_record(params).values[0].svcparams,
+        )
+
+        # the order is the server's preference, so it's part of the value
+        self.assertNotEqual(
+            self._svcb_value({'tls-supported-groups': ['29', '23']}),
+            self._svcb_value({'tls-supported-groups': ['23', '29']}),
+        )
+        # leading zeros aren't
+        self.assertEqual(
+            self._svcb_value({'tls-supported-groups': ['29', '23']}),
+            self._svcb_value({'tls-supported-groups': ['029', 23]}),
+        )
+        # values that aren't valid are compared as written
+        self.assertNotEqual(
+            self._svcb_value({'tls-supported-groups': ['29']}),
+            self._svcb_value({'tls-supported-groups': ['x']}),
+        )
+
+    def test_validation_tls_supported_groups(self):
+        for value, expected in (
+            ('29', ['tls-supported-groups is not a list']),
+            ([], ['missing value(s)']),
+            (
+                ['x25519'],
+                [
+                    'tls-supported-groups "x25519" is not a valid TLS group number'
+                ],
+            ),
+            (
+                ['65536', -1, 2.5, '\u0663'],
+                [
+                    'tls-supported-groups "65536" is not a valid TLS group number',
+                    'tls-supported-groups "-1" is not a valid TLS group number',
+                    'tls-supported-groups "2.5" is not a valid TLS group number',
+                    'tls-supported-groups "\u0663" is not a valid TLS group number',
+                ],
+            ),
+            # in either form, and reported once
+            (
+                [29, '29', '029', 23],
+                ['tls-supported-groups "29" is listed twice'],
+            ),
+        ):
+            with self.subTest(value=value):
+                self.assertEqual(
+                    expected,
+                    validate_svcparam_tls_supported_groups(
+                        value, validator_id='xyz'
+                    ),
+                )
+                with self.assertRaises(ValidationError) as ctx:
+                    self._svcb_record({'tls-supported-groups': value})
+                self.assertEqual(expected, ctx.exception.reasons)
+
+        # stopped by the list item check, but not an error on its own
+        self.assertEqual(
+            ['tls-supported-groups "True" is not a valid TLS group number'],
+            validate_svcparam_tls_supported_groups([True], validator_id='xyz'),
+        )
+        self._svcb_record({'tls-supported-groups': [0, 65535]})
+
+        # not valid as wire-format, or for the generic form
+        with self.assertRaises(ValidationError) as ctx:
+            self._svcb_record({'key9': '29,23'})
+        self.assertEqual(
+            [
+                'SvcParam key9 value is not valid wire-format data for tls-supported-groups'
+            ],
+            ctx.exception.reasons,
+        )
+        for value in (['29', '29'], ['x'], [], [65536]):
+            with self.subTest(value=value):
+                with self.assertRaises(ValueError):
+                    svcparam_to_generic_rdata_text(
+                        'tls-supported-groups', value
+                    )
 
     def test_svcparams_from_wire_malformed(self):
         for key, name, malformed in (
