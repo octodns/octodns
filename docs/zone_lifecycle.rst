@@ -111,7 +111,7 @@ Planning Phase
   * Allows providers to add changes for ancillary records or zone configuration
 
 * **Unmanaged records**: Any remaining change, including an extra change, for a
-  record that the target doesn't manage is dropped
+  record that the desired zone marks as not managed by the target is dropped
 
   * This is decided from the record's flags before desired zone processing, so
     later steps can't cause a change to a record with the same name and type
@@ -120,7 +120,12 @@ Planning Phase
     planned, but the delete of the original is dropped, so the two can conflict
     in the target. Such a processor should carry the flags over or skip records
     the target doesn't manage
-  * Processors that modify the plan run after this step
+  * Live records that match stay in the existing zone, whatever existing zone
+    processing does, so providers that write the existing zone with the changes
+    applied keep them
+  * This covers the changes core plans. Processors that modify the plan run
+    after this step, and a provider that writes from the desired zone instead
+    of from the changes can still write such a record
 
 * **Meta changes**: The target provider's
   :py:meth:`~octodns.provider.base.BaseProvider._plan_meta` method provides

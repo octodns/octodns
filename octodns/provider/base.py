@@ -1083,7 +1083,8 @@ class BaseProvider(BaseSource):
            clearing its ``dnssec`` config when the zone's ``dnssec.targets``
            doesn't list this provider and noting which records this provider
            doesn't manage
-        3. Process existing zone via :meth:`_process_existing_zone`
+        3. Process existing zone via :meth:`_process_existing_zone`, keeping
+           any live record that this provider doesn't manage
         4. Run target zone processors
         5. Run source and target zone processors
         6. Compute changes between existing and desired
@@ -1146,9 +1147,19 @@ class BaseProvider(BaseSource):
 
         desired = self._process_desired_zone(desired)
 
+        # A live record that's unmanaged stays in existing, whatever the hook
+        # does with it, e.g. for a root NS that isn't supported. Providers
+        # that write existing plus the changes would otherwise lose it. Any
+        # change that results is dropped below.
+        live_unmanaged = [r for r in existing.records if r in unmanaged]
+
         existing = self._process_existing_zone(
             existing, desired, lenient=lenient
         )
+
+        for record in live_unmanaged:
+            if record not in existing.records:
+                existing.add_record(record, lenient=True)
 
         for processor in processors:
             try:

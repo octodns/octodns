@@ -6,6 +6,7 @@ from itertools import product
 from json import dumps, loads
 from logging import getLogger
 from pprint import pformat
+from tempfile import TemporaryDirectory
 from unittest import TestCase
 from unittest.mock import MagicMock, call
 
@@ -15,6 +16,7 @@ from octodns.processor.base import BaseProcessor
 from octodns.provider import ProviderException, SupportsException
 from octodns.provider.base import BaseProvider, DnssecKeyState, DnssecOperation
 from octodns.provider.plan import Plan, UnsafePlan
+from octodns.provider.yaml import YamlProvider
 from octodns.record import Create, Delete, Record, Update
 from octodns.record.dnskey import DnskeyValue
 from octodns.record.ds import DsValue
@@ -2649,6 +2651,55 @@ class TestBaseProviderUnmanagedRecords(TestCase):
         self.assertEqual(
             ['WARNING:HelperProvider:nope; falling back'], lc.output
         )
+
+    def test_root_ns_stays_in_existing(self):
+        # a target that writes existing + changes, YamlProvider, keeps a live
+        # root NS that it doesn't manage and doesn't support
+        live_ns = {**self.NS, 'value': 'live.unit.tests.'}
+        for octodns, strict in self._cases():
+            with (
+                self.subTest(octodns=octodns, strict_supports=strict),
+                TemporaryDirectory() as directory,
+            ):
+                target = YamlProvider(
+                    'test',
+                    directory,
+                    supports_root_ns=False,
+                    strict_supports=strict,
+                )
+                seed = Zone('unit.tests.', [])
+                seed.add_record(Record.new(seed, '', live_ns))
+                seed.add_record(Record.new(seed, 'a', self.A))
+                target.apply(
+                    Plan(
+                        Zone('unit.tests.', []),
+                        seed,
+                        [Create(r) for r in seed.records],
+                        False,
+                    )
+                )
+
+                zone = self._zone(
+                    ('', {**self.NS, 'octodns': octodns}),
+                    ('a', {**self.A, 'value': '2.3.4.5'}),
+                )
+                plan = target.plan(zone)
+                self.assertEqual([(Update, 'a', 'A')], self._changes(plan))
+                self.assertIsNone(plan.desired.root_ns)
+                target.apply(plan)
+
+                reloaded = Zone('unit.tests.', [])
+                target.populate(reloaded, target=True, lenient=True)
+                self.assertEqual(
+                    {
+                        ('', 'NS', ('live.unit.tests.',)),
+                        ('a', 'A', ('2.3.4.5',)),
+                    },
+                    {
+                        (r.name, r._type, tuple(r.values))
+                        for r in reloaded.records
+                    },
+                )
 
     def test_extra_changes(self):
         live = [('managed', self.A), ('unmanaged', self.A)]
