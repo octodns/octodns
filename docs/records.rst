@@ -194,7 +194,9 @@ no value: render it as its key alone, with no ``=``. Order the params by key
 number, as ``svcparams_to_rdata_text()`` does, with
 ``sorted(value.svcparams, key=svcparamkeysort)``.
 
-octoDNS always renders a registered key by name. A provider for a nameserver
+octoDNS renders a registered key by name. The exception is a ``keyNNNNN``
+that validation rejected and ``lenient`` let through, which is rendered as
+written. A provider for a nameserver
 or API that doesn't know a name, such as ``ohttp``, can render that param in
 the generic form with ``svcparam_to_generic_rdata_text()``:
 ``svcparam_to_generic_rdata_text('port', 443)`` returns ``key3="\001\187"``.

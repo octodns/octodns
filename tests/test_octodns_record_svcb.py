@@ -1800,6 +1800,9 @@ class TestRecordSvcb(TestCase):
             ('mandatory', ['ipv4hint', 'alpn'], r'key0="\000\001\000\004"'),
             ('ipv4hint', ['192.0.2.1'], r'key4="\192\000\002\001"'),
             ('ech', 'aGk=', 'key5=hi'),
+            # numbers in a list are their text, as when rendered by name
+            ('alpn', [1, 2.5], r'key1="\0011\0032.5"'),
+            ('key65535', 'x', 'key65535=x'),
             # already generic, the value is the octets
             ('key667', 'hello', 'key667=hello'),
             ('key0667', 'a b', 'key667="a b"'),
@@ -1845,7 +1848,11 @@ class TestRecordSvcb(TestCase):
             ('alpn', 'h2'),
             ('alpn', ['']),
             ('alpn', ['x' * 256]),
-            ('alpn', [1]),
+            ('alpn', [True]),
+            ('alpn', [None]),
+            ('ipv4hint', [1]),
+            ('key65536', 'x'),
+            ('key99999', None),
             ('ipv4hint', ['nope']),
             ('ipv4hint', []),
             ('ipv6hint', ['192.0.2.1']),
@@ -1891,6 +1898,10 @@ class TestRecordSvcb(TestCase):
                 other.svcparams['ech'] = ech
                 self.assertEqual(canonical, other)
         self.assertNotEqual(canonical, self._svcb_value({'ech': 'aGo='}))
+        # bytes, as YAML's !!binary gives, are Base64 text all the same
+        binary = self._svcb_value({'ech': b'aGl='})
+        self.assertEqual(canonical, binary)
+        self.assertEqual('1 . ech=aGk=', binary.to_rdata_text())
         # not valid, compared as written
         for ech in ('aGk', 123, None):
             with self.subTest(ech=ech):

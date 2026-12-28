@@ -618,9 +618,13 @@ def _svcparamkey_num(key):
 def _wire_items(items):
     if not isinstance(items, list) or not items:
         raise ValueError('value is not a list with items')
-    if not all(isinstance(item, str) for item in items):
-        raise ValueError('list item is not a string')
-    return items
+    # numbers are rendered with str by name, so they are here too
+    if any(
+        isinstance(item, bool) or not isinstance(item, (str, int, float))
+        for item in items
+    ):
+        raise ValueError('list item is not a string or a number')
+    return [str(item) for item in items]
 
 
 def _mandatory_to_wire(value):
@@ -705,6 +709,10 @@ def svcparam_to_generic_rdata_text(svcparamkey, svcparamvalue, quote=False):
     key_num = _generic_svcparamkey_num(svcparamkey)
     if key_num is not None:
         # already generic, the value is the octets
+        if key_num > 65535:
+            raise ValueError(
+                f'SvcParam "{svcparamkey}" can\'t be rendered in the generic form, its key number is out of range'
+            )
         if svcparamvalue is None or svcparamvalue == '':
             return f'key{key_num}'
         return f'key{key_num}={svcparam_value_to_rdata_text(svcparamvalue, quote=quote)}'
