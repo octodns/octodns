@@ -1415,8 +1415,8 @@ class TestRecordSvcb(TestCase):
             ('key07', 'dohpath'),
             ('key00000007', 'dohpath'),
             ('key000', 'mandatory'),
-            # not registered, without leading zeros
             ('key9', 'tls-supported-groups'),
+            # not registered, without leading zeros
             ('key10', 'key10'),
             ('key667', 'key667'),
             ('key0667', 'key667'),
