@@ -675,12 +675,14 @@ class Record(EqualityTupleMixin):
         Whether the target with the given id manages this record.
 
         A target doesn't manage a record that is ``ignored``, that lists the
-        target in ``excluded``, or that has an ``included`` list without the
-        target in it.
+        target in ``excluded``, or that has a non-empty ``included`` list
+        without the target in it.
 
         This is the single definition of whether a target manages a record.
-        Provider ``_process_desired_zone`` overrides should use it to skip
-        support actions for records that aren't theirs to manage.
+        Provider ``_process_desired_zone`` overrides should pass the record to
+        ``supports_warn_or_except``, which uses it, and apply the fallback as
+        usual. They should call it directly only to skip a check that has no
+        fallback.
 
         :param target_id: The id of the target provider.
         :type target_id: str

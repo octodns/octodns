@@ -1158,7 +1158,9 @@ class BaseProvider(BaseSource):
         )
 
         for record in live_unmanaged:
-            if record not in existing.records:
+            # an indexed lookup, existing.records builds a set of the whole
+            # zone each time it's read
+            if existing.get_type(record.name, record._type) is None:
                 existing.add_record(record, lenient=True)
 
         for processor in processors:
