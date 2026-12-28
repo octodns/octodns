@@ -1880,6 +1880,9 @@ class TestRecordSvcb(TestCase):
                 SUPPORTED_PARAMS['foo'] = param
                 with self.assertRaises(ValueError):
                     svcparam_to_generic_rdata_text('foo', 'bar')
+            # still without a number
+            with self.assertRaises(ValueError):
+                svcparam_to_generic_rdata_text('mandatory', ['foo'])
         finally:
             del SUPPORTED_PARAMS['foo']
 
@@ -2175,7 +2178,7 @@ class TestRecordSvcb(TestCase):
             (
                 {'key1': [None]},
                 [
-                    'SvcParam key1 value is not valid wire-format data for alpn',
+                    'SvcParam key1 value must be a string of wire-format octets, use "alpn" to give the value in its usual form',
                     'SvcParam key1 has an invalid list item',
                 ],
             ),
@@ -2192,33 +2195,35 @@ class TestRecordSvcb(TestCase):
             (
                 {'key7': ['/dns-query{?dns}', None]},
                 [
-                    'SvcParam key7 value is not valid wire-format data for dohpath',
+                    'SvcParam key7 value must be a string of wire-format octets, use "dohpath" to give the value in its usual form',
                     'SvcParam key7 has an invalid list item',
                 ],
             ),
             (
                 {'key4': [True]},
                 [
-                    'SvcParam key4 value is not valid wire-format data for ipv4hint',
+                    'SvcParam key4 value must be a string of wire-format octets, use "ipv4hint" to give the value in its usual form',
                     'SvcParam key4 has an invalid list item',
                 ],
             ),
             (
                 {'key5': [{'a': 'b'}]},
                 [
-                    'SvcParam key5 value is not valid wire-format data for ech',
+                    'SvcParam key5 value must be a string of wire-format octets, use "ech" to give the value in its usual form',
                     'SvcParam key5 has an invalid list item',
                 ],
             ),
             # numbers and lists aren't octets, even when their text converts
             (
                 {'key3': 80},
-                ['SvcParam key3 value is not valid wire-format data for port'],
+                [
+                    'SvcParam key3 value must be a string of wire-format octets, use "port" to give the value in its usual form'
+                ],
             ),
             (
                 {'key4': [1234]},
                 [
-                    'SvcParam key4 value is not valid wire-format data for ipv4hint'
+                    'SvcParam key4 value must be a string of wire-format octets, use "ipv4hint" to give the value in its usual form'
                 ],
             ),
             # the rest are not registered and only have their number checked

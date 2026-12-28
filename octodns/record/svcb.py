@@ -609,8 +609,8 @@ def _svcparamkey_num(key):
     if key_num is None:
         if not isinstance(key, str) or key not in SUPPORTED_PARAMS:
             raise ValueError(f'unknown SvcParamKey "{key}"')
-        key_num = SUPPORTED_PARAMS[key]['key_num']
-    if key_num > 65535:
+        key_num = SUPPORTED_PARAMS[key].get('key_num')
+    if key_num is None or key_num > 65535:
         raise ValueError(f'SvcParamKey "{key}" is out of range')
     return key_num
 
@@ -954,17 +954,21 @@ class SvcbValueValidator(ValueValidator):
                     if (
                         _generic_svcparamkey_num(spelling) is not None
                         and convertible in SUPPORTED_PARAMS
-                        and (
-                            convertible != svcparamkey
-                            or not isinstance(written, (str, type(None)))
-                        )
                     ):
-                        reasons.append(
-                            ValidationReason(
-                                f'SvcParam {spelling} value is not valid wire-format data for {convertible}',
-                                validator_id=self.id,
+                        if not isinstance(written, (str, type(None))):
+                            reasons.append(
+                                ValidationReason(
+                                    f'SvcParam {spelling} value must be a string of wire-format octets, use "{convertible}" to give the value in its usual form',
+                                    validator_id=self.id,
+                                )
                             )
-                        )
+                        elif convertible != svcparamkey:
+                            reasons.append(
+                                ValidationReason(
+                                    f'SvcParam {spelling} value is not valid wire-format data for {convertible}',
+                                    validator_id=self.id,
+                                )
+                            )
                     # numbers are rendered with str, anything else in a list
                     # would be published as its python representation. This
                     # is the list as written, a generic one has been joined
