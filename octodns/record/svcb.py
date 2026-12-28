@@ -1,7 +1,8 @@
 #
 # This file describes the SVCB records as defined in RFC 9460
 # It also supports the 'ech' SvcParam as defined in draft-ietf-tls-svcb-ech-02,
-# 'dohpath' as defined in RFC 9461, and 'ohttp' as defined in RFC 9540
+# 'dohpath' as defined in RFC 9461, 'ohttp' as defined in RFC 9540, and
+# 'tls-supported-groups' as defined in draft-ietf-tls-key-share-prediction
 #
 
 import re
@@ -193,6 +194,58 @@ def validate_svcparam_dohpath(svcparamvalue, validator_id=None):
                 validator_id=validator_id,
             )
         )
+    return reasons
+
+
+def _tls_group(item):
+    '''Get the number of a TLS group written as a ``tls-supported-groups`` item.
+
+    :param item: decimal group number, a ``str`` or an ``int``
+    :returns: the number
+    :rtype: int
+    :raises ValueError: if ``item`` isn't a number from 0 to 65535
+    '''
+    if isinstance(item, str) and item.isascii() and item.isdigit():
+        # without the padding, however much there is, so that it doesn't
+        # count toward the limit on the digits int() takes
+        item = int(item.lstrip('0') or '0')
+    if isinstance(item, bool) or not isinstance(item, int):
+        raise ValueError('group is not a number')
+    if not 0 <= item <= 65535:
+        raise ValueError('group is out of range')
+    return item
+
+
+def validate_svcparam_tls_supported_groups(svcparamvalue, validator_id=None):
+    reasons = validate_list(
+        'tls-supported-groups', svcparamvalue, validator_id=validator_id
+    )
+    if len(reasons) != 0:
+        return reasons
+    if not svcparamvalue:
+        return [ValidationReason('missing value(s)', validator_id=validator_id)]
+    # number of times each group has been seen
+    seen = {}
+    for item in svcparamvalue:
+        try:
+            group = _tls_group(item)
+        except ValueError:
+            reasons.append(
+                ValidationReason(
+                    f'tls-supported-groups "{item}" is not a valid TLS group number',
+                    validator_id=validator_id,
+                )
+            )
+            continue
+        seen[group] = seen.get(group, 0) + 1
+        # only once, however many times it's repeated
+        if seen[group] == 2:
+            reasons.append(
+                ValidationReason(
+                    f'tls-supported-groups "{group}" is listed twice',
+                    validator_id=validator_id,
+                )
+            )
     return reasons
 
 
@@ -597,6 +650,21 @@ def _dohpath_from_wire(octets):
     return octets.decode('utf-8', 'surrogateescape')
 
 
+def _tls_supported_groups_from_wire(octets):
+    chunks = _wire_chunks(octets, 2)
+    # not valid on the wire, and `to_wire` couldn't write it back
+    if len(set(chunks)) != len(chunks):
+        raise ValueError('a group is listed twice')
+    return [str(int.from_bytes(chunk, 'big')) for chunk in chunks]
+
+
+def _tls_supported_groups_to_wire(value):
+    groups = [_tls_group(item) for item in _wire_items(value)]
+    if len(set(groups)) != len(groups):
+        raise ValueError('a group is listed twice')
+    return b''.join(group.to_bytes(2, 'big') for group in groups)
+
+
 def _svcparamkey_num(key):
     '''Get the key number of a SvcParamKey in either spelling.
 
@@ -765,8 +833,9 @@ def _comparable_list(svcparamkey, items):
 
     :param str svcparamkey: canonical SvcParamKey the list belongs to
     :param list items: the list value
-    :returns: ``mandatory`` sorted by key number and ``ipv6hint`` addresses in
-              their compressed form, anything else, or anything that can't be
+    :returns: ``mandatory`` sorted by key number, ``ipv6hint`` addresses in
+              their compressed form, and ``tls-supported-groups`` numbers
+              without leading zeros, anything else, or anything that can't be
               normalized, unchanged
     :rtype: list
     '''
@@ -778,6 +847,8 @@ def _comparable_list(svcparamkey, items):
             isinstance(item, str) for item in items
         ):
             return [str(IPv6Address(item)) for item in items]
+        if svcparamkey == 'tls-supported-groups':
+            return [str(_tls_group(item)) for item in items]
     # values that validation would reject, lenient lets them through.
     # ValueError is a key number with more digits than int() takes
     except (AddressValueError, AttributeError, TypeError, ValueError):
@@ -809,6 +880,8 @@ def svcparamkeysort(svcparamkey):
 # wire-format. `to_wire` is the inverse, it takes the octoDNS value and returns
 # the octets, or raises ValueError. Without it
 # `svcparam_to_generic_rdata_text` can't render the param.
+# `escapes` is optional too, set it to False for a param whose presentation
+# value can't have escape sequences, parsing then refuses them.
 #
 # cc https://datatracker.ietf.org/doc/html/rfc9460#keys
 SUPPORTED_PARAMS = {
@@ -869,6 +942,15 @@ SUPPORTED_PARAMS = {
         'has_arg': False,
         'from_wire': _no_value_from_wire,
         'to_wire': _no_value_to_wire,
+    },
+    'tls-supported-groups': {
+        'key_num': 9,
+        'validate': validate_svcparam_tls_supported_groups,
+        'from_rdata_text': _svcparamvalue_list_from_rdata_text,
+        'from_wire': _tls_supported_groups_from_wire,
+        # the spec forbids escape sequences in the presentation value
+        'escapes': False,
+        'to_wire': _tls_supported_groups_to_wire,
     },
 }
 
@@ -1073,6 +1155,12 @@ class _SvcbValueBase(EqualityTupleMixin, dict):
             seen.add(name)
             decoded = None
             if len(paramvalue) != 0:
+                if '\\' in paramvalue[0] and not SUPPORTED_PARAMS.get(
+                    paramkey, {}
+                ).get('escapes', True):
+                    raise RdataParseError(
+                        f'{paramkey} can\'t have escape sequences'
+                    )
                 decoded = _charstring_decode(paramvalue[0])
                 # only registered names have a parser. A generic value is
                 # wire-format, `_canonical_svcparam` converts it
