@@ -98,7 +98,8 @@ class AutoArpa(BaseProcessor):
         zone_name = zone.name
         n = len(zone_name) + 1
         for arpa, fqdns in self._records.items():
-            if arpa.endswith(f'.{zone_name}'):
+            # the zone itself can be an address, when a single one is delegated
+            if arpa == zone_name or arpa.endswith(f'.{zone_name}'):
                 name = arpa[:-n]
                 # Note: this takes a list of (priority, ttl, fqdn) tuples and returns the ordered and uniqified list of fqdns.
                 fqdns = self._order_and_unique_fqdns(fqdns, self.max_auto_arpa)
