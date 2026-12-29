@@ -513,3 +513,41 @@ class TestUrlfwdValue(TestCase):
         self.assertIsNot(value, got)
         self.assertEqual('/42', got.path)
         self.assertEqual('http://foo.42', got.target)
+
+    def test_value_non_empty_validator(self):
+        base = {
+            'path': '/',
+            'target': 'https://example.com',
+            'code': 301,
+            'masking': 0,
+            'query': 0,
+        }
+
+        def validate(data, active_sets):
+            reasons = []
+            for v in UrlfwdValue.VALIDATORS:
+                if v.sets & active_sets:
+                    reasons.extend(r.reason for r in v.validate(UrlfwdValue, data, 'URLFWD'))
+            return reasons
+
+        # legacy continues to accept empty path/target
+        self.assertEqual([], validate([{**base, 'path': '', 'target': ''}], {'legacy'}))
+
+        # strict rejects empty and null path/target
+        self.assertEqual(['missing path'], validate([{**base, 'path': ''}], {'strict'}))
+        self.assertEqual(['missing target'], validate([{**base, 'target': ''}], {'strict'}))
+        self.assertEqual(
+            ['missing path', 'missing target'],
+            validate([{**base, 'path': '', 'target': ''}], {'strict'}),
+        )
+        self.assertEqual(
+            ['missing path', 'missing target'],
+            validate([{**base, 'path': None, 'target': None}], {'strict'}),
+        )
+
+        # absent keys are reported once (not duplicated)
+        no_path = {k: v for k, v in base.items() if k != 'path'}
+        self.assertEqual(['missing path'], validate([no_path], {'strict'}))
+
+        # valid non-empty values pass strict
+        self.assertEqual([], validate([base], {'strict'}))

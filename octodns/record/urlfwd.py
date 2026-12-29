@@ -96,6 +96,31 @@ class UrlfwdValueValidator(ValueValidator):
         return reasons
 
 
+class UrlfwdValueNonEmptyValidator(ValueValidator):
+    '''
+    Rejects URLFWD records with an empty or null ``path`` or ``target``.
+
+    Enabled as part of the ``strict`` validator set::
+
+      manager:
+        enabled:
+          - strict
+    '''
+
+    def validate(self, value_cls, data, _type):
+        reasons = []
+        for value in data:
+            if not isinstance(value, dict):
+                continue
+            for k in ('path', 'target'):
+                # Absent keys are already reported by UrlfwdValueValidator.
+                if k in value and not value[k]:
+                    reasons.append(
+                        ValidationReason(f'missing {k}', validator_id=self.id)
+                    )
+        return reasons
+
+
 class UrlfwdValue(EqualityTupleMixin, dict):
     VALID_CODES = (301, 302)
     VALID_MASKS = (0, 1, 2)
@@ -104,6 +129,9 @@ class UrlfwdValue(EqualityTupleMixin, dict):
     VALIDATORS = [
         values_required_validator,
         UrlfwdValueValidator('urlfwd-value', sets={'legacy', 'strict'}),
+        UrlfwdValueNonEmptyValidator(
+            'urlfwd-value-non-empty', sets={'strict'}
+        ),
     ]
 
     @classmethod
