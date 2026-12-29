@@ -101,7 +101,8 @@ class SpfDnsLookupProcessor(BaseProcessor):
         if spf is None:
             return lookups
 
-        terms = spf[len('v=spf1 ') :].split(' ')
+        # Mechanism and modifier names are case-insensitive, https://datatracker.ietf.org/doc/html/rfc7208#section-4.6.1
+        terms = spf[len('v=spf1 ') :].lower().split(' ')
         has_all = any(term.lstrip('+-~?') == 'all' for term in terms)
 
         for term in terms:
