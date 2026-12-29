@@ -504,6 +504,45 @@ class TestZone(TestCase):
         zone.add_record(record)
         self.assertEqual(1, len(zone.records))
 
+    def test_sub_zone_glue(self):
+        zone = Zone('unit.tests.', set(['sub']))
+        ns = Record.new(
+            zone,
+            'sub',
+            {'ttl': 3600, 'type': 'NS', 'values': ['ns1.sub.unit.tests.']},
+        )
+        zone.add_record(ns)
+        a = Record.new(
+            zone, 'ns1.sub', {'ttl': 3600, 'type': 'A', 'values': ['1.2.3.4']}
+        )
+        zone.add_record(a)
+        aaaa = Record.new(
+            zone,
+            'ns1.sub',
+            {'ttl': 3600, 'type': 'AAAA', 'values': ['2001:db8::53']},
+        )
+        zone.add_record(aaaa)
+        self.assertEqual({ns, a, aaaa}, zone.records)
+
+        other = Record.new(
+            zone, 'ns2.sub', {'ttl': 3600, 'type': 'A', 'values': ['1.2.3.4']}
+        )
+        with self.assertRaises(SubzoneRecordException) as ctx:
+            zone.add_record(other)
+        self.assertIn('under a managed subzone', str(ctx.exception))
+
+        txt = Record.new(
+            zone, 'ns1.sub', {'ttl': 3600, 'type': 'TXT', 'values': ['hi']}
+        )
+        with self.assertRaises(SubzoneRecordException) as ctx:
+            zone.add_record(txt)
+        self.assertIn('under a managed subzone', str(ctx.exception))
+
+        zone = Zone('unit.tests.', set(['sub']))
+        with self.assertRaises(SubzoneRecordException) as ctx:
+            zone.add_record(a)
+        self.assertIn('under a managed subzone', str(ctx.exception))
+
     def test_ignore_subzone_adds(self):
         # default is False
         zone = Zone('unit.tests.', set(['sub']))

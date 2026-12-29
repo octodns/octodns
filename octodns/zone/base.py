@@ -499,6 +499,17 @@ class Zone(object):
         # otherwise we own it
         return True
 
+    def _is_glue(self, sub_zone, record):
+        if record._type not in ('A', 'AAAA'):
+            return False
+        fqdn = record.fqdn.lower()
+        return any(
+            fqdn == str(value).lower()
+            for ns in self._records.get(sub_zone, ())
+            if ns._type == 'NS'
+            for value in ns.values
+        )
+
     def add_record(self, record, replace=False, lenient=False):
         '''
         Add a DNS record to this zone.
@@ -553,6 +564,8 @@ class Zone(object):
             # sub-zone for it to belong in there
             for sub_zone in self.sub_zones:
                 if name.endswith(f'.{sub_zone}'):
+                    if self._is_glue(sub_zone, record):
+                        break
                     # this should be in a sub
                     msg = f'Record {record.fqdn} is under a managed subzone'
                     if lenient or new_lenient:
