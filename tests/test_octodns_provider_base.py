@@ -215,6 +215,54 @@ class TestBaseProvider(TestCase):
             provider.captured_zone.disabled_record_validators,
         )
 
+    def test_plan_zone_thresholds(self):
+        # The thresholds configured for the zone are set on `desired`, they
+        # have to make it to the plan and take precedence over the provider's
+        n = Plan.MIN_EXISTING_RECORDS * 2
+
+        def add_records(zone, n_changed=0, n_deleted=0):
+            for i in range(n_deleted, n):
+                value = '2.3.4.5' if i < n_deleted + n_changed else '1.2.3.4'
+                zone.add_record(
+                    Record.new(
+                        zone, str(i), {'ttl': 60, 'type': 'A', 'value': value}
+                    )
+                )
+
+        class ExistingProvider(HelperProvider):
+            SUPPORTS_GEO = False
+
+            def populate(self, zone, target=False, lenient=False):
+                add_records(zone)
+                return True
+
+        def plan(n_changed=0, n_deleted=0, **thresholds):
+            desired = Zone('unit.tests.', [], **thresholds)
+            add_records(desired, n_changed, n_deleted)
+            return ExistingProvider([]).plan(desired)
+
+        # 10% is fine with the provider's thresholds
+        plan(n_changed=2).raise_if_unsafe()
+        plan(n_deleted=2).raise_if_unsafe()
+        # but not with stricter ones for the zone
+        with self.assertRaises(UnsafePlan) as ctx:
+            plan(n_changed=2, update_pcent_threshold=0.05).raise_if_unsafe()
+        self.assertIn('Too many updates', str(ctx.exception))
+        with self.assertRaises(UnsafePlan) as ctx:
+            plan(n_deleted=2, delete_pcent_threshold=0.05).raise_if_unsafe()
+        self.assertIn('Too many deletes', str(ctx.exception))
+
+        # 50% is too much for the provider's thresholds
+        with self.assertRaises(UnsafePlan) as ctx:
+            plan(n_changed=10).raise_if_unsafe()
+        self.assertIn('Too many updates', str(ctx.exception))
+        with self.assertRaises(UnsafePlan) as ctx:
+            plan(n_deleted=10).raise_if_unsafe()
+        self.assertIn('Too many deletes', str(ctx.exception))
+        # but not with looser ones for the zone
+        plan(n_changed=10, update_pcent_threshold=0.6).raise_if_unsafe()
+        plan(n_deleted=10, delete_pcent_threshold=0.6).raise_if_unsafe()
+
     def test_plan_meta(self):
         class HasMetaProvider(HelperProvider):
             def _plan_meta(self, *args, **kwargs):
