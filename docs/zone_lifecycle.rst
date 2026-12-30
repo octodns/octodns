@@ -66,9 +66,11 @@ Planning Phase
     modifications, they must always call super to allow the above processing.
     Overrides should pass ``record`` to
     :py:meth:`~octodns.provider.base.BaseProvider.supports_warn_or_except` to
-    get the same handling, or use
-    :py:meth:`~octodns.record.base.Record.managed_by` to skip a check that has
-    no fallback
+    get the same handling. An override must not remove a record the target
+    doesn't manage when the target may have a live copy, the copy would be
+    deleted. It leaves the record in place instead, using
+    :py:meth:`~octodns.record.base.Record.managed_by`, and does the same to
+    skip a check that has no fallback
 
 * **Existing zone processing**: The target provider calls
   :py:meth:`~octodns.provider.base.BaseProvider._process_existing_zone` to
@@ -109,23 +111,9 @@ Planning Phase
   provider-specific changes
 
   * Allows providers to add changes for ancillary records or zone configuration
-
-* **Unmanaged records**: Any remaining change, including an extra change, for a
-  record that the desired zone marks as not managed by the target is dropped
-
-  * This is decided from the record's flags before desired zone processing, so
-    later steps can't cause a change to a record with the same name and type
-    as an unmanaged one
-  * A record of another type that a processor puts in its place is still
-    planned, but the delete of the original is dropped, so the two can conflict
-    in the target. Such a processor should carry the flags over or skip records
-    the target doesn't manage
-  * Live records that match stay in the existing zone, whatever existing zone
-    processing does, so providers that write the existing zone with the changes
-    applied keep them
-  * This covers the changes core plans. Processors that modify the plan run
-    after this step, and a provider that writes from the desired zone instead
-    of from the changes can still write such a record
+  * The desired zone includes records the target doesn't manage. Providers must
+    not return changes for them, checking
+    :py:meth:`~octodns.record.base.Record.managed_by`
 
 * **Meta changes**: The target provider's
   :py:meth:`~octodns.provider.base.BaseProvider._plan_meta` method provides
@@ -176,6 +164,10 @@ Apply Phase
     method to submit changes
   * The ``_apply`` implementation is provider-specific and interacts with the
     DNS provider's API
+  * The plan's desired zone includes records the target doesn't manage. A
+    provider that writes from it, instead of from the plan's changes, must
+    leave them as they are in the backend, checking
+    :py:meth:`~octodns.record.base.Record.managed_by`
   * Returns the number of changes applied
 
 * **Completion**: The sync process completes and returns the total number of

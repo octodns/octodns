@@ -239,9 +239,12 @@ class BaseProvider(BaseSource):
              :meth:`supports_warn_or_except` so that such a record gets the
              fallback without an error or a warning, whatever
              ``strict_supports`` is. That leaves ``desired`` in the form the
-             rest of the provider expects. Where there's no fallback, skip
-             records for which ``record.managed_by(self.id)`` is False.
-             :meth:`plan` drops any change for such records.
+             rest of the provider expects.
+           - Must not remove a record this target doesn't manage, see
+             :meth:`octodns.record.base.Record.managed_by`, when the provider
+             may have a live copy of it, :meth:`plan` would delete that copy.
+             Leave the record in ``desired`` instead. The same goes for a
+             check that has no fallback, skip it for such records.
         '''
 
         for record in desired.records:
@@ -317,16 +320,12 @@ class BaseProvider(BaseSource):
                                     pool = pools[pool].data.get('fallback')
                             pools_unseen = set(pools.keys()) - pools_seen
                             for pool in pools_unseen:
-                                log = (
-                                    self.log.warning
-                                    if record.managed_by(self.id)
-                                    else self.log.debug
-                                )
-                                log(
-                                    '%s: skipping pool %s which is rendered unused due to lack of support for subnet targeting',
-                                    record.fqdn,
-                                    pool,
-                                )
+                                if record.managed_by(self.id):
+                                    self.log.warning(
+                                        '%s: skipping pool %s which is rendered unused due to lack of support for subnet targeting',
+                                        record.fqdn,
+                                        pool,
+                                    )
                                 del pools[pool]
 
                             desired.add_record(record, replace=True)
@@ -358,20 +357,15 @@ class BaseProvider(BaseSource):
                     desired.decoded_name,
                 )
         else:
-            if record and not record.managed_by(self.id):
-                self.log.debug(
-                    '_process_desired_zone: omitting unmanaged root NS record=%s, not supported',
-                    record.fqdn,
-                )
-                desired.remove_record(record)
-            elif record:
+            if record:
                 # we can't manage root NS records, get rid of it
-                msg = f'root NS record not supported for {record.fqdn}'
-                fallback = 'ignoring it'
-                if self.strict_supports:
-                    raise SupportsException(f'{self.id}: {msg}')
-                if self.root_ns_warnings:
-                    self.log.warning('%s; %s', msg, fallback)
+                if record.managed_by(self.id):
+                    msg = f'root NS record not supported for {record.fqdn}'
+                    fallback = 'ignoring it'
+                    if self.strict_supports:
+                        raise SupportsException(f'{self.id}: {msg}')
+                    if self.root_ns_warnings:
+                        self.log.warning('%s; %s', msg, fallback)
                 desired.remove_record(record)
 
         # enabled: False (or unset) on a provider without DNSSEC support is a
@@ -471,6 +465,14 @@ class BaseProvider(BaseSource):
         :return: A list of additional changes to add to the plan. Return an
                  empty list if no extra changes are needed.
         :rtype: list[octodns.record.change.Change]
+
+        .. important::
+           - ``desired`` includes records this provider doesn't manage, those
+             that are ``ignored``, ``excluded``, or not ``included`` for it.
+             Must not return a change for one of them, check
+             ``record.managed_by(self.id)``, see
+             :meth:`octodns.record.base.Record.managed_by`.
+           - Should only return changes for records that are in ``desired``.
         '''
         return []
 
@@ -1081,19 +1083,16 @@ class BaseProvider(BaseSource):
         1. Populate existing state from the provider via :meth:`populate`
         2. Process desired zone via :meth:`_process_desired_zone`, after
            clearing its ``dnssec`` config when the zone's ``dnssec.targets``
-           doesn't list this provider and noting which records this provider
-           doesn't manage
-        3. Process existing zone via :meth:`_process_existing_zone`, keeping
-           any live record that this provider doesn't manage
+           doesn't list this provider
+        3. Process existing zone via :meth:`_process_existing_zone`
         4. Run target zone processors
         5. Run source and target zone processors
         6. Compute changes between existing and desired
         7. Filter changes via :meth:`_include_change`
         8. Add extra changes via :meth:`_extra_changes`
-        9. Drop changes for the unmanaged records noted in step 2
-        10. Add metadata, including DNSSEC signing state changes, via
-            :meth:`_plan_meta`
-        11. Create and return a Plan (or None if no changes)
+        9. Add metadata, including DNSSEC signing state changes, via
+           :meth:`_plan_meta`
+        10. Create and return a Plan (or None if no changes)
 
         :param desired: The desired zone state to sync to this provider.
         :type desired: octodns.zone.Zone
@@ -1138,30 +1137,11 @@ class BaseProvider(BaseSource):
         if dnssec_targets is not None and self.id not in dnssec_targets:
             desired.dnssec = {}
 
-        # Decide once, from the zone as configured, which records this target
-        # doesn't manage. That way it holds no matter what the hooks,
-        # processors, or _extra_changes do to or with those records. Records
-        # match by name and type, so a record of another type that a processor
-        # puts in an unmanaged one's place isn't covered.
-        unmanaged = {r for r in desired.records if not r.managed_by(self.id)}
-
         desired = self._process_desired_zone(desired)
-
-        # A live record that's unmanaged stays in existing, whatever the hook
-        # does with it, e.g. for a root NS that isn't supported. Providers
-        # that write existing plus the changes would otherwise lose it. Any
-        # change that results is dropped below.
-        live_unmanaged = [r for r in existing.records if r in unmanaged]
 
         existing = self._process_existing_zone(
             existing, desired, lenient=lenient
         )
-
-        for record in live_unmanaged:
-            # an indexed lookup, existing.records builds a set of the whole
-            # zone each time it's read
-            if existing.get_type(record.name, record._type) is None:
-                existing.add_record(record, lenient=True)
 
         for processor in processors:
             try:
@@ -1213,16 +1193,6 @@ class BaseProvider(BaseSource):
                 '\n  '.join([str(c) for c in extra]),
             )
             changes += extra
-
-        # drop anything for records this target doesn't manage, extras included
-        before = len(changes)
-        changes = [c for c in changes if c.record not in unmanaged]
-        after = len(changes)
-        if before != after:
-            self.log.debug(
-                'plan:   dropped %d changes for unmanaged records',
-                before - after,
-            )
 
         meta = self._plan_meta(
             existing=existing, desired=desired, changes=changes
@@ -1316,5 +1286,11 @@ class BaseProvider(BaseSource):
              other types. If the provider's API supports batching or atomic
              changes they should be used.
            - Should be idempotent where possible.
+           - Should work from ``plan.changes``. ``plan.desired`` includes
+             records this provider doesn't manage, those that are ``ignored``,
+             ``excluded``, or not ``included`` for it. A provider that writes
+             from ``plan.desired`` must leave such records as they are in the
+             backend, check ``record.managed_by(self.id)``, see
+             :meth:`octodns.record.base.Record.managed_by`.
         '''
         raise NotImplementedError('Abstract base class, _apply method missing')

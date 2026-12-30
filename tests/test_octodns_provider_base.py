@@ -6,7 +6,6 @@ from itertools import product
 from json import dumps, loads
 from logging import getLogger
 from pprint import pformat
-from tempfile import TemporaryDirectory
 from unittest import TestCase
 from unittest.mock import MagicMock, call
 
@@ -16,7 +15,6 @@ from octodns.processor.base import BaseProcessor
 from octodns.provider import ProviderException, SupportsException
 from octodns.provider.base import BaseProvider, DnssecKeyState, DnssecOperation
 from octodns.provider.plan import Plan, UnsafePlan
-from octodns.provider.yaml import YamlProvider
 from octodns.record import Create, Delete, Record, Update
 from octodns.record.dnskey import DnskeyValue
 from octodns.record.ds import DsValue
@@ -2388,16 +2386,6 @@ class TestBaseProviderUnmanagedRecords(TestCase):
             self.processed = super()._process_desired_zone(desired)
             return self.processed
 
-    class OmittingProvider(LiveProvider):
-        # Doesn't know about managed_by, omits all A records
-
-        def _process_desired_zone(self, desired):
-            for record in desired.records:
-                if record._type == 'A':
-                    self.supports_warn_or_except('no A', 'omitting record')
-                    desired.remove_record(record)
-            return super()._process_desired_zone(desired)
-
     class DsNeedsNsProvider(LiveProvider):
         # Checks one record against another, a DS requires an NS with its name
 
@@ -2453,48 +2441,6 @@ class TestBaseProviderUnmanagedRecords(TestCase):
                     [('a', 'A')],
                     [(r.name, r._type) for r in plan.desired.records],
                 )
-
-    def test_override_omits_record(self):
-        live = [('a', self.A)]
-        for octodns in self.UNMANAGED:
-            with self.subTest(octodns=octodns):
-                provider = self.OmittingProvider(live, strict_supports=False)
-                zone = self._zone(('a', {**self.A, 'octodns': octodns}))
-                with self.assertLogs('HelperProvider', level='DEBUG') as lc:
-                    self.assertIsNone(provider.plan(zone))
-                self.assertIn(
-                    'DEBUG:HelperProvider:plan:   dropped 1 changes for '
-                    'unmanaged records',
-                    lc.output,
-                )
-
-        # without the flag the live record is deleted
-        provider = self.OmittingProvider(live, strict_supports=False)
-        plan = provider.plan(self._zone(('a', self.A)))
-        self.assertEqual([(Delete, 'a', 'A')], self._changes(plan))
-
-    def test_processor_removes_record(self):
-        class RemovingProcessor(BaseProcessor):
-            seen = None
-
-            def process_source_and_target_zones(
-                self, desired, existing, target, lenient=False
-            ):
-                self.seen = {r.name for r in desired.records}
-                for record in desired.records:
-                    desired.remove_record(record)
-                return desired, existing
-
-        for octodns, strict in self._cases():
-            with self.subTest(octodns=octodns, strict_supports=strict):
-                provider = self.LiveProvider(
-                    [('a', self.A)], strict_supports=strict
-                )
-                processor = RemovingProcessor('removing')
-                zone = self._zone(('a', {**self.A, 'octodns': octodns}))
-                self.assertIsNone(provider.plan(zone, processors=[processor]))
-                # processors still see the unmanaged record
-                self.assertEqual({'a'}, processor.seen)
 
     def test_cross_record_checks(self):
         live = [('sub', self.DS), ('sub', self.NS)]
@@ -2714,73 +2660,6 @@ class TestBaseProviderUnmanagedRecords(TestCase):
         self.assertEqual(
             ['WARNING:HelperProvider:nope; falling back'], lc.output
         )
-
-    def test_root_ns_stays_in_existing(self):
-        # a target that writes existing + changes, YamlProvider, keeps a live
-        # root NS that it doesn't manage and doesn't support
-        live_ns = {**self.NS, 'value': 'live.unit.tests.'}
-        for octodns, strict in self._cases():
-            with (
-                self.subTest(octodns=octodns, strict_supports=strict),
-                TemporaryDirectory() as directory,
-            ):
-                target = YamlProvider(
-                    'test',
-                    directory,
-                    supports_root_ns=False,
-                    strict_supports=strict,
-                )
-                seed = Zone('unit.tests.', [])
-                seed.add_record(Record.new(seed, '', live_ns))
-                seed.add_record(Record.new(seed, 'a', self.A))
-                target.apply(
-                    Plan(
-                        Zone('unit.tests.', []),
-                        seed,
-                        [Create(r) for r in seed.records],
-                        False,
-                    )
-                )
-
-                zone = self._zone(
-                    ('', {**self.NS, 'octodns': octodns}),
-                    ('a', {**self.A, 'value': '2.3.4.5'}),
-                )
-                plan = target.plan(zone)
-                self.assertEqual([(Update, 'a', 'A')], self._changes(plan))
-                self.assertIsNone(plan.desired.root_ns)
-                target.apply(plan)
-
-                reloaded = Zone('unit.tests.', [])
-                target.populate(reloaded, target=True, lenient=True)
-                self.assertEqual(
-                    {
-                        ('', 'NS', ('live.unit.tests.',)),
-                        ('a', 'A', ('2.3.4.5',)),
-                    },
-                    {
-                        (r.name, r._type, tuple(r.values))
-                        for r in reloaded.records
-                    },
-                )
-
-    def test_extra_changes(self):
-        live = [('managed', self.A), ('unmanaged', self.A)]
-        for octodns, strict in self._cases():
-            with self.subTest(octodns=octodns, strict_supports=strict):
-                zone = self._zone(
-                    ('managed', self.A),
-                    ('unmanaged', {**self.A, 'octodns': octodns}),
-                )
-                provider = self.LiveProvider(
-                    live,
-                    strict_supports=strict,
-                    extra_changes=[Update(r, r) for r in zone.records],
-                )
-                plan = provider.plan(zone)
-                self.assertEqual(
-                    [(Update, 'managed', 'A')], self._changes(plan)
-                )
 
 
 class TestBaseProviderSupportsRootNs(TestCase):

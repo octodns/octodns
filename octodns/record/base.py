@@ -679,10 +679,12 @@ class Record(EqualityTupleMixin):
         without the target in it.
 
         This is the single definition of whether a target manages a record.
-        Provider ``_process_desired_zone`` overrides should pass the record to
-        ``supports_warn_or_except``, which uses it, and apply the fallback as
-        usual. They should call it directly only to skip a check that has no
-        fallback.
+        A target's desired zone includes the records it doesn't manage, and
+        providers must leave those as they are in the backend. In
+        ``_process_desired_zone`` overrides pass the record to
+        ``supports_warn_or_except``, which uses this. In ``_extra_changes``,
+        and in an ``_apply`` that writes from ``plan.desired``, call it
+        directly to skip such records.
 
         :param target_id: The id of the target provider.
         :type target_id: str
