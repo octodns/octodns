@@ -592,6 +592,45 @@ www:
             )
             self.assertIn('- ;', content)
 
+    def test_txt_value_and_values_forms(self):
+        # `value` and `values` can both hold either a single value or a list,
+        # which has to work the same with and without escaped semicolons
+        for escaped_semicolons, semi in ((True, '\\;'), (False, ';')):
+            with TemporaryDirectory() as td:
+                with open(join(td.dirname, 'unit.tests.yaml'), 'w') as fh:
+                    fh.write(f'''---
+list-in-value:
+  type: TXT
+  value:
+    - a{semi} b
+    - c
+list-in-values:
+  type: TXT
+  values:
+    - a{semi} b
+    - c
+string-in-value:
+  type: TXT
+  value: a{semi} b
+string-in-values:
+  type: TXT
+  values: a{semi} b
+''')
+                source = YamlProvider(
+                    'test', td.dirname, escaped_semicolons=escaped_semicolons
+                )
+                zone = Zone('unit.tests.', [])
+                source.populate(zone)
+                self.assertEqual(
+                    {
+                        'list-in-value': ['a\\; b', 'c'],
+                        'list-in-values': ['a\\; b', 'c'],
+                        'string-in-value': ['a\\; b'],
+                        'string-in-values': ['a\\; b'],
+                    },
+                    {r.name: r.values for r in zone.records},
+                )
+
     def test_txt_literal_quotes_round_trip(self):
         zone = Zone('unit.tests.', [])
         for name, _type, values in (
