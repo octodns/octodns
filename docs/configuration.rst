@@ -355,6 +355,8 @@ Validators active in ``strict`` only (stricter replacements):
 +--------------------------------+-------------------------------------------------------+
 | ``openpgpkey-value-not-empty`` | OPENPGPKEY values must not be empty (RFC 7929 §2.1)   |
 +--------------------------------+-------------------------------------------------------+
+| ``urlfwd-value-non-empty``     | URLFWD path and target must not be empty or null      |
++--------------------------------+-------------------------------------------------------+
 | ``values-required``            | CAA, DS, HTTPS, LOC, MX, NAPTR, SRV, SSHFP, SVCB,     |
 |                                | TLSA, URI, and URLFWD records must have at least one  |
 |                                | value                                                 |
