@@ -1291,6 +1291,12 @@ class BaseProvider(BaseSource):
              ``excluded``, or not ``included`` for it. A provider that writes
              from ``plan.desired`` must leave such records as they are in the
              backend, check ``record.managed_by(self.id)``, see
-             :meth:`octodns.record.base.Record.managed_by`.
+             :meth:`octodns.record.base.Record.managed_by`. One that replaces
+             the whole zone can't just skip them, that would delete their
+             live copies, it has to write those back.
+           - ``plan.existing`` has been through :meth:`_process_existing_zone`.
+             It lacks a live root NS record when the provider doesn't support
+             root NS records or none is desired, so a provider that writes
+             ``plan.existing`` with the changes applied drops that record.
         '''
         raise NotImplementedError('Abstract base class, _apply method missing')

@@ -682,9 +682,10 @@ class Record(EqualityTupleMixin):
         A target's desired zone includes the records it doesn't manage, and
         providers must leave those as they are in the backend. In
         ``_process_desired_zone`` overrides pass the record to
-        ``supports_warn_or_except``, which uses this. In ``_extra_changes``,
-        and in an ``_apply`` that writes from ``plan.desired``, call it
-        directly to skip such records.
+        ``supports_warn_or_except``, which uses this. In ``_extra_changes``
+        call it directly to skip such records. An ``_apply`` that writes from
+        ``plan.desired`` can't just skip them if it replaces the whole zone,
+        that would delete their live copies, it has to write those back.
 
         :param target_id: The id of the target provider.
         :type target_id: str

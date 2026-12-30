@@ -167,7 +167,12 @@ Apply Phase
   * The plan's desired zone includes records the target doesn't manage. A
     provider that writes from it, instead of from the plan's changes, must
     leave them as they are in the backend, checking
-    :py:meth:`~octodns.record.base.Record.managed_by`
+    :py:meth:`~octodns.record.base.Record.managed_by`. One that replaces the
+    whole zone can't just skip them, that would delete their live copies, it
+    has to write those back
+  * The plan's existing zone lacks a live root NS record when the target
+    doesn't support root NS records or none is desired, so a provider that
+    writes it with the changes applied drops that record
   * Returns the number of changes applied
 
 * **Completion**: The sync process completes and returns the total number of
