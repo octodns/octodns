@@ -6,7 +6,6 @@
 
 import re
 from base64 import b64decode
-from binascii import Error as binascii_error
 from ipaddress import AddressValueError, IPv4Address, IPv6Address
 
 from ..deprecation import deprecated
@@ -19,7 +18,6 @@ from .base import (
     _deprecated_rdata_text,
     unquote,
 )
-from .chunked import _ChunkedValue, chunked_value_validator
 from .rr import RdataParseError
 from .target import _check_target_format, _check_target_trailing_dot
 from .validator import (
@@ -68,9 +66,17 @@ def validate_svcparam_alpn(svcparamvalue, validator_id=None):
     reasons = validate_list('alpn', svcparamvalue, validator_id=validator_id)
     if len(reasons) != 0:
         return reasons
-    return chunked_value_validator.validate(
-        _ChunkedValue, svcparamvalue, 'SVCB'
-    )
+    if not svcparamvalue:
+        return [ValidationReason('missing value(s)', validator_id=validator_id)]
+    # alpn ids are literal values of any octets, quoted and escaped when
+    # rendered, so unlike TXT-style chunked values there are no escaping or
+    # character set rules to check here
+    for alpn_id in svcparamvalue:
+        if alpn_id is None:
+            reasons.append(
+                ValidationReason('missing value(s)', validator_id=validator_id)
+            )
+    return reasons
 
 
 def validate_svcparam_iphint(ip_version, svcparamvalue, validator_id=None):
@@ -81,6 +87,10 @@ def validate_svcparam_iphint(ip_version, svcparamvalue, validator_id=None):
         return reasons
     for address in svcparamvalue:
         try:
+            # the address classes also take integers, which aren't addresses
+            # as far as presentation format goes
+            if not isinstance(address, str):
+                raise AddressValueError()
             if ip_version == 4:
                 IPv4Address(address)
             if ip_version == 6:
@@ -130,7 +140,9 @@ def validate_svcparam_mandatory(svcparamvalue, validator_id=None):
 def validate_svcparam_ech(svcparamvalue, validator_id=None):
     try:
         b64decode(svcparamvalue, validate=True)
-    except binascii_error:
+    # ValueError covers binascii.Error as well as a value with non-ASCII
+    # characters, which b64decode refuses before it gets to decoding
+    except ValueError:
         return [
             ValidationReason(
                 'ech SvcParam is invalid Base64', validator_id=validator_id
@@ -185,14 +197,188 @@ def validate_svckey_number(paramkey, validator_id=None):
     return []
 
 
+def _charstring_encode(value, quote=False):
+    '''Encode a decoded SvcParam value as a presentation char-string.
+
+    Values that are unambiguous without quotes are returned bare, anything else
+    is quoted and escaped per RFC 9460 Appendix A.
+
+    :param value: decoded value, converted with ``str`` when it isn't one
+    :param bool quote: quote the value even when it doesn't need it
+    :returns: the char-string
+    :rtype: str
+    '''
+    value = str(value)
+    # surrogateescape carries octets that aren't valid UTF-8, see
+    # _charstring_decode
+    octets = value.encode('utf-8', 'surrogateescape')
+    # _charstring_decode strips a surrounding pair of single quotes, so a value
+    # that really has them can't be left bare
+    single_quoted = len(value) >= 2 and value[0] == value[-1] == "'"
+    if (
+        not quote
+        and octets
+        and not single_quoted
+        and all(0x21 <= o <= 0x7E and o not in b'";()\\' for o in octets)
+    ):
+        return value
+    pieces = []
+    for octet in octets:
+        if octet in b'"\\':
+            pieces.append(f'\\{chr(octet)}')
+        elif 0x20 <= octet <= 0x7E:
+            pieces.append(chr(octet))
+        else:
+            pieces.append(f'\\{octet:03d}')
+    return f'"{"".join(pieces)}"'
+
+
+def _charstring_decode(raw):
+    '''Decode a presentation char-string, the inverse of `_charstring_encode`.
+
+    :param str raw: char-string, quoted or not, with its escapes intact
+    :returns: the decoded value, octets that aren't valid UTF-8 are represented
+              using ``surrogateescape``
+    :rtype: str
+    :raises octodns.record.rr.RdataParseError: if ``raw`` has a bad escape
+    '''
+    # not part of the presentation format, but has always been accepted. A
+    # final quote that's escaped, an odd number of backslashes before it, is
+    # part of the value and doesn't close anything
+    if len(raw) >= 2 and raw[0] == raw[-1] == "'":
+        body = raw[:-1]
+        if (len(body) - len(body.rstrip('\\'))) % 2 == 0:
+            raw = body[1:]
+    octets = bytearray()
+    i = 0
+    while i < len(raw):
+        char = raw[i]
+        i += 1
+        if char == '"':
+            continue
+        if char == '\\':
+            char = raw[i : i + 1]
+            if not char:
+                raise RdataParseError(f'trailing backslash in {raw}')
+            if char in '0123456789':
+                ddd = raw[i : i + 3]
+                if (
+                    len(ddd) != 3
+                    or not (ddd.isascii() and ddd.isdigit())
+                    or int(ddd) > 255
+                ):
+                    raise RdataParseError(f'invalid escape \\{ddd} in {raw}')
+                octets.append(int(ddd))
+                i += 3
+                continue
+            i += 1
+        octets += char.encode('utf-8', 'surrogateescape')
+    return octets.decode('utf-8', 'surrogateescape')
+
+
+def _split_fields(value):
+    '''Split RDATA presentation text on whitespace outside of double quotes.
+
+    :param str value: RDATA in DNS master-file presentation format
+    :returns: the fields, with their quotes and escapes intact
+    :rtype: list[str]
+    :raises octodns.record.rr.RdataParseError: if ``value`` has an unterminated
+        quoted section or ends with a lone backslash
+    '''
+    fields = []
+    field = ''
+    quoted = False
+    escaped = False
+    for char in value:
+        if char in ' \t' and not quoted and not escaped:
+            if field:
+                fields.append(field)
+                field = ''
+            continue
+        field += char
+        if escaped:
+            escaped = False
+        elif char == '\\':
+            escaped = True
+        elif char == '"':
+            quoted = not quoted
+    if escaped:
+        raise RdataParseError(f'trailing backslash in {value}')
+    if quoted:
+        raise RdataParseError(f'unterminated quoted string in {value}')
+    if field:
+        fields.append(field)
+    return fields
+
+
+def _join_list(items):
+    '''Join list items per RFC 9460 Appendix A.1, escaping ``\\`` and ``,``.'''
+    return ','.join(
+        str(item).replace('\\', '\\\\').replace(',', '\\,') for item in items
+    )
+
+
+def svcparam_value_to_rdata_text(svcparamvalue, quote=False):
+    '''Render one SvcParam value as RDATA presentation text.
+
+    This is the value rendering `SvcbValue.svcparams_to_rdata_text` uses, for
+    providers that build the SvcParams text themselves because their APIs want
+    it in a specific form.
+
+    :param svcparamvalue: octoDNS internal-format value, a list for list
+                          params
+    :param bool quote: double-quote the value even when it doesn't need it.
+                       By default only values that need quoting get it.
+    :returns: the value quoted and escaped per RFC 9460 Appendix A, with list
+              items escaped and joined per Appendix A.1
+    :rtype: str
+    :raises ValueError: if ``svcparamvalue`` is ``None``. A param with no value
+                        is rendered as its key alone, with no ``=``.
+    '''
+    if svcparamvalue is None:
+        raise ValueError(
+            'a SvcParam with no value is rendered as its key alone'
+        )
+    if isinstance(svcparamvalue, list):
+        svcparamvalue = _join_list(svcparamvalue)
+    return _charstring_encode(svcparamvalue, quote=quote)
+
+
 def _svcparamvalue_list_from_rdata_text(svcparamvalue):
-    return unquote(svcparamvalue).split(',')
+    '''Split a decoded value-list per RFC 9460 Appendix A.1.
+
+    :param str svcparamvalue: value with its char-string quoting and escaping
+                              already decoded
+    :returns: the list items
+    :rtype: list[str]
+    '''
+    items = ['']
+    escaped = False
+    for char in svcparamvalue:
+        if escaped:
+            # other escapes aren't defined for lists, keep them as-is
+            items[-1] += char if char in '\\,' else f'\\{char}'
+            escaped = False
+        elif char == '\\':
+            escaped = True
+        elif char == ',':
+            items.append('')
+        else:
+            items[-1] += char
+    if escaped:
+        items[-1] += '\\'
+    return items
 
 
 # ``SUPPORTED_PARAMS`` is the extension point 3rd-parties use to register
 # custom svcparams, so the pre-1.22.0 name is retained as an alias throughout
-# 1.x. It will be removed in 2.0.
-parse_rdata_text_svcparamvalue_list = _svcparamvalue_list_from_rdata_text
+# 1.x. It will be removed in 2.0. It has always been handed, and unquoted, the
+# raw presentation text, so it keeps doing that for anything calling it
+# directly. When it's registered as a param's parser the value has already been
+# decoded, so a list whose first item starts with a quote character and whose
+# last item ends with the same one loses them.
+def parse_rdata_text_svcparamvalue_list(svcparamvalue):
+    return _svcparamvalue_list_from_rdata_text(unquote(svcparamvalue))
 
 
 def _svcparam_parser(paramkey):
@@ -217,6 +403,15 @@ def _svcparam_parser(paramkey):
 
 
 def svcparamkeysort(svcparamkey):
+    '''Sort key that orders SvcParamKeys by key number, as on the wire.
+
+    Use it as the ``key`` for ``sorted``, the way `svcparams_to_rdata_text`
+    does, when building SvcParams text or ordering the items of ``mandatory``.
+
+    :param str svcparamkey: registered name or generic ``keyNNNNN``
+    :returns: the key number, or 65536 for a key that's neither
+    :rtype: int
+    '''
     if svcparamkey.startswith('key') and svcparamkey[3:].isdecimal():
         return int(svcparamkey[3:])
     # unknown keys are possible with lenient, sort them after all others
@@ -307,6 +502,20 @@ class SvcbValueValidator(ValueValidator):
                         )
                     )
                 for svcparamkey, svcparamvalue in svcparams.items():
+                    # numbers are rendered with str, anything else in a list
+                    # would be published as its python representation
+                    if isinstance(svcparamvalue, list) and any(
+                        isinstance(item, bool)
+                        or not isinstance(item, (str, int, float))
+                        for item in svcparamvalue
+                    ):
+                        reasons.append(
+                            ValidationReason(
+                                f'SvcParam {svcparamkey} has an invalid list item',
+                                validator_id=self.id,
+                            )
+                        )
+                        continue
                     # XXX: Should we test for keys existing when set in 'mandatory'?
                     if svcparamkey.startswith('key'):
                         reasons += validate_svckey_number(
@@ -363,13 +572,16 @@ class _SvcbValueBase(EqualityTupleMixin, dict):
     def from_rdata_text(cls, value):
         '''Parse SVCB/HTTPS RDATA presentation text into internal field data.
 
+        SvcParam values are unquoted and unescaped per RFC 9460 Appendix A, the
+        returned ``svcparams`` hold the decoded values.
+
         :param str value: RDATA in DNS master-file presentation format
         :returns: octoDNS internal-format SVCB/HTTPS field mapping
         :rtype: dict
         :raises octodns.record.rr.RdataParseError: if ``value`` is invalid
         '''
         try:
-            svcpriority, targetname, *svcparams = value.split(' ')
+            svcpriority, targetname, *svcparams = _split_fields(value)
         except ValueError:
             raise RdataParseError()
         try:
@@ -383,10 +595,11 @@ class _SvcbValueBase(EqualityTupleMixin, dict):
             if paramkey in params.keys():
                 raise RdataParseError(f'{paramkey} is specified twice')
             if len(paramvalue) != 0:
+                decoded = _charstring_decode(paramvalue[0])
                 param_parser = _svcparam_parser(paramkey)
-                if param_parser is None:
-                    param_parser = unquote
-                params[paramkey] = param_parser(paramvalue[0])
+                if param_parser is not None:
+                    decoded = param_parser(decoded)
+                params[paramkey] = decoded
             else:
                 params[paramkey] = None
         return {
@@ -445,20 +658,38 @@ class _SvcbValueBase(EqualityTupleMixin, dict):
     def to_rdata_text(self):
         '''Render this internal SVCB/HTTPS value as RDATA presentation text.
 
+        SvcParam values are quoted and escaped, when they need to be, per RFC
+        9460 Appendix A.
+
         :returns: RDATA in DNS master-file presentation format
         :rtype: str
         '''
-        params = ''
-        sorted_svcparamkeys = sorted(self.svcparams, key=svcparamkeysort)
-        for svcparamkey in sorted_svcparamkeys:
-            params += f' {svcparamkey}'
-            svcparamvalue = self.svcparams.get(svcparamkey, None)
-            if svcparamvalue is not None:
-                if isinstance(svcparamvalue, list):
-                    params += f'={",".join(svcparamvalue)}'
-                else:
-                    params += f'={svcparamvalue}'
+        params = self.svcparams_to_rdata_text()
+        if params:
+            params = f' {params}'
         return f'{self.svcpriority} {self.targetname}{params}'
+
+    def svcparams_to_rdata_text(self):
+        '''Render only this value's SvcParams as RDATA presentation text.
+
+        This is the SvcParams portion of `to_rdata_text`, for providers whose
+        APIs take the priority, target, and SvcParams as separate fields.
+
+        :returns: the SvcParams in DNS master-file presentation format, sorted
+                  by key number and separated by single spaces, or an empty
+                  string if there are none
+        :rtype: str
+        '''
+        params = []
+        for svcparamkey in sorted(self.svcparams, key=svcparamkeysort):
+            svcparamvalue = self.svcparams[svcparamkey]
+            if svcparamvalue is None:
+                params.append(svcparamkey)
+                continue
+            params.append(
+                f'{svcparamkey}={svcparam_value_to_rdata_text(svcparamvalue)}'
+            )
+        return ' '.join(params)
 
     def template(self, params):
         if '{' not in self.targetname:
@@ -471,11 +702,12 @@ class _SvcbValueBase(EqualityTupleMixin, dict):
     def _equality_tuple(self):
         params = []
         for svcparamkey, svcparamvalue in self.svcparams.items():
-            if svcparamvalue is not None:
-                if isinstance(svcparamvalue, list):
-                    params.append(f'{svcparamkey}={",".join(svcparamvalue)}')
-                else:
-                    params.append(f'{svcparamkey}={svcparamvalue}')
+            # an empty value and no value are the same thing on the wire, and
+            # nameservers render both as the bare key
+            if isinstance(svcparamvalue, list):
+                svcparamvalue = _join_list(svcparamvalue)
+            if svcparamvalue is not None and svcparamvalue != '':
+                params.append(f'{svcparamkey}={svcparamvalue}')
             else:
                 params.append(f'{svcparamkey}')
         # sorted so that ordering/equality don't depend on svcparams

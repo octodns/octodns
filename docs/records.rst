@@ -159,6 +159,28 @@ Call ``TxtValue.normalize_raw_text()`` on the way in and ``value.to_raw_text()``
 on the way out, which apply the escaping rules directly with no parsing and no
 ambiguity.
 
+SvcParam values in SVCB and HTTPS records
++++++++++++++++++++++++++++++++++++++++++
+
+In octoDNS internal format, ``svcparams`` values are the literal data. Don't
+add DNS quoting or backslash escapes: a quote character or a backslash in a
+value, as in ``/q{\;dns}``, is published as part of the value. Write a list
+such as ``alpn`` as a YAML list, and don't escape commas in its items.
+``to_rdata_text()`` adds the quoting and escaping that RFC 9460 requires, and
+``from_rdata_text()`` removes it.
+
+For a provider whose API takes the priority, target, and SvcParams as separate
+fields, ``value.svcparams_to_rdata_text()`` renders only the SvcParams, with
+the same quoting and escaping.
+
+A provider whose API wants the SvcParams text in a specific form, for example
+with every value quoted, can build it from ``value.svcparams`` using
+``svcparam_value_to_rdata_text()`` from ``octodns.record.svcb``, which renders
+one value and takes a ``quote`` argument. A param whose value is ``None`` has
+no value: render it as its key alone, with no ``=``. Order the params by key
+number, as ``svcparams_to_rdata_text()`` does, with
+``sorted(value.svcparams, key=svcparamkeysort)``.
+
 Record conversion
 .................
 

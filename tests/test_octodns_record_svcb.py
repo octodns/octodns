@@ -3,23 +3,29 @@
 #
 
 import warnings
+from io import StringIO
 from unittest import TestCase
 
+from dns.rdata import from_text as dns_rdata_from_text
 from helpers import SimpleProvider
 
 from octodns.processor.templating import Templating
 from octodns.record import Record
 from octodns.record.exception import ValidationError
 from octodns.record.https import HttpsValue
-from octodns.record.rr import RdataParseError
+from octodns.record.rr import RdataParseError, Rrset
 from octodns.record.svcb import (
     SUPPORTED_PARAMS,
     SvcbRecord,
     SvcbValue,
     SvcbValueBestPracticeValidator,
+    _charstring_decode,
     _svcparamvalue_list_from_rdata_text,
     parse_rdata_text_svcparamvalue_list,
+    svcparam_value_to_rdata_text,
+    validate_svcparam_alpn,
 )
+from octodns.yaml import safe_dump, safe_load
 from octodns.zone import Zone
 
 
@@ -147,10 +153,18 @@ class TestRecordSvcb(TestCase):
         self.assertEqual([], [str(w.message) for w in caught])
 
     def test_parse_rdata_text_svcparamvalue_list_alias(self):
-        # identity, so the 1.x alias can't drift into a divergent copy
-        self.assertIs(
-            _svcparamvalue_list_from_rdata_text,
-            parse_rdata_text_svcparamvalue_list,
+        # the 1.x alias splits the same way, and still unquotes raw
+        # presentation text for anything calling it directly
+        for value in ('h2,h3', r'f\\oo\,bar,h2', ''):
+            self.assertEqual(
+                _svcparamvalue_list_from_rdata_text(value),
+                parse_rdata_text_svcparamvalue_list(value),
+            )
+        self.assertEqual(
+            ['h2', 'h3'], parse_rdata_text_svcparamvalue_list('"h2,h3"')
+        )
+        self.assertEqual(
+            ['h2', 'h3'], parse_rdata_text_svcparamvalue_list("'h2,h3'")
         )
 
     def test_svcb_value_rdata_text(self):
@@ -341,6 +355,450 @@ class TestRecordSvcb(TestCase):
                 },
                 SvcbValue.from_rdata_text(rdata),
             )
+
+    # (svcparams, their presentation format), in both directions
+    CANONICAL_PARAMS = (
+        # safe values are left bare
+        ({'alpn': ['h2', 'h3']}, 'alpn=h2,h3'),
+        ({'ipv6hint': ['2001:db8::1', '::1']}, 'ipv6hint=2001:db8::1,::1'),
+        ({'key7': '/dns-query{?dns}'}, 'key7=/dns-query{?dns}'),
+        ({'key7': "it's"}, "key7=it's"),
+        ({'key7': "'"}, "key7='"),
+        ({'ech': 'dG90YWxseUY='}, 'ech=dG90YWxseUY='),
+        # specials
+        ({'key7': '/q{;dns}', 'key8': None}, 'key7="/q{;dns}" key8'),
+        ({'key7': '/a(b){?dns}'}, 'key7="/a(b){?dns}"'),
+        ({'key667': 'hello world'}, 'key667="hello world"'),
+        ({'key667': '  x  y ', 'key668': 'z'}, 'key667="  x  y " key668=z'),
+        ({'key667': 'say "hi"'}, r'key667="say \"hi\""'),
+        ({'key667': '"quoted"'}, r'key667="\"quoted\""'),
+        ({'key667': 'a\\b'}, r'key667="a\\b"'),
+        ({'key667': 'a\\'}, r'key667="a\\"'),
+        ({'key667': r'\097'}, r'key667="\\097"'),
+        ({'key667': ''}, 'key667=""'),
+        ({'key667': 'a\tb\nc\x7f'}, r'key667="a\009b\010c\127"'),
+        ({'key667': 'h\u00e9llo'}, r'key667="h\195\169llo"'),
+        ({'key667': "'x'"}, 'key667="\'x\'"'),
+        ({'key667': "''"}, 'key667="\'\'"'),
+        ({'key667': 'a=b c=d'}, 'key667="a=b c=d"'),
+        # RFC 9460 figure 6, an octet that isn't valid UTF-8
+        ({'key667': 'hello\udcd2qoo'}, r'key667="hello\210qoo"'),
+        # lists, the first is RFC 9460 figure 10
+        ({'alpn': [r'f\oo,bar', 'h2']}, r'alpn="f\\\\oo\\,bar,h2"'),
+        ({'alpn': ['a;b', 'c d']}, 'alpn="a;b,c d"'),
+        ({'alpn': ['a\\', 'b']}, r'alpn="a\\\\,b"'),
+        ({'alpn': ['']}, 'alpn=""'),
+        ({'alpn': ['', '']}, 'alpn=,'),
+    )
+
+    def test_svcparams_quoting_and_escaping(self):
+        for params, text in self.CANONICAL_PARAMS:
+            with self.subTest(text=text):
+                value = SvcbValue(
+                    {'svcpriority': 1, 'targetname': '.', 'svcparams': params}
+                )
+                rdata = f'1 . {text}'
+                self.assertEqual(rdata, value.to_rdata_text())
+                self.assertEqual(
+                    params, SvcbValue.from_rdata_text(rdata)['svcparams']
+                )
+
+        # non-str values are rendered as-is
+        value = SvcbValue(
+            {'svcpriority': 1, 'targetname': '.', 'svcparams': {'port': 443}}
+        )
+        self.assertEqual('1 . port=443', value.to_rdata_text())
+
+    def test_svcparams_dnspython_round_trip(self):
+        # an independent parser sees the same data that we do
+        names = {'dohpath': 'key7', 'ohttp': 'key8'}
+        for params, text in self.CANONICAL_PARAMS:
+            if params == {'alpn': ['']} or params == {'alpn': ['', '']}:
+                # empty alpn ids are invalid on the wire
+                continue
+            if 'ech' in params:
+                # not a real ECHConfigList
+                continue
+            if '' in params.values():
+                # empty and no value are the same thing on the wire, dnspython
+                # gives the latter
+                continue
+            with self.subTest(text=text):
+                other = dns_rdata_from_text('IN', 'SVCB', f'1 . {text}')
+                got = SvcbValue.from_rdata_text(other.to_text())['svcparams']
+                self.assertEqual(
+                    params, {names.get(k, k): v for k, v in got.items()}
+                )
+
+    def test_svcparams_parsing(self):
+        for text, expected in (
+            # RFC 9460 figure 5
+            ('key667=hello', {'key667': 'hello'}),
+            # RFC 9460 figure 7
+            (
+                'ipv6hint="2001:db8::1,2001:db8::53:1"',
+                {'ipv6hint': ['2001:db8::1', '2001:db8::53:1']},
+            ),
+            # RFC 9460 figure 10, second form
+            (r'alpn=f\\\092oo\092,bar,h2', {'alpn': [r'f\oo,bar', 'h2']}),
+            # undefined and incomplete list escapes are kept
+            (r'alpn="a\\b,c\\"', {'alpn': [r'a\b', 'c\\']}),
+            # escapes outside of quotes
+            (r'key667=a\ b\;c\"d\032e', {'key667': 'a b;c"d e'}),
+            # escapes inside of quotes
+            (r'key667="a\ b\;c\"d\032e"', {'key667': 'a b;c"d e'}),
+            # only 3 digits are part of the escape
+            (r'key667=\0651', {'key667': 'A1'}),
+            # raw non-ASCII
+            ('key667=h\u00e9llo', {'key667': 'h\u00e9llo'}),
+            # empty values
+            ('key667= key668=""', {'key667': '', 'key668': ''}),
+            ('alpn=', {'alpn': ['']}),
+            # single quotes
+            ("key667='foo' key668='", {'key667': 'foo', 'key668': "'"}),
+            ("alpn='h2,h3'", {'alpn': ['h2', 'h3']}),
+            # whitespace
+            (
+                '  key667=a \t key668\t\tkey669="b \t c" \t',
+                {'key667': 'a', 'key668': None, 'key669': 'b \t c'},
+            ),
+        ):
+            with self.subTest(text=text):
+                self.assertEqual(
+                    {
+                        'svcpriority': 1,
+                        'targetname': '.',
+                        'svcparams': expected,
+                    },
+                    SvcbValue.from_rdata_text(f' 1\t .  {text}'),
+                )
+
+    def test_svcparams_parsing_errors(self):
+        for rdata, expected in (
+            ('', 'failed to parse'),
+            (' \t ', 'failed to parse'),
+            ('1 ', 'failed to parse'),
+            ('1 . key667="a" key667="b c"', 'key667 is specified twice'),
+            ('1 . key667="a b', 'unterminated quoted string'),
+            (r'1 . key667="a\"', 'unterminated quoted string'),
+            ('1 . key667=a\\', 'trailing backslash'),
+            (r'1 . key667=a\12', 'invalid escape'),
+            (r'1 . key667="a\12"', 'invalid escape'),
+            (r'1 . key667=\1x2', 'invalid escape'),
+            (r'1 . key667=\999', 'invalid escape'),
+            (r'1 . key667=\256', 'invalid escape'),
+        ):
+            with self.subTest(rdata=rdata):
+                with self.assertRaises(RdataParseError) as ctx:
+                    SvcbValue.from_rdata_text(rdata)
+                self.assertIn(expected, str(ctx.exception))
+
+    def test_svcparams_rrset_round_trip(self):
+        params = {
+            'alpn': ['h2', 'f,oo'],
+            'port': '443',
+            'key7': '/q{;dns}',
+            'key8': None,
+            'key667': 'hello "world"',
+        }
+        for _type in ('SVCB', 'HTTPS'):
+            with self.subTest(_type=_type):
+                record = Record.new(
+                    self.zone,
+                    'svc',
+                    {
+                        'type': _type,
+                        'ttl': 300,
+                        'value': {
+                            'svcpriority': 1,
+                            'targetname': 'foo.example.com.',
+                            'svcparams': params,
+                        },
+                    },
+                )
+                rrset = record.to_rrset()
+                self.assertEqual(
+                    Rrset(
+                        'svc.unit.tests.',
+                        _type,
+                        300,
+                        [
+                            r'1 foo.example.com. alpn="h2,f\\,oo" port=443 '
+                            r'key7="/q{;dns}" key8 key667="hello \"world\""'
+                        ],
+                    ),
+                    rrset,
+                )
+                got = Record.from_rrset(self.zone, rrset)
+                self.assertEqual(params, got.values[0].svcparams)
+                self.assertFalse(record.changes(got, SimpleProvider()))
+
+    def test_svcparams_list_equality(self):
+        def value(alpn):
+            return SvcbValue(
+                {
+                    'svcpriority': 1,
+                    'targetname': '.',
+                    'svcparams': {'alpn': alpn},
+                }
+            )
+
+        self.assertEqual(value(['f,oo', 'h2']), value(['f,oo', 'h2']))
+        self.assertNotEqual(value(['f,oo', 'h2']), value(['f', 'oo', 'h2']))
+        self.assertNotEqual(value(['f\\', 'oo']), value(['f,oo']))
+
+    def test_svcparams_to_rdata_text(self):
+        def value(svcparams):
+            return SvcbValue(
+                {
+                    'svcpriority': 1,
+                    'targetname': 'foo.example.com.',
+                    'svcparams': svcparams,
+                }
+            )
+
+        # none
+        self.assertEqual('', value({}).svcparams_to_rdata_text())
+        self.assertEqual('1 foo.example.com.', value({}).to_rdata_text())
+
+        # sorted by key number, quoted and escaped as in to_rdata_text
+        v = value(
+            {
+                'key667': 'hello world',
+                'port': 443,
+                'no-default-alpn': None,
+                'alpn': ['h2', 'f,oo'],
+            }
+        )
+        expected = (
+            r'alpn="h2,f\\,oo" no-default-alpn port=443 key667="hello world"'
+        )
+        self.assertEqual(expected, v.svcparams_to_rdata_text())
+        self.assertEqual(f'1 foo.example.com. {expected}', v.to_rdata_text())
+
+    def test_svcparam_value_to_rdata_text(self):
+        for value, expected, quoted in (
+            ('hello', 'hello', '"hello"'),
+            ('hello world', '"hello world"', '"hello world"'),
+            ('/q{;dns}', '"/q{;dns}"', '"/q{;dns}"'),
+            ('a"b\\c', r'"a\"b\\c"', r'"a\"b\\c"'),
+            ('', '""', '""'),
+            (443, '443', '"443"'),
+            (['h2', 'h3'], 'h2,h3', '"h2,h3"'),
+            (['f,oo', 'h2'], r'"f\\,oo,h2"', r'"f\\,oo,h2"'),
+        ):
+            with self.subTest(value=value):
+                self.assertEqual(expected, svcparam_value_to_rdata_text(value))
+                self.assertEqual(
+                    quoted, svcparam_value_to_rdata_text(value, quote=True)
+                )
+                # either form parses back to the same thing
+                for text in (expected, quoted):
+                    data = SvcbValue.from_rdata_text(f'1 . key667={text}')
+                    got = data['svcparams']['key667']
+                    if isinstance(value, list):
+                        got = _svcparamvalue_list_from_rdata_text(got)
+                    else:
+                        value = str(value)
+                    self.assertEqual(value, got)
+
+    def test_svcparam_value_to_rdata_text_none(self):
+        # no value means the key alone, there's nothing to render
+        for quote in (False, True):
+            with self.assertRaises(ValueError):
+                svcparam_value_to_rdata_text(None, quote=quote)
+
+    def test_svcparams_list_non_string_items(self):
+        def value(svcparams):
+            return SvcbValue(
+                {'svcpriority': 1, 'targetname': '.', 'svcparams': svcparams}
+            )
+
+        # converted with str, as scalars are
+        self.assertEqual(
+            '1 . key667=1,2', value({'key667': [1, 2]}).to_rdata_text()
+        )
+        self.assertEqual(
+            value({'key667': [1, 2]}), value({'key667': ['1', '2']})
+        )
+
+    def test_svcparams_list_invalid_items(self):
+        def reasons(svcparams):
+            with self.assertRaises(ValidationError) as ctx:
+                Record.new(
+                    self.zone,
+                    'foo',
+                    {
+                        'type': 'SVCB',
+                        'ttl': 600,
+                        'value': {
+                            'svcpriority': 1,
+                            'targetname': 'foo.bar.com.',
+                            'svcparams': svcparams,
+                        },
+                    },
+                )
+            return ctx.exception.reasons
+
+        # these would otherwise be published as their python representation
+        for key in ('key667', 'alpn', 'mandatory', 'ipv4hint'):
+            for item in (None, True, [1, 2], {'a': 1}):
+                with self.subTest(key=key, item=item):
+                    self.assertEqual(
+                        [f'SvcParam {key} has an invalid list item'],
+                        reasons({key: ['x', item]}),
+                    )
+
+        # integers aren't addresses in presentation format
+        self.assertEqual(
+            ['ipv4hint "1" is not a valid IPv4 address'],
+            reasons({'ipv4hint': [1]}),
+        )
+        self.assertEqual(
+            ['ipv6hint "1" is not a valid IPv6 address'],
+            reasons({'ipv6hint': [1]}),
+        )
+
+        # numbers are fine where the key takes them
+        record = Record.new(
+            self.zone,
+            'foo',
+            {
+                'type': 'SVCB',
+                'ttl': 600,
+                'value': {
+                    'svcpriority': 1,
+                    'targetname': 'foo.bar.com.',
+                    'svcparams': {'key667': [1, 2.5, 'x']},
+                },
+            },
+        )
+        self.assertEqual(
+            '1 foo.bar.com. key667=1,2.5,x', record.values[0].to_rdata_text()
+        )
+
+    def test_svcparams_single_quote_stripping(self):
+        for rdata, expected in (
+            ("1 . key667='abc'", 'abc'),
+            ("1 . key667=''", ''),
+            ("1 . key667='", "'"),
+            ("1 . key667='abc", "'abc"),
+            # an escaped final quote is part of the value, so nothing wraps it
+            (r"1 . key667='abc\'", "'abc'"),
+            (r"1 . key667='\'", "''"),
+            # an escaped backslash before the final quote doesn't escape it
+            (r"1 . key667='abc\\'", 'abc\\'),
+            (r"1 . key667='abc\\\'", "'abc\\'"),
+        ):
+            with self.subTest(rdata=rdata):
+                got = SvcbValue.from_rdata_text(rdata)['svcparams']['key667']
+                self.assertEqual(expected, got)
+                # matches the wire octets a nameserver would use, other than
+                # where the quotes are stripped
+                value = SvcbValue(
+                    {
+                        'svcpriority': 1,
+                        'targetname': '.',
+                        'svcparams': {'key667': got},
+                    }
+                )
+                again = SvcbValue.from_rdata_text(value.to_rdata_text())
+                self.assertEqual(got, again['svcparams']['key667'])
+
+    def test_charstring_decode_trailing_backslash(self):
+        # _split_fields catches this first when parsing a whole value
+        with self.assertRaises(RdataParseError) as ctx:
+            _charstring_decode('a\\')
+        self.assertIn('trailing backslash', str(ctx.exception))
+
+    def test_svcparam_ech_not_ascii(self):
+        # decodes to an octet that isn't Base64, or even ASCII
+        zone = Zone('unit.tests.', [])
+        for _type in ('SVCB', 'HTTPS'):
+            rrset = Rrset('foo.unit.tests.', _type, 300, [r'1 . ech="\255"'])
+            with self.assertRaises(ValidationError) as ctx:
+                Record.from_rrset(zone, rrset)
+            self.assertEqual(
+                ['ech SvcParam is invalid Base64'], ctx.exception.reasons
+            )
+            record = Record.from_rrset(zone, rrset, lenient=True)
+            self.assertEqual({'ech': '\udcff'}, record.values[0].svcparams)
+
+    def test_svcparams_non_utf8_yaml_round_trip(self):
+        # octets that aren't valid UTF-8 survive a trip through YAML
+        data = SvcbValue.from_rdata_text(r'1 . key667="hello\210qoo"')
+        buf = StringIO()
+        safe_dump({'value': data}, buf)
+        loaded = safe_load(buf.getvalue())['value']
+        self.assertEqual(data, loaded)
+        self.assertEqual(
+            r'1 . key667="hello\210qoo"', SvcbValue(loaded).to_rdata_text()
+        )
+
+    def test_svcparams_empty_value_equality(self):
+        def value(key667):
+            return SvcbValue(
+                {
+                    'svcpriority': 1,
+                    'targetname': '.',
+                    'svcparams': {'key667': key667},
+                }
+            )
+
+        # the same on the wire, nameservers render `key667=""` as `key667`
+        self.assertEqual(value(''), value(None))
+        # as are empty lists, which also render as `key667=""`
+        for empty in ([], ['']):
+            self.assertEqual(value(empty), value(''))
+            self.assertEqual(value(empty), value(None))
+            self.assertEqual('1 . key667=""', value(empty).to_rdata_text())
+        self.assertNotEqual(value(['x']), value(''))
+        self.assertNotEqual(value(''), value('x'))
+        self.assertNotEqual(value(None), value('x'))
+        self.assertEqual(
+            {'key667': None},
+            SvcbValue.from_rdata_text(
+                dns_rdata_from_text(
+                    'IN', 'SVCB', value('').to_rdata_text()
+                ).to_text()
+            )['svcparams'],
+        )
+
+    def test_validate_svcparam_alpn(self):
+        # ids are literal values, so there's nothing to escape
+        for alpn in (['h2'], ['a;b', 'h2'], ['a\\;b'], ['f,oo', 'c d'], ['😅']):
+            self.assertEqual([], validate_svcparam_alpn(alpn))
+
+        self.assertEqual(['missing value(s)'], validate_svcparam_alpn([]))
+        self.assertEqual(
+            ['missing value(s)'], validate_svcparam_alpn(['h2', None])
+        )
+        self.assertEqual(['alpn is not a list'], validate_svcparam_alpn('h2'))
+        reasons = validate_svcparam_alpn([None, None], validator_id='xyz')
+        self.assertEqual(['xyz', 'xyz'], [r.validator_id for r in reasons])
+
+    def test_supported_params_parser_gets_decoded_value(self):
+        seen = []
+
+        def parser(value):
+            seen.append(value)
+            return value.upper()
+
+        SUPPORTED_PARAMS['customparam'] = {
+            'key_num': 99,
+            'validate': lambda *args, **kwargs: [],
+            'from_rdata_text': parser,
+        }
+        try:
+            data = SvcbValue.from_rdata_text(
+                r'1 . customparam="a \"b\"\059c" key667'
+            )
+        finally:
+            SUPPORTED_PARAMS.pop('customparam')
+        self.assertEqual(['a "b";c'], seen)
+        self.assertEqual(
+            {'customparam': 'A "B";C', 'key667': None}, data['svcparams']
+        )
 
     def test_svcb_value(self):
         a = SvcbValue(
@@ -728,11 +1186,13 @@ class TestRecordSvcb(TestCase):
                     'value': {
                         'svcpriority': 1,
                         'targetname': 'foo.bar.com.',
-                        'svcparams': {'alpn': ['h2', '😅']},
+                        'svcparams': {'alpn': ['h2', None]},
                     },
                 },
             )
-        self.assertEqual(['non ASCII character in "😅"'], ctx.exception.reasons)
+        self.assertEqual(
+            ['SvcParam alpn has an invalid list item'], ctx.exception.reasons
+        )
 
         # svcbvaluelist that is not a list
         with self.assertRaises(ValidationError) as ctx:
