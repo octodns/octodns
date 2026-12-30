@@ -449,3 +449,39 @@ class TestAutoArpa(TestCase):
         self.assertEqual(
             ['wildcard.sub.unit.tests.', 'www.unit.tests.'], ptr.values
         )
+
+    def test_sub_zones(self):
+        zone = Zone('unit.tests.', [])
+        for name, value in (
+            ('single', '10.0.4.7'),
+            ('sub', '10.0.2.7'),
+            ('www', '10.0.3.7'),
+        ):
+            record = Record.new(
+                zone, name, {'ttl': 32, 'type': 'A', 'value': value}
+            )
+            zone.add_record(record)
+        aa = AutoArpa('auto-arpa')
+        aa.process_source_zone(zone, [])
+
+        # each address goes to the most specific zone that's configured
+        for name, sub_zones, expected in (
+            (
+                '0.10.in-addr.arpa.',
+                {'2', '7.4'},
+                {'7.3.0.10.in-addr.arpa.': ['www.unit.tests.']},
+            ),
+            (
+                '2.0.10.in-addr.arpa.',
+                set(),
+                {'7.2.0.10.in-addr.arpa.': ['sub.unit.tests.']},
+            ),
+            (
+                '7.4.0.10.in-addr.arpa.',
+                set(),
+                {'7.4.0.10.in-addr.arpa.': ['single.unit.tests.']},
+            ),
+        ):
+            arpa = Zone(name, sub_zones)
+            aa.populate(arpa)
+            self.assertEqual(expected, {r.fqdn: r.values for r in arpa.records})
