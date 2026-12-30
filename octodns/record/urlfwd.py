@@ -110,8 +110,6 @@ class UrlfwdValueNonEmptyValidator(ValueValidator):
     def validate(self, value_cls, data, _type):
         reasons = []
         for value in data:
-            if not isinstance(value, dict):
-                continue
             for k in ('path', 'target'):
                 # Absent keys are already reported by UrlfwdValueValidator.
                 if k in value and not value[k]:
