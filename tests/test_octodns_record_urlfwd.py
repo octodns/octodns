@@ -527,15 +527,24 @@ class TestUrlfwdValue(TestCase):
             reasons = []
             for v in UrlfwdValue.VALIDATORS:
                 if v.sets & active_sets:
-                    reasons.extend(r.reason for r in v.validate(UrlfwdValue, data, 'URLFWD'))
+                    reasons.extend(
+                        r.reason
+                        for r in v.validate(UrlfwdValue, data, 'URLFWD')
+                    )
             return reasons
 
         # legacy continues to accept empty path/target
-        self.assertEqual([], validate([{**base, 'path': '', 'target': ''}], {'legacy'}))
+        self.assertEqual(
+            [], validate([{**base, 'path': '', 'target': ''}], {'legacy'})
+        )
 
         # strict rejects empty and null path/target
-        self.assertEqual(['missing path'], validate([{**base, 'path': ''}], {'strict'}))
-        self.assertEqual(['missing target'], validate([{**base, 'target': ''}], {'strict'}))
+        self.assertEqual(
+            ['missing path'], validate([{**base, 'path': ''}], {'strict'})
+        )
+        self.assertEqual(
+            ['missing target'], validate([{**base, 'target': ''}], {'strict'})
+        )
         self.assertEqual(
             ['missing path', 'missing target'],
             validate([{**base, 'path': '', 'target': ''}], {'strict'}),

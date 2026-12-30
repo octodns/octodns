@@ -127,9 +127,7 @@ class UrlfwdValue(EqualityTupleMixin, dict):
     VALIDATORS = [
         values_required_validator,
         UrlfwdValueValidator('urlfwd-value', sets={'legacy', 'strict'}),
-        UrlfwdValueNonEmptyValidator(
-            'urlfwd-value-non-empty', sets={'strict'}
-        ),
+        UrlfwdValueNonEmptyValidator('urlfwd-value-non-empty', sets={'strict'}),
     ]
 
     @classmethod
