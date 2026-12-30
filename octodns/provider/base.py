@@ -1076,6 +1076,8 @@ class BaseProvider(BaseSource):
         existing = Zone(
             desired.name,
             desired.sub_zones,
+            update_pcent_threshold=desired.update_pcent_threshold,
+            delete_pcent_threshold=desired.delete_pcent_threshold,
             validators=desired.validators_config,
         )
         exists = self.populate(existing, target=True, lenient=True)

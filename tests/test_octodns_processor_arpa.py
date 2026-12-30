@@ -244,6 +244,37 @@ class TestAutoArpa(TestCase):
         aa.populate(arpa)
         self.assertEqual(0, len(arpa.records))
 
+    def test_zone_is_address(self):
+        zone = Zone('unit.tests.', [])
+        for name, _type, value in (
+            ('mail', 'A', '1.2.3.4'),
+            ('www', 'A', '1.2.3.4'),
+            ('other', 'A', '1.2.3.14'),
+            ('mail', 'AAAA', '2601:642:500:e210:62f8:1dff:feb8:947a'),
+        ):
+            data = {'ttl': 32, 'type': _type, 'value': value}
+            zone.add_record(Record.new(zone, name, data))
+
+        aa = AutoArpa('auto-arpa')
+        aa.process_source_zone(zone, [])
+
+        # a single address is delegated, its PTR is at the root of the zone
+        arpa = Zone('4.3.2.1.in-addr.arpa.', [])
+        aa.populate(arpa)
+        (ptr,) = arpa.records
+        self.assertEqual('', ptr.name)
+        self.assertEqual('4.3.2.1.in-addr.arpa.', ptr.fqdn)
+        self.assertEqual(['mail.unit.tests.', 'www.unit.tests.'], ptr.values)
+
+        arpa = Zone(
+            'a.7.4.9.8.b.e.f.f.f.d.1.8.f.2.6.0.1.2.e.0.0.5.0.2.4.6.0.1.0.6.2.ip6.arpa.',
+            [],
+        )
+        aa.populate(arpa)
+        (ptr,) = arpa.records
+        self.assertEqual('', ptr.name)
+        self.assertEqual(['mail.unit.tests.'], ptr.values)
+
     def test_single_value_A_with_space(self):
         zone = Zone('unit.tests.', [])
 

@@ -2640,6 +2640,31 @@ zones:
             self.assertIsNone(zone_with_defaults.update_pcent_threshold)
             self.assertIsNone(zone_with_defaults.delete_pcent_threshold)
 
+    def test_zone_threshold_sync(self):
+        with TemporaryDirectory() as tmpdir:
+            environ['YAML_TMP_DIR'] = tmpdir.dirname
+
+            manager = Manager(get_config_filename('zone-threshold.yaml'))
+            zones = ['unit.tests.']
+            manager.sync(dry_run=False, eligible_zones=zones)
+
+            # add records to the target that the source doesn't have, more
+            # than the zone's 10% and less than the provider's 30%
+            filename = join(tmpdir.dirname, 'unit.tests.yaml')
+            with open(filename, 'a') as fh:
+                for i in range(4):
+                    fh.write(f'zz{i}:\n  type: A\n  value: 1.2.3.4\n')
+
+            with self.assertRaises(UnsafePlan) as ctx:
+                manager.sync(dry_run=False, eligible_zones=zones)
+            self.assertIn('[unit.tests.] Too many deletes', str(ctx.exception))
+            self.assertIn('is over 10.00%', str(ctx.exception))
+
+            # force still gets it done
+            self.assertEqual(
+                4, manager.sync(dry_run=False, eligible_zones=zones, force=True)
+            )
+
     def test_zone_dnssec(self):
         with TemporaryDirectory() as tmpdir:
             environ['YAML_TMP_DIR'] = tmpdir.dirname
