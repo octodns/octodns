@@ -244,6 +244,37 @@ class TestAutoArpa(TestCase):
         aa.populate(arpa)
         self.assertEqual(0, len(arpa.records))
 
+    def test_zone_is_address(self):
+        zone = Zone('unit.tests.', [])
+        for name, _type, value in (
+            ('mail', 'A', '1.2.3.4'),
+            ('www', 'A', '1.2.3.4'),
+            ('other', 'A', '1.2.3.14'),
+            ('mail', 'AAAA', '2601:642:500:e210:62f8:1dff:feb8:947a'),
+        ):
+            data = {'ttl': 32, 'type': _type, 'value': value}
+            zone.add_record(Record.new(zone, name, data))
+
+        aa = AutoArpa('auto-arpa')
+        aa.process_source_zone(zone, [])
+
+        # a single address is delegated, its PTR is at the root of the zone
+        arpa = Zone('4.3.2.1.in-addr.arpa.', [])
+        aa.populate(arpa)
+        (ptr,) = arpa.records
+        self.assertEqual('', ptr.name)
+        self.assertEqual('4.3.2.1.in-addr.arpa.', ptr.fqdn)
+        self.assertEqual(['mail.unit.tests.', 'www.unit.tests.'], ptr.values)
+
+        arpa = Zone(
+            'a.7.4.9.8.b.e.f.f.f.d.1.8.f.2.6.0.1.2.e.0.0.5.0.2.4.6.0.1.0.6.2.ip6.arpa.',
+            [],
+        )
+        aa.populate(arpa)
+        (ptr,) = arpa.records
+        self.assertEqual('', ptr.name)
+        self.assertEqual(['mail.unit.tests.'], ptr.values)
+
     def test_single_value_A_with_space(self):
         zone = Zone('unit.tests.', [])
 
@@ -418,3 +449,39 @@ class TestAutoArpa(TestCase):
         self.assertEqual(
             ['wildcard.sub.unit.tests.', 'www.unit.tests.'], ptr.values
         )
+
+    def test_sub_zones(self):
+        zone = Zone('unit.tests.', [])
+        for name, value in (
+            ('single', '10.0.4.7'),
+            ('sub', '10.0.2.7'),
+            ('www', '10.0.3.7'),
+        ):
+            record = Record.new(
+                zone, name, {'ttl': 32, 'type': 'A', 'value': value}
+            )
+            zone.add_record(record)
+        aa = AutoArpa('auto-arpa')
+        aa.process_source_zone(zone, [])
+
+        # each address goes to the most specific zone that's configured
+        for name, sub_zones, expected in (
+            (
+                '0.10.in-addr.arpa.',
+                {'2', '7.4'},
+                {'7.3.0.10.in-addr.arpa.': ['www.unit.tests.']},
+            ),
+            (
+                '2.0.10.in-addr.arpa.',
+                set(),
+                {'7.2.0.10.in-addr.arpa.': ['sub.unit.tests.']},
+            ),
+            (
+                '7.4.0.10.in-addr.arpa.',
+                set(),
+                {'7.4.0.10.in-addr.arpa.': ['single.unit.tests.']},
+            ),
+        ):
+            arpa = Zone(name, sub_zones)
+            aa.populate(arpa)
+            self.assertEqual(expected, {r.fqdn: r.values for r in arpa.records})

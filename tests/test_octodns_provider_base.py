@@ -216,6 +216,60 @@ class TestBaseProvider(TestCase):
             provider.captured_zone.disabled_record_validators,
         )
 
+    def test_plan_zone_thresholds(self):
+        def add_records(zone, count, value='1.2.3.4'):
+            for i in range(count):
+                data = {'ttl': 60, 'type': 'A', 'value': value}
+                zone.add_record(Record.new(zone, f'www{i}', data), replace=True)
+
+        class PopulateProvider(HelperProvider):
+            SUPPORTS_GEO = False
+
+            def populate(self, zone, target=False, lenient=False):
+                add_records(zone, 10)
+                return True
+
+        provider = PopulateProvider([])
+
+        def plan_updates(count, **thresholds):
+            desired = Zone('unit.tests.', [], **thresholds)
+            add_records(desired, 10)
+            add_records(desired, count, value='5.6.7.8')
+            return provider.plan(desired)
+
+        def plan_deletes(count, **thresholds):
+            desired = Zone('unit.tests.', [], **thresholds)
+            add_records(desired, 10 - count)
+            return provider.plan(desired)
+
+        for plan, name in (
+            (plan_updates, 'update_pcent_threshold'),
+            (plan_deletes, 'delete_pcent_threshold'),
+        ):
+            for threshold, allowed, expected in (
+                # not set on the zone, the provider's 30% applies
+                (None, 3, '40.00% is over 30.00%'),
+                # tighter than the provider's
+                (0.1, 1, '20.00% is over 10.00%'),
+                # looser than the provider's
+                (0.5, 5, '60.00% is over 50.00%'),
+            ):
+                thresholds = {name: threshold}
+                plan(allowed, **thresholds).raise_if_unsafe()
+                with self.assertRaises(UnsafePlan) as ctx:
+                    plan(allowed + 1, **thresholds).raise_if_unsafe()
+                self.assertIn(expected, str(ctx.exception))
+
+            # 0 is a threshold too, nothing is allowed
+            with self.assertRaises(UnsafePlan) as ctx:
+                plan(1, **{name: 0}).raise_if_unsafe()
+            self.assertIn('10.00% is over 0.00%', str(ctx.exception))
+
+        # each one is independent, the provider's is used for the other
+        plan = plan_updates(1, delete_pcent_threshold=0.1)
+        self.assertEqual(0.3, plan.update_pcent_threshold)
+        self.assertEqual(0.1, plan.delete_pcent_threshold)
+
     def test_plan_meta(self):
         class HasMetaProvider(HelperProvider):
             def _plan_meta(self, *args, **kwargs):

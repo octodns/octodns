@@ -186,6 +186,47 @@ class TestMailZoneValidator(TestCase):
         self.assertIn('terminate with "~all" or "-all"', str(reasons[1]))
         self.assertIn('missing a policy', str(reasons[2]))
 
+    def test_spf_redirect(self):
+        def reasons_for(spf):
+            zone = _make_zone()
+            for name in ('', 'sub'):
+                mx = {
+                    'type': 'MX',
+                    'values': [
+                        {'preference': 10, 'exchange': 'mail1.other.com.'},
+                        {'preference': 20, 'exchange': 'mail2.other.com.'},
+                    ],
+                }
+                zone.add_record(_add_record(zone, name, mx))
+                txt = {'type': 'TXT', 'value': spf}
+                zone.add_record(_add_record(zone, name, txt))
+            dmarc = {'type': 'TXT', 'value': 'v=DMARC1\\; p=reject\\;'}
+            zone.add_record(_add_record(zone, '_dmarc', dmarc))
+            return [str(r) for r in MailZoneValidator('test').validate(zone)]
+
+        # the all comes from the domain that's redirected to
+        for spf in (
+            'v=spf1 redirect=_spf.other.com',
+            'v=spf1 mx redirect=_spf.other.com',
+            'V=SPF1 Redirect=_spf.other.com',
+            # modifiers can be in any position
+            'v=spf1 redirect=_spf.other.com exp=explain.other.com',
+        ):
+            self.assertEqual([], reasons_for(spf), spf)
+
+        # there's nothing to provide an all, or the redirect is ignored since
+        # there's an all that's not strict enough
+        for spf in (
+            'v=spf1 include:_spf.other.com',
+            'v=spf1 ?all redirect=_spf.other.com',
+            'v=spf1 redirect=_spf.other.com +all',
+            'v=spf1 redirect=_spf.other.com all',
+        ):
+            reasons = reasons_for(spf)
+            self.assertEqual(2, len(reasons), spf)
+            for reason in reasons:
+                self.assertIn('should terminate with "~all" or "-all"', reason)
+
     def test_no_mail_mode_success(self):
         zone = _make_zone()
         # Null MX

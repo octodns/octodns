@@ -38,9 +38,9 @@ class MailZoneValidator(ZoneValidator):
       or a user-supplied ``single_mx_regexes`` pattern are exempt from this
       check.
     - Presence of an SPF record at the apex.
-    - SPF record terminates with ~all or -all.
+    - SPF record terminates with ~all or -all, or has a redirect= and no all.
     - Presence of a DMARC record at _dmarc.
-    - Each sub-domain with MX has an SPF record terminating with ~all or -all.
+    - Each sub-domain with MX has an SPF record that meets the same criteria.
 
     'no-mail' mode enforces:
 
@@ -128,6 +128,16 @@ class MailZoneValidator(ZoneValidator):
             )
         return values[0], reason
 
+    def _is_terminated(self, spf_value):
+        if spf_value.endswith((' -all', ' ~all')):
+            return True
+        # The domain that's redirected to provides the all. A redirect is
+        # ignored when there's an all here, https://datatracker.ietf.org/doc/html/rfc7208#section-5.1
+        terms = spf_value.split()
+        return any(t.startswith('redirect=') for t in terms) and not any(
+            t.lstrip('+-~?') == 'all' for t in terms
+        )
+
     def _parse_dmarc_tags(self, dmarc_value):
         if not dmarc_value:
             return {}
@@ -181,9 +191,7 @@ class MailZoneValidator(ZoneValidator):
                     validator_id=self.id,
                 )
             )
-        elif not (
-            apex_spf_value.endswith(' -all') or apex_spf_value.endswith(' ~all')
-        ):
+        elif not self._is_terminated(apex_spf_value):
             reasons.append(
                 ValidationReason(
                     f'SPF record at the apex of "{zone.decoded_name}" should terminate with "~all" or "-all"',
@@ -319,9 +327,7 @@ class MailZoneValidator(ZoneValidator):
                         validator_id=self.id,
                     )
                 )
-            elif not (
-                spf_value.endswith(' -all') or spf_value.endswith(' ~all')
-            ):
+            elif not self._is_terminated(spf_value):
                 reasons.append(
                     ValidationReason(
                         f'SPF record at "{mx_record.decoded_fqdn}" should terminate with "~all" or "-all"',

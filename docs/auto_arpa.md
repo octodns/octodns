@@ -46,7 +46,7 @@ In order to add `PTR` records for a zone the `auto-arpa` source should be added 
     - ...
 ```
 
-The above will add `PTR` records for any `A` records previously seen with IP addresses 10.0.0.*.
+The above will add `PTR` records for any `A` records previously seen with IP addresses 10.0.0.*. When a more specific zone is configured as well, e.g. both `0.10.in-addr.arpa.` and `0.0.10.in-addr.arpa.`, each `PTR` record is only added to the most specific one.
 
 ## Example
 

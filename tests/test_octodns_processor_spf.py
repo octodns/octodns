@@ -445,6 +445,54 @@ class TestSpfDnsLookupProcessor(TestCase):
             resolver_mock.assert_called_once_with('example.com', 'TXT')
 
     @patch('dns.resolver.resolve')
+    def test_processor_ignores_case(self, resolver_mock):
+        processor = SpfDnsLookupProcessor('test')
+
+        def build_zone(value):
+            zone = Zone('unit.tests.', [])
+            zone.add_record(
+                Record.new(
+                    zone, '', {'type': 'TXT', 'ttl': 86400, 'value': value}
+                )
+            )
+            return zone
+
+        # 10 lookups is fine
+        mechanisms = 'A MX:example.com ' * 5
+        zone = build_zone(f'v=spf1 {mechanisms}IP4:192.0.2.0/24 -ALL')
+        self.assertEqual(zone, processor.process_source_zone(zone, None))
+
+        # 11 is too many
+        zone = build_zone(f'v=spf1 {mechanisms}Exists:example.com -ALL')
+        with self.assertRaises(SpfDnsLookupException):
+            processor.process_source_zone(zone, None)
+
+        # ptr is deprecated
+        zone = build_zone('v=spf1 PTR ~all')
+        with self.assertRaises(SpfValueException):
+            processor.process_source_zone(zone, None)
+
+        # includes and redirects are followed
+        txt_value_mock = MagicMock()
+        txt_value_mock.to_text.return_value = f'"v=spf1 {mechanisms}-all"'
+        resolver_mock.return_value = [txt_value_mock]
+        for value in (
+            'v=spf1 Include:example.com ~all',
+            'v=spf1 REDIRECT=example.com',
+        ):
+            resolver_mock.reset_mock()
+            zone = build_zone(value)
+            with self.assertRaises(SpfDnsLookupException):
+                processor.process_source_zone(zone, None)
+            resolver_mock.assert_called_once_with('example.com', 'TXT')
+
+        # a redirect is ignored when there's an all
+        resolver_mock.reset_mock()
+        zone = build_zone('v=spf1 Redirect=example.com -ALL')
+        self.assertEqual(zone, processor.process_source_zone(zone, None))
+        resolver_mock.assert_not_called()
+
+    @patch('dns.resolver.resolve')
     def test_processor_include_with_macro(self, resolver_mock):
         processor = SpfDnsLookupProcessor('test')
 
