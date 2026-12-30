@@ -198,6 +198,13 @@ from . import ProviderException
 from .base import BaseProvider
 
 
+def _escape_semicolons(value):
+    # `value` and `values` can both hold either a single value or a list
+    if isinstance(value, (list, tuple)):
+        return [_escape_semicolons(v) for v in value]
+    return value.replace(';', '\\;') if value is not None else value
+
+
 class YamlProvider(BaseProvider):
     SUPPORTS_GEO = True
     SUPPORTS_DYNAMIC = True
@@ -374,17 +381,9 @@ class YamlProvider(BaseProvider):
                             'SPF',
                             'TXT',
                         ):
-                            if 'value' in d and d['value'] is not None:
-                                d['value'] = d['value'].replace(';', '\\;')
-                            if 'values' in d:
-                                d['values'] = [
-                                    (
-                                        v.replace(';', '\\;')
-                                        if v is not None
-                                        else v
-                                    )
-                                    for v in d['values']
-                                ]
+                            for key in ('value', 'values'):
+                                if key in d:
+                                    d[key] = _escape_semicolons(d[key])
                         if 'ttl' not in d:
                             d['ttl'] = self.default_ttl
                         record = Record.new(
