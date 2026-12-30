@@ -2,6 +2,7 @@
 #
 #
 
+from itertools import product
 from json import dumps, loads
 from logging import getLogger
 from pprint import pformat
@@ -2383,6 +2384,335 @@ class TestBaseProvider(TestCase):
         plan = provider.plan(zone)
         self.assertEqual(
             {'plan': {'existing': 'free', 'desired': 'pro'}}, plan.meta
+        )
+
+
+class TestBaseProviderUnmanagedRecords(TestCase):
+    # each of these means the target `test` doesn't manage the record
+    UNMANAGED = (
+        {'ignored': True},
+        {'excluded': ['test']},
+        {'included': ['other']},
+    )
+
+    A = {'type': 'A', 'ttl': 60, 'value': '1.2.3.4'}
+    DS = {
+        'type': 'DS',
+        'ttl': 60,
+        'value': {
+            'key_tag': 1,
+            'algorithm': 13,
+            'digest_type': 2,
+            'digest': 'ab' * 32,
+        },
+    }
+    MX = {
+        'type': 'MX',
+        'ttl': 60,
+        'value': {'preference': 10, 'exchange': 'mx.unit.tests.'},
+    }
+    NS = {'type': 'NS', 'ttl': 60, 'value': 'ns1.unit.tests.'}
+
+    class LiveProvider(HelperProvider):
+        # A HelperProvider that has `live` records and remembers what
+        # _process_desired_zone came up with
+        SUPPORTS = set(('A', 'DS', 'NS', 'PTR'))
+        SUPPORTS_GEO = False
+        SUPPORTS_ROOT_NS = True
+
+        def __init__(self, live=[], strict_supports=True, **kwargs):
+            # root NS warnings are only of interest to the root NS tests
+            kwargs.setdefault('root_ns_warnings', False)
+            super().__init__(**kwargs)
+            self.live = live
+            self.strict_supports = strict_supports
+            self.processed = None
+
+        def populate(self, zone, target=False, lenient=False):
+            for name, data in self.live:
+                zone.add_record(
+                    Record.new(zone, name, data, lenient=lenient),
+                    lenient=lenient,
+                )
+            return True
+
+        def _process_desired_zone(self, desired):
+            self.processed = super()._process_desired_zone(desired)
+            return self.processed
+
+    class DsNeedsNsProvider(LiveProvider):
+        # Checks one record against another, a DS requires an NS with its name
+
+        def _process_desired_zone(self, desired):
+            nses = {r.name for r in desired.records if r._type == 'NS'}
+            for record in desired.records:
+                if record._type == 'DS' and record.name not in nses:
+                    self.supports_warn_or_except('DS w/o NS', 'omitting record')
+                    desired.remove_record(record)
+            return super()._process_desired_zone(desired)
+
+    def _zone(self, *records):
+        zone = Zone('unit.tests.', [])
+        for name, data in records:
+            zone.add_record(Record.new(zone, name, data))
+        return zone
+
+    def _cases(self):
+        return product(self.UNMANAGED, (True, False))
+
+    def _changes(self, plan):
+        return [
+            (c.__class__, c.record.name, c.record._type) for c in plan.changes
+        ]
+
+    def test_unsupported_type(self):
+        for octodns, strict in self._cases():
+            with self.subTest(octodns=octodns, strict_supports=strict):
+                provider = self.LiveProvider(strict_supports=strict)
+                zone = self._zone(('mx', {**self.MX, 'octodns': octodns}))
+                with self.assertNoLogs('HelperProvider', level='WARNING'):
+                    self.assertIsNone(provider.plan(zone))
+                self.assertEqual(set(), provider.processed.records)
+                # the source zone isn't touched
+                self.assertEqual(1, len(zone.records))
+
+        # the target does manage this one
+        provider = self.LiveProvider(strict_supports=True)
+        with self.assertRaises(SupportsException):
+            provider.plan(self._zone(('mx', self.MX)))
+
+    def test_unsupported_type_not_in_plan_desired(self):
+        for octodns, strict in self._cases():
+            with self.subTest(octodns=octodns, strict_supports=strict):
+                provider = self.LiveProvider(strict_supports=strict)
+                plan = provider.plan(
+                    self._zone(
+                        ('a', self.A), ('mx', {**self.MX, 'octodns': octodns})
+                    )
+                )
+                self.assertEqual([(Create, 'a', 'A')], self._changes(plan))
+                self.assertEqual(
+                    [('a', 'A')],
+                    [(r.name, r._type) for r in plan.desired.records],
+                )
+
+    def test_cross_record_checks(self):
+        live = [('sub', self.DS), ('sub', self.NS)]
+        for octodns, strict in self._cases():
+            with self.subTest(octodns=octodns, strict_supports=strict):
+                provider = self.DsNeedsNsProvider(live, strict_supports=strict)
+                zone = self._zone(
+                    ('sub', self.DS), ('sub', {**self.NS, 'octodns': octodns})
+                )
+                with self.assertNoLogs('HelperProvider', level='WARNING'):
+                    self.assertIsNone(provider.plan(zone))
+                self.assertEqual(
+                    {'DS', 'NS'}, {r._type for r in provider.processed.records}
+                )
+
+        # the check does fire when there's no NS at all
+        provider = self.DsNeedsNsProvider(live, strict_supports=True)
+        with self.assertRaises(SupportsException):
+            provider.plan(self._zone(('sub', self.DS)))
+
+    def test_root_ns(self):
+        for supports_root_ns in (True, False):
+            for octodns, strict in self._cases():
+                with self.subTest(
+                    octodns=octodns,
+                    strict_supports=strict,
+                    supports_root_ns=supports_root_ns,
+                ):
+                    provider = self.LiveProvider(
+                        [('', {**self.NS, 'value': 'live.unit.tests.'})],
+                        strict_supports=strict,
+                        root_ns_warnings=True,
+                    )
+                    provider.SUPPORTS_ROOT_NS = supports_root_ns
+                    zone = self._zone(('', {**self.NS, 'octodns': octodns}))
+                    with self.assertNoLogs('HelperProvider', level='WARNING'):
+                        self.assertIsNone(provider.plan(zone))
+                    self.assertEqual(
+                        supports_root_ns, bool(provider.processed.root_ns)
+                    )
+
+    def test_unsupported_features(self):
+        # unmanaged records get the same fallback as with strict_supports
+        # False, so that desired is in the form providers expect, but w/o an
+        # exception or a warning
+        dynamic = {
+            **self.A,
+            'dynamic': {
+                'pools': {'one': {'values': [{'value': '1.1.1.1'}]}},
+                'rules': [{'pool': 'one'}],
+            },
+        }
+        ptr = {'type': 'PTR', 'ttl': 60, 'values': ['a.tests.', 'b.tests.']}
+        for data, expected in (
+            (dynamic, self.A),
+            (ptr, {'type': 'PTR', 'ttl': 60, 'value': 'a.tests.'}),
+        ):
+            for octodns, strict in self._cases():
+                with self.subTest(
+                    octodns=octodns, strict_supports=strict, type=data['type']
+                ):
+                    provider = self.LiveProvider(strict_supports=strict)
+                    zone = self._zone(('x', {**data, 'octodns': octodns}))
+                    record = list(zone.records)[0]
+                    before = record.data
+                    with self.assertNoLogs('HelperProvider', level='WARNING'):
+                        self.assertIsNone(provider.plan(zone))
+                    processed = list(provider.processed.records)
+                    self.assertEqual(1, len(processed))
+                    want = {**expected, 'octodns': octodns}
+                    want.pop('type')
+                    self.assertEqual(want, processed[0].data)
+                    # the source record isn't touched
+                    self.assertEqual(before, record.data)
+
+            # the target does manage this one
+            provider = self.LiveProvider(strict_supports=True)
+            with self.assertRaises(SupportsException):
+                provider.plan(self._zone(('x', data)))
+
+    def test_unsupported_subnets(self):
+        class DynamicProvider(self.LiveProvider):
+            SUPPORTS_DYNAMIC = True
+            SUPPORTS_DYNAMIC_SUBNETS = False
+
+        data = {
+            **self.A,
+            'dynamic': {
+                'pools': {
+                    'one': {'values': [{'value': '1.1.1.1'}]},
+                    'two': {'values': [{'value': '2.2.2.2'}]},
+                },
+                'rules': [
+                    {'pool': 'one', 'subnets': ['10.1.0.0/16']},
+                    {'pool': 'two'},
+                ],
+            },
+        }
+        for octodns, strict in self._cases():
+            with self.subTest(octodns=octodns, strict_supports=strict):
+                provider = DynamicProvider(strict_supports=strict)
+                zone = self._zone(('x', {**data, 'octodns': octodns}))
+                with self.assertNoLogs('HelperProvider', level='WARNING'):
+                    self.assertIsNone(provider.plan(zone))
+                processed = list(provider.processed.records)[0]
+                # the subnet rule and the pool only it used are gone
+                self.assertEqual(['two'], list(processed.dynamic.pools.keys()))
+                self.assertEqual(
+                    [{'pool': 'two'}], [r.data for r in processed.dynamic.rules]
+                )
+
+        # the target does manage this one, the unused pool is a warning
+        provider = DynamicProvider(strict_supports=False)
+        with self.assertLogs('HelperProvider', level='WARNING') as lc:
+            provider.plan(self._zone(('x', data)))
+        self.assertTrue(
+            any('skipping pool one' in line for line in lc.output), lc.output
+        )
+
+    def test_unsupported_pool_status_and_geo_subnets(self):
+        class DynamicProvider(self.LiveProvider):
+            SUPPORTS_DYNAMIC = True
+            SUPPORTS_DYNAMIC_SUBNETS = False
+            SUPPORTS_POOL_VALUE_STATUS = False
+
+        status = {
+            **self.A,
+            'dynamic': {
+                'pools': {
+                    'one': {'values': [{'value': '1.1.1.1', 'status': 'up'}]}
+                },
+                'rules': [{'pool': 'one'}],
+            },
+        }
+        geo_subnets = {
+            **self.A,
+            'dynamic': {
+                'pools': {
+                    'one': {'values': [{'value': '1.1.1.1'}]},
+                    'two': {'values': [{'value': '2.2.2.2'}]},
+                },
+                'rules': [
+                    {'pool': 'one', 'geos': ['EU'], 'subnets': ['10.1.0.0/16']},
+                    {'pool': 'two'},
+                ],
+            },
+        }
+
+        def check_status(record):
+            self.assertEqual(
+                ['obey'],
+                [
+                    v['status']
+                    for v in record.dynamic.pools['one'].data['values']
+                ],
+            )
+
+        def check_geo_subnets(record):
+            self.assertEqual(
+                [{'pool': 'one', 'geos': ['EU']}, {'pool': 'two'}],
+                [r.data for r in record.dynamic.rules],
+            )
+
+        for data, check in (
+            (status, check_status),
+            (geo_subnets, check_geo_subnets),
+        ):
+            for octodns, strict in self._cases():
+                with self.subTest(
+                    octodns=octodns, strict_supports=strict, check=check
+                ):
+                    provider = DynamicProvider(strict_supports=strict)
+                    zone = self._zone(('x', {**data, 'octodns': octodns}))
+                    with self.assertNoLogs('HelperProvider', level='WARNING'):
+                        self.assertIsNone(provider.plan(zone))
+                    check(list(provider.processed.records)[0])
+
+            # the target does manage this one
+            provider = DynamicProvider(strict_supports=True)
+            with self.assertRaises(SupportsException):
+                provider.plan(self._zone(('x', data)))
+
+    def test_supports_warn_or_except_record(self):
+        zone = Zone('unit.tests.', [])
+        managed = Record.new(zone, 'a', self.A)
+        for strict in (True, False):
+            provider = self.LiveProvider(strict_supports=strict)
+            for octodns in self.UNMANAGED:
+                with self.subTest(octodns=octodns, strict_supports=strict):
+                    unmanaged = Record.new(
+                        zone, 'a', {**self.A, 'octodns': octodns}
+                    )
+                    with self.assertLogs('HelperProvider', level='DEBUG') as lc:
+                        provider.supports_warn_or_except(
+                            'nope', 'falling back', record=unmanaged
+                        )
+                    self.assertEqual(
+                        [
+                            'DEBUG:HelperProvider:nope; falling back, not '
+                            'managed by this target'
+                        ],
+                        lc.output,
+                    )
+
+        # a managed record behaves as if it hadn't been passed
+        provider = self.LiveProvider(strict_supports=True)
+        with self.assertRaises(SupportsException) as ctx:
+            provider.supports_warn_or_except(
+                'nope', 'falling back', record=managed
+            )
+        self.assertEqual('test: nope', str(ctx.exception))
+        provider = self.LiveProvider(strict_supports=False)
+        with self.assertLogs('HelperProvider', level='WARNING') as lc:
+            provider.supports_warn_or_except(
+                'nope', 'falling back', record=managed
+            )
+        self.assertEqual(
+            ['WARNING:HelperProvider:nope; falling back'], lc.output
         )
 
 

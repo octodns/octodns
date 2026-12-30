@@ -670,6 +670,33 @@ class Record(EqualityTupleMixin):
     def included(self):
         return self.octodns.get('included', [])
 
+    def managed_by(self, target_id):
+        '''
+        Whether the target with the given id manages this record.
+
+        A target doesn't manage a record that is ``ignored``, that lists the
+        target in ``excluded``, or that has a non-empty ``included`` list
+        without the target in it.
+
+        This is the single definition of whether a target manages a record.
+        A target's desired zone includes the records it doesn't manage, and
+        providers must leave those as they are in the backend. In
+        ``_process_desired_zone`` overrides pass the record to
+        ``supports_warn_or_except``, which uses this. In ``_extra_changes``
+        call it directly to skip such records. An ``_apply`` that writes from
+        ``plan.desired`` can't just skip them if it replaces the whole zone,
+        that would delete their live copies, it has to write those back.
+
+        :param target_id: The id of the target provider.
+        :type target_id: str
+
+        :return: True if the target manages this record, False otherwise.
+        :rtype: bool
+        '''
+        if self.ignored or target_id in self.excluded:
+            return False
+        return not self.included or target_id in self.included
+
     def healthcheck_host(self, value=None):
         healthcheck = self.octodns.get('healthcheck', {})
         protocol = self.healthcheck_protocol

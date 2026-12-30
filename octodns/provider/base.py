@@ -233,13 +233,25 @@ class BaseProvider(BaseSource):
            - Must call :meth:`supports_warn_or_except` with information about any
              changes that are made to have them logged or throw errors depending
              on the provider configuration.
+           - ``desired`` includes records this target doesn't manage, those that
+             are ``ignored``, ``excluded``, or not ``included`` for it, so that
+             checks comparing records see the whole zone. Pass ``record`` to
+             :meth:`supports_warn_or_except` so that such a record gets the
+             fallback without an error or a warning, whatever
+             ``strict_supports`` is. That leaves ``desired`` in the form the
+             rest of the provider expects.
+           - Must not remove a record this target doesn't manage, see
+             :meth:`octodns.record.base.Record.managed_by`, when the provider
+             may have a live copy of it, :meth:`plan` would delete that copy.
+             Leave the record in ``desired`` instead. The same goes for a
+             check that has no fallback, skip it for such records.
         '''
 
         for record in desired.records:
             if not self.supports(record):
                 msg = f'{record._type} records not supported for {record.fqdn}'
                 fallback = 'omitting record'
-                self.supports_warn_or_except(msg, fallback)
+                self.supports_warn_or_except(msg, fallback, record=record)
                 desired.remove_record(record)
             elif getattr(record, 'dynamic', False):
                 if self.SUPPORTS_DYNAMIC:
@@ -256,7 +268,9 @@ class BaseProvider(BaseSource):
                             fallback = (
                                 'will ignore it and respect the healthcheck'
                             )
-                            self.supports_warn_or_except(msg, fallback)
+                            self.supports_warn_or_except(
+                                msg, fallback, record=record
+                            )
                             record = record.copy()
                             for pool in record.dynamic.pools.values():
                                 for value in pool.data['values']:
@@ -273,10 +287,14 @@ class BaseProvider(BaseSource):
                             msg = f'rule {i + 1} contains unsupported subnet matching in {record.fqdn}'
                             if rule.get('geos'):
                                 fallback = 'using geos only'
-                                self.supports_warn_or_except(msg, fallback)
+                                self.supports_warn_or_except(
+                                    msg, fallback, record=record
+                                )
                             else:
                                 fallback = 'skipping the rule'
-                                self.supports_warn_or_except(msg, fallback)
+                                self.supports_warn_or_except(
+                                    msg, fallback, record=record
+                                )
 
                             subnet_rules.append(i)
 
@@ -302,18 +320,19 @@ class BaseProvider(BaseSource):
                                     pool = pools[pool].data.get('fallback')
                             pools_unseen = set(pools.keys()) - pools_seen
                             for pool in pools_unseen:
-                                self.log.warning(
-                                    '%s: skipping pool %s which is rendered unused due to lack of support for subnet targeting',
-                                    record.fqdn,
-                                    pool,
-                                )
+                                if record.managed_by(self.id):
+                                    self.log.warning(
+                                        '%s: skipping pool %s which is rendered unused due to lack of support for subnet targeting',
+                                        record.fqdn,
+                                        pool,
+                                    )
                                 del pools[pool]
 
                             desired.add_record(record, replace=True)
                 else:
                     msg = f'dynamic records not supported for {record.fqdn}'
                     fallback = 'falling back to simple record'
-                    self.supports_warn_or_except(msg, fallback)
+                    self.supports_warn_or_except(msg, fallback, record=record)
                     record = record.copy()
                     record.dynamic = None
                     desired.add_record(record, replace=True)
@@ -325,7 +344,7 @@ class BaseProvider(BaseSource):
                 # replace with a single-value copy
                 msg = f'multi-value PTR records not supported for {record.fqdn}'
                 fallback = f'falling back to single value, {record.value}'
-                self.supports_warn_or_except(msg, fallback)
+                self.supports_warn_or_except(msg, fallback, record=record)
                 record = record.copy()
                 record.values = [record.value]
                 desired.add_record(record, replace=True)
@@ -340,12 +359,13 @@ class BaseProvider(BaseSource):
         else:
             if record:
                 # we can't manage root NS records, get rid of it
-                msg = f'root NS record not supported for {record.fqdn}'
-                fallback = 'ignoring it'
-                if self.strict_supports:
-                    raise SupportsException(f'{self.id}: {msg}')
-                if self.root_ns_warnings:
-                    self.log.warning('%s; %s', msg, fallback)
+                if record.managed_by(self.id):
+                    msg = f'root NS record not supported for {record.fqdn}'
+                    fallback = 'ignoring it'
+                    if self.strict_supports:
+                        raise SupportsException(f'{self.id}: {msg}')
+                    if self.root_ns_warnings:
+                        self.log.warning('%s; %s', msg, fallback)
                 desired.remove_record(record)
 
         # enabled: False (or unset) on a provider without DNSSEC support is a
@@ -445,6 +465,14 @@ class BaseProvider(BaseSource):
         :return: A list of additional changes to add to the plan. Return an
                  empty list if no extra changes are needed.
         :rtype: list[octodns.record.change.Change]
+
+        .. important::
+           - ``desired`` includes records this provider doesn't manage, those
+             that are ``ignored``, ``excluded``, or not ``included`` for it.
+             Must not return a change for one of them, check
+             ``record.managed_by(self.id)``, see
+             :meth:`octodns.record.base.Record.managed_by`.
+           - Should only return changes for records that are in ``desired``.
         '''
         return []
 
@@ -1013,20 +1041,30 @@ class BaseProvider(BaseSource):
             return 'DS withdrawal requested'
         return None
 
-    def supports_warn_or_except(self, msg, fallback):
+    def supports_warn_or_except(self, msg, fallback, record=None):
         '''
         Handle unsupported features based on strict_supports setting.
 
         If ``strict_supports`` is True, raises a :class:`SupportsException`.
         Otherwise, logs a warning with the message and fallback behavior.
 
+        When ``record`` is given and this provider doesn't manage it, see
+        :meth:`octodns.record.base.Record.managed_by`, neither happens. The
+        message is logged at debug level and the caller applies the fallback.
+
         :param msg: Description of the unsupported feature or limitation.
         :type msg: str
         :param fallback: Description of the fallback behavior being used.
         :type fallback: str
+        :param record: The record the unsupported feature belongs to, if any.
+        :type record: octodns.record.base.Record
 
-        :raises SupportsException: If ``strict_supports`` is True.
+        :raises SupportsException: If ``strict_supports`` is True, unless
+                                   ``record`` isn't managed by this provider.
         '''
+        if record is not None and not record.managed_by(self.id):
+            self.log.debug('%s; %s, not managed by this target', msg, fallback)
+            return
         if self.strict_supports:
             raise SupportsException(f'{self.id}: {msg}')
         self.log.warning('%s; %s', msg, fallback)
@@ -1250,5 +1288,17 @@ class BaseProvider(BaseSource):
              other types. If the provider's API supports batching or atomic
              changes they should be used.
            - Should be idempotent where possible.
+           - Should work from ``plan.changes``. ``plan.desired`` includes
+             records this provider doesn't manage, those that are ``ignored``,
+             ``excluded``, or not ``included`` for it. A provider that writes
+             from ``plan.desired`` must leave such records as they are in the
+             backend, check ``record.managed_by(self.id)``, see
+             :meth:`octodns.record.base.Record.managed_by`. One that replaces
+             the whole zone can't just skip them, that would delete their
+             live copies, it has to write those back.
+           - ``plan.existing`` has been through :meth:`_process_existing_zone`.
+             It lacks a live root NS record when the provider doesn't support
+             root NS records or none is desired, so a provider that writes
+             ``plan.existing`` with the changes applied drops that record.
         '''
         raise NotImplementedError('Abstract base class, _apply method missing')
