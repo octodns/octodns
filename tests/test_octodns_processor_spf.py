@@ -61,6 +61,19 @@ class TestSpfDnsLookupProcessor(TestCase):
             ),
         )
 
+        # the version is case-insensitive and may stand alone, with no
+        # mechanisms after it, but it must be a whole term
+        self.assertEqual(
+            'V=SPF1', processor._get_spf_from_txt_values(record, ['V=SPF1'])
+        )
+        self.assertIsNone(
+            processor._get_spf_from_txt_values(record, ['v=spf10 -all'])
+        )
+        with self.assertRaises(SpfValueException):
+            processor._get_spf_from_txt_values(
+                record, ['V=SPF1 -all', 'v=spf1']
+            )
+
     @patch('dns.resolver.resolve')
     def test_processor(self, resolver_mock):
         processor = SpfDnsLookupProcessor('test')
@@ -469,6 +482,11 @@ class TestSpfDnsLookupProcessor(TestCase):
 
         # ptr is deprecated
         zone = build_zone('v=spf1 PTR ~all')
+        with self.assertRaises(SpfValueException):
+            processor.process_source_zone(zone, None)
+
+        # the version itself is case-insensitive too
+        zone = build_zone('V=SPF1 PTR ~all')
         with self.assertRaises(SpfValueException):
             processor.process_source_zone(zone, None)
 
