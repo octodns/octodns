@@ -7,25 +7,10 @@ source "${SCRIPT_PATH}/common.sh"
 
 set -o pipefail
 
-PYPYRC="$HOME/.pypirc"
-if [ ! -e "$PYPYRC" ]; then
-    cat << EndOfMessage >&2
-$PYPYRC does not exist, please create it with the following contents
-
-[pypi]
-  username = __token__
-  password = [secret-token-goes-here]
-
-EndOfMessage
-    exit 1
-fi
-
 VERSION="$(grep "^__version__" "octodns/__init__.py" | sed -e "s/.* = '//" -e "s/'$//")"
 
 git tag -s "v$VERSION" -m "Release $VERSION"
 git push origin "v$VERSION"
 echo "Tagged and pushed v$VERSION"
-python -m build --sdist --wheel
-twine check dist/*$VERSION.tar.gz dist/*$VERSION*.whl
-twine upload dist/*$VERSION.tar.gz dist/*$VERSION*.whl
-echo "Uploaded $VERSION"
+echo "The Release workflow will build and publish $VERSION to PyPI once approved:"
+echo "  https://github.com/octodns/octodns/actions/workflows/release.yml"
