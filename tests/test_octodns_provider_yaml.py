@@ -349,6 +349,25 @@ www:
         )
         self.assertTrue(msg.endswith('unit.tests.yaml, line 201, column 3'))
 
+    def test_subzone_glue_default_order(self):
+        with TemporaryDirectory() as td:
+            with open(join(td.dirname, 'unit.tests.yaml'), 'w') as fh:
+                fh.write(
+                    'ns1.sub:\n'
+                    '  type: A\n'
+                    '  value: 1.2.3.4\n'
+                    'sub:\n'
+                    '  type: NS\n'
+                    '  value: ns1.sub.unit.tests.\n'
+                )
+            source = YamlProvider('test', td.dirname)
+            zone = Zone('unit.tests.', ['sub'])
+            source.populate(zone)
+            self.assertEqual(
+                {('ns1.sub', 'A'), ('sub', 'NS')},
+                {(r.name, r._type) for r in zone.records},
+            )
+
     def test_SUPPORTS(self):
         source = YamlProvider('test', join(dirname(__file__), 'config'))
         # make sure the provider supports all the registered types
