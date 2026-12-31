@@ -3,6 +3,7 @@
 #
 
 from collections import defaultdict
+from html import escape as html_escape
 from io import StringIO
 from json import dumps
 from logging import DEBUG, ERROR, INFO, WARNING, getLogger
@@ -300,7 +301,7 @@ class PlanLogger(_PlanOutput):
         log.log(self.level, buf.getvalue())
 
 
-def _value_stringifier(record, sep):
+def _value_stringifier(record, sep, escape=str):
     try:
         values = [str(v) for v in record.values]
     except AttributeError:
@@ -308,7 +309,12 @@ def _value_stringifier(record, sep):
     for code, gv in sorted(getattr(record, 'geo', {}).items()):
         vs = ', '.join([str(v) for v in gv.values])
         values.append(f'{code}: {vs}')
-    return sep.join(values)
+    return sep.join(escape(v) for v in values)
+
+
+def _escape(text):
+    # only used for text content, never attributes, so quotes can stay as-is
+    return html_escape(text, quote=False)
 
 
 class PlanJson(_PlanFhOutput):
@@ -402,11 +408,11 @@ class PlanHtml(_PlanFhOutput):
                 if plan.desired.decoded_name != current_zone:
                     current_zone = plan.desired.decoded_name
                     fh.write('<h2>')
-                    fh.write(current_zone)
+                    fh.write(_escape(current_zone))
                     fh.write('</h2>\n')
 
                 fh.write('<h3>')
-                fh.write(target.id)
+                fh.write(_escape(target.id))
                 fh.write('''</h3>
 <table>
   <tr>
@@ -421,7 +427,7 @@ class PlanHtml(_PlanFhOutput):
 
                 if plan.exists is False:
                     fh.write('  <tr>\n    <td>Create</td>\n    <td colspan=5>')
-                    fh.write(str(plan.desired))
+                    fh.write(_escape(str(plan.desired)))
                     fh.write('</td>\n  </tr>\n')
 
                 for change in plan.changes:
@@ -431,7 +437,7 @@ class PlanHtml(_PlanFhOutput):
                     fh.write('  <tr>\n    <td>')
                     fh.write(change.__class__.__name__)
                     fh.write('</td>\n    <td>')
-                    fh.write(record.name)
+                    fh.write(_escape(record.name))
                     fh.write('</td>\n    <td>')
                     fh.write(record._type)
                     fh.write('</td>\n')
@@ -440,7 +446,7 @@ class PlanHtml(_PlanFhOutput):
                         fh.write('    <td>')
                         fh.write(str(existing.ttl))
                         fh.write('</td>\n    <td>')
-                        fh.write(_value_stringifier(existing, '<br/>'))
+                        fh.write(_value_stringifier(existing, '<br/>', _escape))
                         fh.write('</td>\n    <td></td>\n  </tr>\n')
                         if new:
                             fh.write('  <tr>\n    <td colspan=3></td>\n')
@@ -449,16 +455,18 @@ class PlanHtml(_PlanFhOutput):
                         fh.write('    <td>')
                         fh.write(str(new.ttl))
                         fh.write('</td>\n    <td>')
-                        fh.write(_value_stringifier(new, '<br/>'))
+                        fh.write(_value_stringifier(new, '<br/>', _escape))
                         fh.write('</td>\n    <td>')
                         if new.source:
-                            fh.write(new.source.id)
+                            fh.write(_escape(new.source.id))
                         fh.write('</td>\n  </tr>\n')
 
                 if plan.meta:
                     fh.write('  <tr>\n    <td colspan=6>Meta: ')
-                    fh.write(pformat(plan.meta, indent=2, sort_dicts=True))
-                    fh.write('</td>\n  </tr>\n</table>\n')
+                    fh.write(
+                        _escape(pformat(plan.meta, indent=2, sort_dicts=True))
+                    )
+                    fh.write('</td>\n  </tr>\n')
 
                 fh.write('  <tr>\n    <td colspan=6>Summary: ')
                 fh.write(str(plan))

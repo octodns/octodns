@@ -130,6 +130,45 @@ class TestPlanHtml(TestCase):
             in out
         )
 
+    def test_meta_and_summary_in_table(self):
+        out = StringIO()
+        plan = Plan(zone, zone, changes, True, meta={'key': 'val'})
+        PlanHtml('html').run([(simple, plan)], fh=out)
+        out = out.getvalue()
+        self.assertEqual(1, out.count('<table>'))
+        self.assertEqual(1, out.count('</table>'))
+        # both rows are in the table, right before its end
+        self.assertTrue(out.endswith('''  <tr>
+    <td colspan=6>Meta: {'key': 'val'}</td>
+  </tr>
+  <tr>
+    <td colspan=6>Summary: Creates=2, Updates=1, Deletes=1, Existing=0, Meta=True</td>
+  </tr>
+</table>
+'''))
+
+    def test_escapes_text(self):
+        existing = Record.new(
+            zone, 'txt', {'ttl': 60, 'type': 'TXT', 'value': 'old <1> & "q"'}
+        )
+        new = Record.new(
+            zone,
+            'txt',
+            {'ttl': 60, 'type': 'TXT', 'values': ['<b>new</b>', 'two']},
+            simple,
+        )
+        meta = {'key': '<val>'}
+        plan = Plan(zone, zone, [Update(existing, new)], False, meta=meta)
+        out = StringIO()
+        PlanHtml('html').run([(simple, plan)], fh=out)
+        out = out.getvalue()
+        # the zone's repr is wrapped in <>
+        self.assertIn('<td colspan=5>Zone&lt;unit.tests.&gt;</td>', out)
+        self.assertIn('<td>old &lt;1&gt; &amp; "q"</td>', out)
+        # the separator between values isn't escaped
+        self.assertIn('<td>&lt;b&gt;new&lt;/b&gt;<br/>two</td>', out)
+        self.assertIn("Meta: {'key': '&lt;val&gt;'}", out)
+
 
 class TestPlanJson(TestCase):
     def test_basics(self):
