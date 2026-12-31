@@ -2,6 +2,7 @@
 #
 #
 
+from copy import deepcopy
 from itertools import product
 from json import dumps, loads
 from logging import getLogger
@@ -2740,7 +2741,8 @@ class TestBaseProviderSubzoneFallbacks(TestCase):
                 record = Record.new(zone, name, data)
                 # this is what sources do when the zone is lenient
                 zone.add_record(record, lenient=True)
-                before = record.data
+                # data shares its nested dicts with the record
+                before = deepcopy(record.data)
 
                 provider = provider_class()
                 with self.assertLogs('HelperProvider', level='WARNING') as lc:
