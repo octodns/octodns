@@ -344,6 +344,42 @@ class TestOwnershipProcessor(TestCase):
         got = ownership.process_plan(plan, None, None)
         self.assertTrue(got)
 
+    def test_txt_name_is_not_a_marker(self):
+        # TXT records that only start with txt_name aren't ownership markers,
+        # they don't say what type or name they'd be for
+        ownership = OwnershipProcessor('ownership')
+        provider = PlannableProvider('helper')
+        ownership_added = ownership.process_source_zone(zone.copy(), None)
+        plan = provider.plan(ownership_added)
+        for name in ('_owner', '_owner-contact'):
+            plan.existing.add_record(
+                Record.new(
+                    zone, name, {'ttl': 30, 'type': 'TXT', 'value': 'dns team'}
+                )
+            )
+        got = ownership.process_plan(plan, None, None)
+        self.assertEqual(plan, got)
+        self.assertEqual(len(records) * 2, len(got.changes))
+
+    def test_txt_name_with_dot(self):
+        ownership = OwnershipProcessor('ownership', txt_name='_owner.octodns')
+        provider = PlannableProvider('helper')
+        ownership_added = ownership.process_source_zone(zone.copy(), None)
+        self.assertEqual(
+            {
+                '_owner.octodns.a',
+                '_owner.octodns.a.the-a',
+                '_owner.octodns.aaaa.the-aaaa',
+                '_owner.octodns.txt.the-txt',
+                '_owner.octodns.a._wildcard',
+            },
+            {r.name for r in ownership_added.records if r.name not in records},
+        )
+        plan = provider.plan(ownership_added)
+        # both the records and their ownership markers are created
+        got = ownership.process_plan(plan, None, None)
+        self.assertEqual(len(records) * 2, len(got.changes))
+
     def test_process_plan_mixed_case_type(self):
         # Record names are lower cased, so the ownership TXT for a
         # provider-specific type records that type in lower case. The plan
