@@ -31,6 +31,8 @@ class OwnershipProcessor(BaseProcessor):
     ):
         super().__init__(name, **kwargs)
         self.txt_name = txt_name
+        # ownership records are named {txt_name}.{type}[.{record name}]
+        self._txt_prefix = f'{txt_name}.'
         self.txt_value = txt_value
         self.txt_ttl = txt_ttl
         self._txt_values = [txt_value]
@@ -71,24 +73,22 @@ class OwnershipProcessor(BaseProcessor):
     def _is_ownership(self, record):
         return (
             record._type == 'TXT'
-            and record.name.startswith(self.txt_name)
+            and record.name.startswith(self._txt_prefix)
             and record.values == self._txt_values
         )
 
     def _is_ownership_name(self, record):
         # Matches the ownership naming convention regardless of value, i.e.
         # this may be an ownership record belonging to someone/something else.
-        return record._type == 'TXT' and record.name.startswith(self.txt_name)
+        return record._type == 'TXT' and record.name.startswith(
+            self._txt_prefix
+        )
 
     def _decode_ownership_name(self, record):
-        pieces = record.name.split('.', 2)
-        if len(pieces) > 2:
-            _, _type, name = pieces
-            name = name.replace('_wildcard', '*')
-        else:
-            _type = pieces[1]
-            name = ''
-        return name, _type.upper()
+        # the name is empty for a record at the apex, there's only a type then
+        name = record.name[len(self._txt_prefix) :]
+        _type, _, name = name.partition('.')
+        return name.replace('_wildcard', '*'), _type.upper()
 
     def process_plan(self, plan, sources, target, lenient=False):
         if not plan:
