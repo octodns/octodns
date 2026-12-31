@@ -2,6 +2,7 @@
 #
 #
 
+from copy import deepcopy
 from itertools import product
 from json import dumps, loads
 from logging import getLogger
@@ -2713,6 +2714,112 @@ class TestBaseProviderUnmanagedRecords(TestCase):
             )
         self.assertEqual(
             ['WARNING:HelperProvider:nope; falling back'], lc.output
+        )
+
+
+class TestBaseProviderSubzoneFallbacks(TestCase):
+    # Records at or under a configured sub-zone that were let into the zone by
+    # its lenient setting, not their own, get fallbacks like any other record
+
+    class DynamicProvider(HelperProvider):
+        SUPPORTS_DYNAMIC = True
+        SUPPORTS_DYNAMIC_SUBNETS = False
+        SUPPORTS_POOL_VALUE_STATUS = False
+
+    def _check(self, provider_class, data, warning, check):
+        for name, ignore_subzone_adds in product(
+            ('sub', 'www.sub'), (False, True)
+        ):
+            with self.subTest(
+                name=name, ignore_subzone_adds=ignore_subzone_adds
+            ):
+                zone = Zone(
+                    'unit.tests.',
+                    ['sub'],
+                    ignore_subzone_adds=ignore_subzone_adds,
+                )
+                record = Record.new(zone, name, data)
+                # this is what sources do when the zone is lenient
+                zone.add_record(record, lenient=True)
+                # data shares its nested dicts with the record
+                before = deepcopy(record.data)
+
+                provider = provider_class()
+                with self.assertLogs('HelperProvider', level='WARNING') as lc:
+                    plan = provider.plan(zone, lenient=True)
+                self.assertTrue(
+                    any(warning in line for line in lc.output), lc.output
+                )
+                self.assertEqual(1, len(plan.changes))
+                self.assertIsInstance(plan.changes[0], Create)
+                check(plan.changes[0].new)
+
+                # the source zone's record isn't touched
+                self.assertEqual({record}, zone.records)
+                self.assertEqual(before, record.data)
+
+                # strict_supports still wins
+                provider.strict_supports = True
+                with self.assertRaises(SupportsException):
+                    provider.plan(zone, lenient=True)
+
+    def _dynamic(self, value, rule):
+        return {
+            'type': 'A',
+            'ttl': 60,
+            'value': '1.2.3.4',
+            'dynamic': {
+                'pools': {
+                    'one': {'values': [value]},
+                    'two': {'values': [{'value': '2.2.2.2'}]},
+                },
+                'rules': [{'pool': 'one', **rule}, {'pool': 'two'}],
+            },
+        }
+
+    def test_dynamic(self):
+        def check(record):
+            self.assertFalse(record.dynamic)
+            self.assertEqual(['1.2.3.4'], record.values)
+
+        self._check(
+            HelperProvider,
+            self._dynamic({'value': '1.1.1.1'}, {'geos': ['EU']}),
+            'dynamic records not supported',
+            check,
+        )
+
+    def test_multi_value_ptr(self):
+        self._check(
+            HelperProvider,
+            {'type': 'PTR', 'ttl': 60, 'values': ['a.tests.', 'b.tests.']},
+            'multi-value PTR records not supported',
+            lambda record: self.assertEqual(['a.tests.'], record.values),
+        )
+
+    def test_pool_status(self):
+        def check(record):
+            self.assertEqual(
+                'obey', record.dynamic.pools['one'].data['values'][0]['status']
+            )
+
+        self._check(
+            self.DynamicProvider,
+            self._dynamic(
+                {'value': '1.1.1.1', 'status': 'up'}, {'geos': ['EU']}
+            ),
+            '"status" flag used in pools one',
+            check,
+        )
+
+    def test_subnet_rules(self):
+        self._check(
+            self.DynamicProvider,
+            self._dynamic({'value': '1.1.1.1'}, {'subnets': ['10.1.0.0/16']}),
+            'rule 1 contains unsupported subnet matching',
+            lambda record: self.assertEqual(
+                [{'pool': 'two'}], [r.data for r in record.dynamic.rules]
+            ),
         )
 
 

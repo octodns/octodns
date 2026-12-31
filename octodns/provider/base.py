@@ -228,7 +228,10 @@ class BaseProvider(BaseSource):
            - May modify ``desired`` directly.
            - Must not modify records directly; ``record.copy()`` should be called,
              the results of which can be modified, and then ``Zone.add_record()``
-             may be used with ``replace=True``.
+             may be used with ``replace=True`` and ``lenient=True``. Without
+             ``lenient`` the zone's sub-zone checks may reject the replacement
+             or, with ``ignore_subzone_adds``, silently keep the original, even
+             though the zone has already accepted that record.
            - May call ``Zone.remove_record()`` to remove records from ``desired``.
            - Must call :meth:`supports_warn_or_except` with information about any
              changes that are made to have them logged or throw errors depending
@@ -247,6 +250,8 @@ class BaseProvider(BaseSource):
              check that has no fallback, skip it for such records.
         '''
 
+        # replacements are added with lenient=True since the zone has already
+        # accepted the original, see above
         for record in desired.records:
             if not self.supports(record):
                 msg = f'{record._type} records not supported for {record.fqdn}'
@@ -275,7 +280,9 @@ class BaseProvider(BaseSource):
                             for pool in record.dynamic.pools.values():
                                 for value in pool.data['values']:
                                     value['status'] = 'obey'
-                            desired.add_record(record, replace=True)
+                            desired.add_record(
+                                record, replace=True, lenient=True
+                            )
 
                     if not self.SUPPORTS_DYNAMIC_SUBNETS:
                         subnet_rules = []
@@ -328,14 +335,16 @@ class BaseProvider(BaseSource):
                                     )
                                 del pools[pool]
 
-                            desired.add_record(record, replace=True)
+                            desired.add_record(
+                                record, replace=True, lenient=True
+                            )
                 else:
                     msg = f'dynamic records not supported for {record.fqdn}'
                     fallback = 'falling back to simple record'
                     self.supports_warn_or_except(msg, fallback, record=record)
                     record = record.copy()
                     record.dynamic = None
-                    desired.add_record(record, replace=True)
+                    desired.add_record(record, replace=True, lenient=True)
             elif (
                 record._type == 'PTR'
                 and len(record.values) > 1
@@ -347,7 +356,7 @@ class BaseProvider(BaseSource):
                 self.supports_warn_or_except(msg, fallback, record=record)
                 record = record.copy()
                 record.values = [record.value]
-                desired.add_record(record, replace=True)
+                desired.add_record(record, replace=True, lenient=True)
 
         record = desired.root_ns
         if self.SUPPORTS_ROOT_NS:
