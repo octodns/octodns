@@ -64,8 +64,16 @@ class SpfDnsLookupProcessor(BaseProcessor):
             f"_get_spf_from_txt_values: record={record.fqdn} values={values}"
         )
 
-        # SPF values to validate will begin with 'v=spf1 '
-        spf = [value for value in values if value.startswith('v=spf1 ')]
+        # SPF values begin with the version, which is case-insensitive
+        # and may stand alone with no mechanisms after it, but must be a
+        # whole term so that e.g. 'v=spf10' does not count,
+        # https://datatracker.ietf.org/doc/html/rfc7208#section-4.5
+        spf = [
+            value
+            for value in values
+            if value[:6].lower() == 'v=spf1'
+            and (len(value) == 6 or value[6] in ' \t')
+        ]
 
         # No SPF values in the TXT record
         if len(spf) == 0:
@@ -102,7 +110,7 @@ class SpfDnsLookupProcessor(BaseProcessor):
             return lookups
 
         # Mechanism and modifier names are case-insensitive, https://datatracker.ietf.org/doc/html/rfc7208#section-4.6.1
-        terms = spf[len('v=spf1 ') :].lower().split(' ')
+        terms = spf[len('v=spf1') :].lower().split()
         has_all = any(term.lstrip('+-~?') == 'all' for term in terms)
 
         for term in terms:
