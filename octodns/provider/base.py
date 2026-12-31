@@ -1154,7 +1154,12 @@ class BaseProvider(BaseSource):
             existing, desired, lenient=lenient
         )
 
+        ignored_target_records = []
         for processor in processors:
+            preserve = getattr(
+                processor, '_preserves_ignored_target_records', False
+            )
+            previous = existing.records if preserve else set()
             try:
                 existing = processor.process_target_zone(
                     existing, target=self, lenient=lenient
@@ -1167,6 +1172,8 @@ class BaseProvider(BaseSource):
                     stacklevel=99,
                 )
                 existing = processor.process_target_zone(existing, target=self)
+            if preserve:
+                ignored_target_records.extend(previous - existing.records)
 
         for processor in processors:
             try:
@@ -1183,6 +1190,10 @@ class BaseProvider(BaseSource):
                 desired, existing = processor.process_source_and_target_zones(
                     desired, existing, self
                 )
+
+        if ignored_target_records:
+            # Keep this on the zone because some processors rebuild the Plan.
+            existing._ignored_target_records = ignored_target_records
 
         # compute the changes at the zone/record level
         changes = existing.changes(desired, self)

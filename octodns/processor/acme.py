@@ -8,6 +8,8 @@ from .base import BaseProcessor
 
 
 class AcmeManagingProcessor(BaseProcessor):
+    _preserves_ignored_target_records = True
+
     log = getLogger('AcmeManagingProcessor')
 
     def __init__(self, name, **kwargs):

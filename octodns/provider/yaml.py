@@ -454,7 +454,18 @@ class YamlProvider(BaseProvider):
 
         # we now have the records we need to write out, order things
         # alphabetically (records sort that way
-        records = sorted(copy.records)
+        records = list(copy.records)
+        ignored = getattr(plan.existing, '_ignored_target_records', ())
+        if ignored:
+            # This provider rewrites the whole zone. Records hidden by filter
+            # processors are still live and must be written back.
+            present = {(r.name, r._type) for r in records}
+            for record in ignored:
+                key = (record.name, record._type)
+                if key not in present:
+                    records.append(record)
+                    present.add(key)
+        records.sort()
         data = defaultdict(list)
         for record in records:
             d = record.data
