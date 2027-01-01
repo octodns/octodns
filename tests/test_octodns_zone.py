@@ -387,8 +387,9 @@ class TestZone(TestCase):
             'foo.bar.sub',
             {'ttl': 3600, 'type': 'A', 'values': ['1.2.3.4', '2.3.4.5']},
         )
+        zone.add_record(record)
         with self.assertRaises(SubzoneRecordException) as ctx:
-            zone.add_record(record)
+            zone.records
         self.assertIn('under a managed subzone', str(ctx.exception))
         # Can add it w/lenient
         zone.add_record(record, lenient=True)
@@ -503,6 +504,120 @@ class TestZone(TestCase):
         )
         zone.add_record(record)
         self.assertEqual(1, len(zone.records))
+
+    def test_sub_zone_glue(self):
+        def make(zone, name, _type, values):
+            return Record.new(
+                zone, name, {'ttl': 3600, 'type': _type, 'values': values}
+            )
+
+        zone = Zone('unit.tests.', set(['sub']))
+        ns = make(zone, 'sub', 'NS', ['ns1.sub.unit.tests.'])
+        a = make(zone, 'ns1.sub', 'A', ['1.2.3.4'])
+        aaaa = make(zone, 'ns1.sub', 'AAAA', ['2001:db8::53'])
+        zone.add_record(ns)
+        zone.add_record(a)
+        zone.add_record(aaaa)
+        self.assertEqual({ns, a, aaaa}, zone.records)
+
+        zone = Zone('unit.tests.', set(['sub']))
+        zone.add_record(aaaa)
+        zone.add_record(a)
+        zone.add_record(ns)
+        self.assertEqual({ns, a, aaaa}, zone.records)
+        self.assertEqual({a}, zone.get('ns1.sub', 'A'))
+
+        zone = Zone('unit.tests.', set(['sub']))
+        zone.add_record(a)
+        zone.add_record(ns)
+        copied = zone.copy()
+        self.assertEqual({ns, a}, copied.records)
+
+        other = make(zone, 'ns2.sub', 'A', ['1.2.3.4'])
+        zone.add_record(other)
+        with self.assertRaises(SubzoneRecordException) as ctx:
+            zone.records
+        self.assertIn('under a managed subzone', str(ctx.exception))
+        self.assertEqual({ns, a}, zone.records)
+
+        zone = Zone('unit.tests.', set(['sub']))
+        zone.add_record(a)
+        with self.assertRaises(SubzoneRecordException) as ctx:
+            zone.records
+        self.assertIn('under a managed subzone', str(ctx.exception))
+
+        zone = Zone('unit.tests.', set(['sub']))
+        zone.add_record(a)
+        zone.add_record(ns)
+        zone.remove_record(a)
+        self.assertEqual({ns}, zone.records)
+
+        zone = Zone('unit.tests.', set(['sub']))
+        zone.add_record(ns)
+        txt = make(zone, 'ns1.sub', 'TXT', ['hi'])
+        with self.assertRaises(SubzoneRecordException) as ctx:
+            zone.add_record(txt)
+        self.assertIn('under a managed subzone', str(ctx.exception))
+
+        zone = Zone('unit.tests.', set(['sub']))
+        zone.add_record(a, lenient=True)
+        self.assertEqual({a}, zone.records)
+
+        zone = Zone('unit.tests.', set(['sub']), ignore_subzone_adds=True)
+        zone.add_record(a)
+        zone.add_record(aaaa)
+        zone.add_record(ns)
+        zone.add_record(other)
+        zone.add_record(a.copy(), replace=True)
+        self.assertEqual({ns, a, aaaa}, zone.records)
+        zone.add_record(make(zone, 'ns1.sub', 'TXT', ['hi']))
+        self.assertEqual({ns, a, aaaa}, zone.records)
+
+        zone = Zone('unit.tests.', set(['sub']))
+        zone.add_record(a)
+        zone.add_record(a.copy())
+        zone.add_record(ns)
+        with self.assertRaises(DuplicateRecordException):
+            zone.records
+
+        zone = Zone('unit.tests.', set(['sub']))
+        zone.add_record(a)
+        zone.add_record(ns)
+        with self.assertRaises(DuplicateRecordException):
+            zone.add_record(a.copy())
+
+    def test_sub_zone_glue_nested(self):
+        def make(zone, name, _type, values):
+            return Record.new(
+                zone, name, {'ttl': 3600, 'type': _type, 'values': values}
+            )
+
+        for sub_zones in (
+            ['child', 'a.child'],
+            ['a.child', 'child'],
+            {'child', 'a.child'},
+            {'a.child', 'child'},
+        ):
+            for order in (0, 1):
+                zone = Zone('unit.tests.', sub_zones)
+                ns = make(zone, 'child', 'NS', ['ns1.a.child.unit.tests.'])
+                glue = make(zone, 'ns1.a.child', 'A', ['1.2.3.4'])
+                if order:
+                    zone.add_record(glue)
+                    zone.add_record(ns)
+                else:
+                    zone.add_record(ns)
+                    zone.add_record(glue)
+                self.assertEqual({ns, glue}, zone.records)
+
+            zone = Zone('unit.tests.', sub_zones)
+            stray = make(zone, 'ns2.a.child', 'A', ['1.2.3.4'])
+            zone.add_record(
+                make(zone, 'child', 'NS', ['ns1.child.unit.tests.'])
+            )
+            zone.add_record(stray)
+            with self.assertRaises(SubzoneRecordException):
+                zone.records
 
     def test_ignore_subzone_adds(self):
         # default is False

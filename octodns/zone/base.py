@@ -155,7 +155,10 @@ class Zone(object):
         :type name: str
         :param sub_zones: List of sub-zone names managed separately. Records
                           belonging to sub-zones will be rejected (except NS/DS
-                          at the boundary).
+                          at the boundary, and A/AAAA glue for names listed
+                          by the sub-zone's NS record in this zone). Glue is
+                          evaluated once the zone is read, so it may be added
+                          before or after the NS record.
         :type sub_zones: list[str]
         :param update_pcent_threshold: Override for maximum update percentage
                                        threshold. If None, uses provider default.
@@ -245,6 +248,7 @@ class Zone(object):
         # node that we always store things with Record.name which will be idna
         # encoded thus we don't have to deal with idna/utf8 collisions
         self._records = defaultdict(set)
+        self._pending_glue = []
         self._root_ns = None
         # optional leading . to match empty hostname
         # optional trailing . b/c some sources don't have it on their fqdn
@@ -321,6 +325,7 @@ class Zone(object):
         '''
         if self._origin:
             return self._origin.records
+        self._resolve_glue()
         return set([r for _, node in self._records.items() for r in node])
 
     @property
@@ -401,6 +406,7 @@ class Zone(object):
         '''
         if self._origin:
             return self._origin.get(name, type=type)
+        self._resolve_glue()
         records = self._records.get(name, ())
         if type is None:
             return set(records)
@@ -499,6 +505,57 @@ class Zone(object):
         # otherwise we own it
         return True
 
+    def _enclosing_sub_zones(self, name):
+        labels = name.split('.')
+        return [
+            suffix
+            for suffix in ('.'.join(labels[i:]) for i in range(1, len(labels)))
+            if suffix in self.sub_zones
+        ]
+
+    def _is_glue(self, enclosing, record):
+        if record._type not in ('A', 'AAAA'):
+            return False
+        fqdn = record.fqdn.lower()
+        return any(
+            fqdn == str(value).lower()
+            for sub_zone in enclosing
+            for ns in self._records.get(sub_zone, ())
+            if ns._type == 'NS'
+            for value in ns.values
+        )
+
+    def _flush_glue(self):
+        pending = []
+        for record, replace, lenient in self._pending_glue:
+            enclosing = self._enclosing_sub_zones(record.name)
+            if self._is_glue(enclosing, record):
+                self._insert(record, replace)
+            else:
+                pending.append((record, replace, lenient))
+        self._pending_glue = pending
+
+    def _resolve_glue(self):
+        while self._pending_glue and not self._origin:
+            record, replace, lenient = self._pending_glue.pop(0)
+            if self._under_sub_zone_ok(record, lenient, final=True):
+                self._insert(record, replace)
+
+    def _under_sub_zone_ok(self, record, lenient, final):
+        enclosing = self._enclosing_sub_zones(record.name)
+        if not enclosing or self._is_glue(enclosing, record):
+            return True
+        if not final and record._type in ('A', 'AAAA'):
+            return None
+        msg = f'Record {record.fqdn} is under a managed subzone'
+        if lenient or record.lenient:
+            self.log.warning(msg)
+            return True
+        elif self.ignore_subzone_adds:
+            self.log.debug(f'{msg}, ignore.')
+            return False
+        raise SubzoneRecordException(msg, record)
+
     def add_record(self, record, replace=False, lenient=False):
         '''
         Add a DNS record to this zone.
@@ -519,7 +576,13 @@ class Zone(object):
 
         :raises SubzoneRecordException: If the record belongs in a configured
                                         sub-zone (unless it's an NS/DS record
-                                        at the boundary).
+                                        at the boundary, or A/AAAA glue for a
+                                        name the sub-zone's NS record lists).
+                                        A/AAAA records under a sub-zone are
+                                        held until the zone is next read
+                                        (e.g. ``records``, ``get``), so the
+                                        exception is raised then rather than
+                                        from this call.
         :raises DuplicateRecordException: If a record with the same name and type
                                           already exists and ``replace=False``.
 
@@ -549,21 +612,18 @@ class Zone(object):
                 else:
                     raise SubzoneRecordException(msg, record)
         else:
-            # It's not an exact match so there has to be a `.` before the
-            # sub-zone for it to belong in there
-            for sub_zone in self.sub_zones:
-                if name.endswith(f'.{sub_zone}'):
-                    # this should be in a sub
-                    msg = f'Record {record.fqdn} is under a managed subzone'
-                    if lenient or new_lenient:
-                        self.log.warning(msg)
-                    elif self.ignore_subzone_adds:
-                        self.log.debug(f'{msg}, ignore.')
-                        return
-                    else:
-                        raise SubzoneRecordException(msg, record)
-                    break
+            ok = self._under_sub_zone_ok(record, lenient, final=False)
+            if ok is None:
+                self._pending_glue.append((record, replace, lenient))
+                return
+            elif not ok:
+                return
 
+        self._flush_glue()
+        self._insert(record, replace)
+
+    def _insert(self, record, replace):
+        name = record.name
         if replace:
             # will remove it if it exists
             self._records[name].discard(record)
@@ -620,6 +680,7 @@ class Zone(object):
         if record._type == 'NS' and record.name == '':
             self._root_ns = None
 
+        self._resolve_glue()
         self._records[record.name].discard(record)
 
     # TODO: delete this at v2.0.0rc0
