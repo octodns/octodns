@@ -155,11 +155,11 @@ class TestTinyDnsFileSource(TestCase):
                     'values': [
                         {
                             'preference': 30,
-                            'exchange': 'smtp-3-host.mx.example.com.',
+                            'exchange': 'smtp-3-host.mx.smtp.example.com.',
                         },
                         {
                             'preference': 40,
-                            'exchange': 'smtp-4-host.mx.example.com.',
+                            'exchange': 'smtp-4-host.mx.smtp.example.com.',
                         },
                     ],
                 },
@@ -194,21 +194,24 @@ class TestTinyDnsFileSource(TestCase):
             ('b.ns', {'type': 'A', 'ttl': 31, 'value': '43.44.45.46'}),
             ('a.ns', {'type': 'A', 'ttl': 3600, 'value': '42.43.44.45'}),
             (
-                'smtp-3-host.mx',
+                'smtp-3-host.mx.smtp',
                 {'type': 'A', 'ttl': 1800, 'value': '21.22.23.24'},
             ),
             (
-                'smtp-4-host.mx',
+                'smtp-4-host.mx.smtp',
                 {'type': 'A', 'ttl': 1800, 'value': '22.23.24.25'},
             ),
-            ('ns5.ns', {'type': 'A', 'ttl': 30, 'value': '14.15.16.17'}),
-            ('ns6.ns', {'type': 'A', 'ttl': 30, 'value': '15.16.17.18'}),
+            ('ns5.ns.other', {'type': 'A', 'ttl': 30, 'value': '14.15.16.17'}),
+            ('ns6.ns.other', {'type': 'A', 'ttl': 30, 'value': '15.16.17.18'}),
             (
                 'other',
                 {
                     'type': 'NS',
                     'ttl': 30,
-                    'values': ['ns5.ns.example.com.', 'ns6.ns.example.com.'],
+                    'values': [
+                        'ns5.ns.other.example.com.',
+                        'ns6.ns.other.example.com.',
+                    ],
                 },
             ),
             (
@@ -742,4 +745,38 @@ S_x._tcp.example.com:10.0.0.3:c.example.com:80:1:1:300
         self.assertEqual({('www', 'A'): 42}, self._ttls(data))
         self.assertEqual(
             {('3', 'PTR'): 43}, self._ttls(data, '2.0.192.in-addr.arpa.')
+        )
+
+    def test_names_without_dots_are_under_the_line_fqdn(self):
+        # x.mx.fqdn and x.ns.fqdn, so different fqdns don't share a host
+        with TemporaryDirectory() as td:
+            with open(join(td.dirname, 'data'), 'w') as fh:
+                fh.write('''@a.example.com:10.0.0.1:mail
+@b.example.com.:10.0.0.2:mail
+@*.c.example.com:10.0.0.3:mail
+&sub.example.com:10.0.0.4:ns1
+@d.example.com::mail.example.com
+''')
+            zone = Zone('example.com.', [])
+            TinyDnsFileSource('test', td.dirname).populate(zone)
+
+        got = {}
+        for record in zone.records:
+            if record._type == 'MX':
+                got[(record.name, 'MX')] = [v.exchange for v in record.values]
+            else:
+                got[(record.name, record._type)] = record.values
+        self.assertEqual(
+            {
+                ('a', 'MX'): ['mail.mx.a.example.com.'],
+                ('mail.mx.a', 'A'): ['10.0.0.1'],
+                ('b', 'MX'): ['mail.mx.b.example.com.'],
+                ('mail.mx.b', 'A'): ['10.0.0.2'],
+                ('*.c', 'MX'): ['mail.mx.c.example.com.'],
+                ('mail.mx.c', 'A'): ['10.0.0.3'],
+                ('sub', 'NS'): ['ns1.ns.sub.example.com.'],
+                ('ns1.ns.sub', 'A'): ['10.0.0.4'],
+                ('d', 'MX'): ['mail.example.com.'],
+            },
+            got,
         )

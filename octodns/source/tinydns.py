@@ -25,6 +25,14 @@ def _unique(values):
     return [dict(s) for s in set(frozenset(v.items()) for v in values)]
 
 
+def _expansion_base(fqdn):
+    '''
+    The part of a line's fqdn that follows x.mx. or x.ns. when x has no dot
+    '''
+    # a wildcard label can't appear in the middle of a name
+    return f'{fqdn.removeprefix("*.").rstrip(".")}.'
+
+
 class _Line(list):
     # the fields of a line and its position in file order
     def __init__(self, fields, position):
@@ -82,7 +90,7 @@ class TinyDnsBaseSource(BaseSource):
             # if there's a . in the mx we hit a special case and use it as-is
             if '.' not in mx:
                 # otherwise we treat it as the MX hostnam and construct the rest
-                mx = f'{mx}.mx.{zone.name}'
+                mx = f'{mx}.mx.{_expansion_base(name)}'
             elif mx[-1] != '.':
                 mx = f'{mx}.'
 
@@ -191,7 +199,7 @@ class TinyDnsBaseSource(BaseSource):
             # if there's a . in the ns we hit a special case and use it as-is
             if '.' not in ns:
                 # otherwise we treat it as the NS hostnam and construct the rest
-                ns = f'{ns}.ns.{zone.name}'
+                ns = f'{ns}.ns.{_expansion_base(name)}'
             elif ns[-1] != '.':
                 ns = f'{ns}.'
 
