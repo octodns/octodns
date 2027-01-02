@@ -14,6 +14,9 @@ from .base import BaseProcessor
 
 
 class _FilterProcessor(BaseProcessor):
+    # These processors hide records from planning without deleting live copies.
+    _preserves_ignored_target_records = True
+
     def __init__(self, name, include_target=True, **kwargs):
         super().__init__(name, **kwargs)
         self.include_target = include_target
@@ -347,6 +350,8 @@ class ValueRejectlistFilter(_ValueBaseFilter, RejectsMixin):
 
 
 class _NetworkValueBaseFilter(BaseProcessor):
+    _preserves_ignored_target_records = True
+
     def __init__(self, name, _list, **kwargs):
         super().__init__(name, **kwargs)
         self.networks = []
@@ -449,6 +454,8 @@ class IgnoreRootNsFilter(BaseProcessor):
           targets:
             - ns1
     '''
+
+    _preserves_ignored_target_records = True
 
     def _process(self, zone, *args, **kwargs):
         for record in zone.records:
